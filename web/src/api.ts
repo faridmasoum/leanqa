@@ -52,6 +52,8 @@ export interface ProjectSettings {
   agent_max_questions?: number;
   headless?: boolean;
   show_bar?: boolean;
+  /** Keep the visible test window watch-only during a run (pausing gives it back). */
+  lock_input?: boolean;
   step_timeout_ms?: number;
   nav_timeout_ms?: number;
   /** Move the real mouse and scroll with the wheel like a person (off: instant clicks). */
@@ -389,6 +391,7 @@ export interface Settings {
   headless: boolean;
   extension: boolean;
   show_bar: boolean;
+  lock_input: boolean;
   max_parallel: number;
   agent_help: boolean;
   step_timeout_ms: number;
@@ -401,7 +404,7 @@ export interface Settings {
 
 export type EditableSettings = Pick<
   Settings,
-  "ai_mode" | "ai_budget_usd" | "headless" | "extension" | "show_bar" | "max_parallel" | "agent_help" | "step_timeout_ms" | "trace" | "record_video" | "real_input" | "click_links"
+  "ai_mode" | "ai_budget_usd" | "headless" | "extension" | "show_bar" | "lock_input" | "max_parallel" | "agent_help" | "step_timeout_ms" | "trace" | "record_video" | "real_input" | "click_links"
 >;
 
 export interface Meta {

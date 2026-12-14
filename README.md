@@ -353,6 +353,7 @@ Everything is optional. The most useful settings (environment variables or `.env
 | `LEANQA_MAX_PARALLEL` | `2` | Runs that may use a browser at the same time. |
 | `LEANQA_REAL_INPUT` | `true` | Move the mouse and scroll with the wheel like a person (`false`: instant clicks). |
 | `LEANQA_CLICK_LINKS` | `true` | Open pages by clicking their link (`false`: open every page by its address). |
+| `LEANQA_LOCK_INPUT` | `true` | Keep the visible test window watch-only during a run (`false`: your mouse and keyboard reach it). |
 | `LEANQA_NOTIFY` | `true` | Desktop notification when a run you started waits for you (runs an agent started never notify). |
 | `LEANQA_AGENT_MAX_QUESTIONS` | `8` | Requests to the coding agent per run (20 when no model is configured). |
 
@@ -378,6 +379,9 @@ HTTP API: [docs/api.md](docs/api.md).
 - **Destructive forms are skipped** (delete, pay, checkout, ...) unless the project allows them.
 - **Browser prompts never block a test.** Camera and microphone (with fake devices), geolocation,
   clipboard and notifications are pre-granted inside the test browser only.
+- **The test window is watch-only during a run.** Your mouse, wheel and keyboard do not reach its tab,
+  so they cannot disturb the test; the page looks the same. Pause the run in the panel to use it; it is
+  yours again when the run ends (`LEANQA_LOCK_INPUT=false` turns this off).
 - **Local only.** The server listens on 127.0.0.1, checks the `Host` header (DNS-rebinding protection)
   and refuses state-changing requests from other websites, because it can start processes. There is
   no login: do not expose the port to a network. See [SECURITY.md](SECURITY.md).
@@ -394,10 +398,11 @@ HTTP API: [docs/api.md](docs/api.md).
 - **A testing bar in the page.** While a run uses the window, a bar along the bottom shows the
   progress, the scenario and step, and the time left, with Pause / Resume, Cancel and Hide buttons.
   The buttons only take clicks after you move the mouse over the bar, so they never catch the test's
-  own clicks. Hide it (or turn off Settings → “Show the testing bar”) to see progress only in the
-  panel. Closing the window during a run pauses the run instead of opening a new window. The coding
-  agent that started the run is told about each of these (see “Everything a person does is reported”)
-  and asked to do nothing on its own; the run waits for you.
+  own clicks. While the window is watch-only the bar says “view only” instead: pause or cancel in the
+  panel, and its buttons work again while the run is paused. Hide it (or turn off Settings → “Show the
+  testing bar”) to see progress only in the panel. Closing the window during a run pauses the run
+  instead of opening a new window. The coding agent that started the run is told about each of these
+  (see “Everything a person does is reported”) and asked to do nothing on its own; the run waits for you.
 
 ## Limitations
 

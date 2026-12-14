@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     headless: bool = False  # hide the test window (the run still works; the panel shows its progress)
     extension: bool = True
     show_bar: bool = True  # the "LeanQA is testing" bar in the tested page (off: progress only in the panel)
+    # Watch-only test window: while a run uses a visible window, a person's mouse, wheel and keyboard do not reach
+    # its tab (they would break the test). Pausing the run gives it back until the run resumes.
+    lock_input: bool = True
     cdp_url: str | None = None  # attach to an already running Chrome instead of launching one
     allowed_hosts: str = ""  # extra Host names allowed to reach the server, comma separated; "*" allows any
     max_parallel: int = 2

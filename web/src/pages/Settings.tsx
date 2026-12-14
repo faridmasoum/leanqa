@@ -33,6 +33,7 @@ function General() {
     if (s) {
       setForm({
         ai_mode: s.ai_mode, ai_budget_usd: s.ai_budget_usd, headless: s.headless, extension: s.extension, show_bar: s.show_bar ?? true,
+        lock_input: s.lock_input ?? true,
         max_parallel: s.max_parallel, agent_help: s.agent_help, step_timeout_ms: s.step_timeout_ms, trace: s.trace,
         record_video: s.record_video, real_input: s.real_input ?? true, click_links: s.click_links ?? true,
       });
@@ -97,6 +98,10 @@ function General() {
           <div>
             <Toggle checked={form.show_bar} onChange={(v) => set("show_bar", v)} label="Show the testing bar on the site" disabled={form.headless || !form.extension} />
             <p className="help">A bar in the tested page with progress and Pause / Cancel buttons. When it is off, progress shows only here in the panel. Needs a visible window and the companion extension.</p>
+          </div>
+          <div>
+            <Toggle checked={form.lock_input} onChange={(v) => set("lock_input", v)} label="Keep the test window watch-only during a run" disabled={form.headless} />
+            <p className="help">You can watch the test, but your mouse, wheel and keyboard do not reach its tab, so they cannot disturb it. Pause the run here to use the window; it is yours again when the run ends.</p>
           </div>
           <div>
             <Toggle checked={form.extension} onChange={(v) => set("extension", v)} label="Load the companion extension" />

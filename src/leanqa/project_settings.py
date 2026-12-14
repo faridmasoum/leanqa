@@ -20,6 +20,8 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
     "agent_max_questions": (int, None, "requests LeanQA may send to the coding agent per run", None),
     "headless": (bool, None, "hide the test window", None),
     "show_bar": (bool, None, "show the 'LeanQA is testing' bar in the tested page", None),
+    "lock_input": (bool, None, "keep the visible test window watch-only during a run, so a person's mouse and "
+                   "keyboard cannot disturb it (pausing gives it back)", None),
     "step_timeout_ms": (int, None, "how long one step waits for an element", None),
     "nav_timeout_ms": (int, None, "how long opening a page may take", None),
     "real_input": (bool, None, "move the real mouse and scroll with the wheel like a person (off: instant clicks)",
@@ -51,7 +53,7 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
 }
 # Overrides of a global setting: applied to the run's Settings (see LeanQA._run_task).
 GLOBAL_OVERRIDES = ("ai_mode", "ai_budget_usd", "agent_max_questions", "headless", "show_bar", "step_timeout_ms",
-                    "nav_timeout_ms", "real_input", "click_links")
+                    "nav_timeout_ms", "real_input", "click_links", "lock_input")
 NEEDS_CONSENT = {"allow_destructive"}
 AUDIT_NAMES = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
 

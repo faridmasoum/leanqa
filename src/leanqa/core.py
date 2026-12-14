@@ -45,6 +45,7 @@ EDITABLE_SETTINGS = {
     "ai_mode": str, "ai_budget_usd": float, "headless": bool, "extension": bool, "max_parallel": int,
     "agent_help": bool, "step_timeout_ms": int, "trace": bool, "record_video": bool, "show_bar": bool,
     "real_input": bool, "click_links": bool, "nav_timeout_ms": int, "agent_max_questions": int,
+    "lock_input": bool,
 }
 NO_MODEL_AGENT_QUESTIONS = 20  # with no text model the agent is the only one who can decide: it may be asked more
 SIGNIN_KINDS = ("identifier", "password", "otp", "extra")

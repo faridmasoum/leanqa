@@ -18,6 +18,10 @@ window.postMessage({source: "leanqa", type: "hud", hidden: true}, "*");   // hid
 window.postMessage({source: "leanqa", type: "hud", hidden: false}, "*");  // show again
 ```
 
+While a run keeps the window watch-only (`locked: true`, setting `lock_input`), the browser drops the person's
+mouse and keyboard in the tab, so the bar shows "view only" instead of its buttons; pausing the run in the panel
+brings them back.
+
 While hidden, the HUD element is removed from the page. The host has no inline `display`, so a screenshot can
 also hide it with Playwright's `page.screenshot(style="[data-leanqa-hud]{display:none !important}")`.
 
