@@ -1,0 +1,290 @@
+# Using LeanQA from a coding agent
+
+A coding agent that drives a browser itself spends model tokens on every step. With LeanQA it makes
+one tool call, LeanQA does the browsing and the checking locally, and the agent gets back a short
+plain-text report. Measured on the bundled demo site: an agent-written login journey ran in 3 to
+3.5 seconds, used 0 AI calls, and the report returned to the agent was 324 characters:
+
+```text
+Run 469420e612c7: PASSED in 3s. Scenarios: 1/1 passed. Pages: 2. Issues: 2 (1 low, 1 info). AI: 0 calls, $0.0000.
+Panel: http://127.0.0.1:7878/runs/469420e612c7
+Issues (2 of 2, worst first):
+[low] seo: Page has no meta description (/login) #cf9e58ac0cde
+[info] security: 3 security headers are missing (/login) #8535023c6c32
+```
+
+Any MCP-capable agent can connect, for example Cursor, Windsurf, VS Code (Copilot agent mode), Codex CLI
+and Gemini CLI.
+
+## Connect
+
+Start LeanQA first (`leanqa up`, or Docker). The MCP endpoint is on the same port as the panel:
+
+```text
+http://localhost:7878/mcp        (MCP streamable HTTP)
+```
+
+For agents that start a command instead of connecting to a URL, `leanqa mcp` serves MCP over stdio.
+In stdio mode LeanQA runs inside the agent's process (headless), using the same data folder.
+
+MCP configuration formats change between agent versions. The snippets below follow each vendor's
+documentation at the time of writing; if one does not work, check your agent's MCP documentation.
+
+### Cursor
+
+`.cursor/mcp.json` in your project (or `~/.cursor/mcp.json` for all projects):
+
+```json
+{"mcpServers": {"leanqa": {"url": "http://localhost:7878/mcp"}}}
+```
+
+### Windsurf
+
+`~/.codeium/windsurf/mcp_config.json` (typical location; newer releases of the editor may use a
+different path, so check its MCP settings page):
+
+```json
+{"mcpServers": {"leanqa": {"serverUrl": "http://localhost:7878/mcp"}}}
+```
+
+### VS Code (Copilot agent mode)
+
+`.vscode/mcp.json` in your project:
+
+```json
+{"servers": {"leanqa": {"type": "http", "url": "http://localhost:7878/mcp"}}}
+```
+
+### Codex CLI
+
+```sh
+codex mcp add leanqa --url http://localhost:7878/mcp
+```
+
+or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.leanqa]
+url = "http://localhost:7878/mcp"
+```
+
+### Gemini CLI
+
+`~/.gemini/settings.json` (or `.gemini/settings.json` in a project). Gemini CLI uses `httpUrl` for
+streamable HTTP:
+
+```json
+{"mcpServers": {"leanqa": {"httpUrl": "http://localhost:7878/mcp"}}}
+```
+
+### Any agent, over stdio
+
+```json
+{"command": "leanqa", "args": ["mcp"]}
+```
+
+If the agent does not find `leanqa` on its `PATH`, use the full path (`which leanqa` prints it).
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `connect(project_path?, url?, capabilities?, context?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
+| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. |
+| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
+| `wait_run(run_id, wait_seconds?)` | Wait for a run without spending tokens: returns when it finishes or needs input. |
+| `get_run(run_id, wait_seconds?)` | Status and report of a run; with `wait_seconds` it waits like `wait_run`. |
+| `list_issues(run_id, severity?, kind?, limit?, new_only?, group?, min_severity?)` | Issues of a run, worst first, one line per rule (with its pages) by default. `new_only`: only issues not in the baseline. |
+| `get_issue(issue_id)` | Full detail of one issue, including the screenshot's URL and file path. |
+| `answer_request(request_id, answer?, decline?)` | Answer a `REQUEST #id` a paused run sent the agent, or decline it. |
+| `answer_requests(answers)` | Answer several requests in one call. |
+| `answer_question(question_id, answer)` | Older name of `answer_request`. |
+| `answer_permission(permission_id, allow, remember?)` | Relay the user's decision on a permission request. |
+| `answer_signin(request_id, identifier?, password?, code?, extra?, skip?, remember?)` | Give the sign-in details the user supplied. |
+| `cancel_run(run_id)` | Stop a run (only when the user asks). |
+| `pause_run(run_id)` / `resume_run(run_id)` | Hold or continue a run (only when the user asks). |
+| `get_scenario_format()` | The scenario YAML format (call once, then write scenarios yourself). |
+| `analyze_project(path)` | Read a project folder (stack, start command, routes, tests) and register it. |
+| `list_projects()` | Projects known to LeanQA and their last result. |
+| `list_scenarios(project_id)` | Scenarios of a project. |
+| `add_scenario(project_id, scenario_yaml)` | Save a journey so it runs on every future run. |
+| `run_project(project_id, scenario_ids?, wait_seconds?, approve_side_effects?, secrets?, settings?, unattended?, changed_files?, routes?, only_changed?, paths?, checks?, selector?, follow_links?)` | Run a project's saved scenarios, or only one part of it. With a `leanqa.yml` or `settings`, it starts the app, signs in per role and stops the app itself. |
+| `start_load_test(project_id, kind?, users?, duration_s?, paths?, targets?, stages?, thresholds?, rps?, role?, profile?, user_confirmed?, secrets?)` | Start a load, stress, spike, soak or burst test as a run. |
+| `get_load_stats(run_id)` | Live numbers of a load test (visitors, requests/s, p50/p95/p99, failures, 429s, stage), or its result per stage. |
+| `adjust_load(run_id, users?, rps?, extend_s?, next_stage?)` | Change a running load test. |
+| `get_load_test_format()` | Each kind of load test, its defaults, thresholds and safety rules. |
+| `get_project_file_format(project_path?)` | The `leanqa.yml` format; with a path, a file suggested from that project's code. |
+| `answer_run_setup(run_id, start_app?, submit_forms?, signin?)` | Answer every decision of a run in one call, before the browser opens. |
+| `accept_baseline(run_id, issue_ids?)` | Accept a run's issues as known: later reports show only new ones. |
+| `list_untested(run_id)` | Routes that were not tested, each with its reason. |
+| `get_capabilities()` | Every kind of check, how to test one part, the settings, and what LeanQA does not test. |
+| `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. |
+| `get_user_actions(run_id)` | Everything a person did during the run, with where the run was and the effect. |
+| `get_settings(project_id)` | Every project setting with its value and where it comes from (project, global, default). |
+| `update_project_settings(project_id, changes, user_confirmed?)` | Change settings of one project only. `allow_destructive` needs `user_confirmed=true`. |
+| `get_ai_status()` | Models configured (cheapest first), and what having none means for the agent's tokens. |
+| `find_app_url(project_id)` | Ask the configured model where the app runs and store the answer. |
+| `suggest_scenarios(project_id, goal?)` | Ask the configured model for journey scenarios and save them. |
+| `update_scenario(scenario_id, scenario_yaml?, enabled?)` / `delete_scenario(scenario_id)` | Change, turn off or delete a saved scenario. |
+| `clear_baseline(project_id)` | Forget accepted issues and visual baselines (only when the user asks). |
+| `export_report(run_id, format?)` | Write the full report as `json`, `xml` (JUnit) or `html`; returns the file path. |
+
+`test_website` parameters:
+
+- `url`: where the app runs, for example `http://localhost:3000`. A deeper path starts the crawl there.
+- `goal`: plain words: "everything", "forms and validation", "accessibility on mobile", "broken
+  links". Empty means the full check. Recognised goals cost no AI.
+- `scenarios`: journeys as YAML text or a list of objects (format: `get_scenario_format`). Writing
+  them yourself is exact and free; a journey given only in words needs a text model.
+- `project_path`: absolute path of the source folder, so LeanQA can use the routes and existing tests
+  and start the app if it is not running.
+- `wait_seconds` (default 45, max `LEANQA_AGENT_WAIT_MAX_S`, 300): how long to wait before returning. If
+  the run is still going, the report's `NEXT` line says how long to `wait_run`.
+- `approve_side_effects`: `true` only if the user agreed that LeanQA may submit test data into forms
+  and start the app. Otherwise the run pauses and asks.
+
+## Recommended workflow for an agent
+
+When the user says "connect to LeanQA":
+
+1. Call `connect(project_path, url, capabilities, context)` and fill what it lists as missing with
+   `set_project_context`.
+2. Call `test_website(url, goal)`; for a specific journey, call `get_scenario_format` once and pass
+   `scenarios`.
+3. Every report ends with `STATE`, `PROGRESS` and `NEXT`. While `STATE: running`, call the `wait_run`
+   that `NEXT` gives (or run `leanqa wait RUN_ID` in a background shell): waiting costs no tokens.
+4. `STATE: needs_agent`: answer each `REQUEST #id` with `answer_request`, or decline it.
+   `STATE: needs_user`: ask the user and relay the answer.
+5. `STATE: done`: read details with `get_issue(issue_id)` only for the issues you will fix, fix the code,
+   then run again to verify.
+
+The full protocol (states, progress, request kinds, rules, exit codes): [protocol.md](protocol.md).
+The same guide is served to agents in the MCP server instructions and at `/llms.txt`.
+
+## Runs that need nobody
+
+Commit a [`leanqa.yml`](project-file.md) (or pass the same keys as `settings`) with `unattended: true`:
+
+1. `get_project_file_format(project_path)` once; write the file it suggests, and set the environment
+   variables its roles name (test accounts are never written in the file).
+2. `run_project(project_id, unattended=true)`: LeanQA starts the app on a throwaway database, tests
+   signed out and then as each role, keeps the browser from reaching other hosts, stops the app and
+   returns. It never stops in `needs_user` or `needs_agent`; whatever the file does not declare gets the
+   safe answer and is listed once as a note.
+3. `accept_baseline(run_id)` after the first run. Later reports list only new issues (grouped by rule),
+   with counts of fixed and still-open ones.
+4. After editing code, pass `changed_files` to test the routes those files serve first.
+
+A failed start ends the run with the command, its exit code and the last lines of its output.
+
+## Requests and permissions
+
+A run can pause in three states; every report shows them:
+
+- `STATE: needs_agent` (`waiting_agent`): LeanQA needs something it could not find by itself: a text
+  answer no model gave, a test account, a one-time code from the database, or the result of an
+  `ask_agent` step. The report shows `REQUEST #id [kind]` with the expected answer format; answer with
+  `answer_request` or decline. Only kinds the agent declared in `connect` are sent. At most 8 per run;
+  without an answer the run continues after 300 seconds.
+- `STATE: needs_user` (`waiting_permission`): LeanQA wants to start the app with a shell command, submit
+  test data into forms, or let the agent run a seeder or a command. The report shows `PERMISSION #id ...
+  needs the user's consent`. The agent should ask the user and relay the decision with
+  `answer_permission`; the user can also answer in the panel. Unanswered requests are denied after 15
+  minutes.
+- `STATE: needs_user` (`waiting_signin`): a sign-in screen asks for details nobody gave. Ask the user,
+  then `answer_signin`.
+
+## Without MCP: plain HTTP
+
+Agents (or scripts) without MCP can use two endpoints that answer in plain text:
+
+```sh
+curl -s -X POST http://localhost:7878/api/agent/test \
+  -H 'Content-Type: application/json' \
+  -d '{"url": "http://127.0.0.1:8765", "goal": "broken links"}'
+```
+
+```text
+Run 4a6b7371a914: FAILED in 8s. Scenarios: 2/2 passed. Pages: 7. Issues: 6 (3 high, 3 medium). AI: 0 calls, $0.0000.
+Panel: http://127.0.0.1:7878/runs/4a6b7371a914
+Issues (6 of 6, worst first):
+[high] network: Server error 500 on GET http://127.0.0.1:8765/api/items (/products) #53bedefff63d
+[high] console: Uncaught JavaScript exception: Cannot read properties of undefined (reading 'join') (/products) #86629c411e89
+[high] console: Uncaught JavaScript exception: undefinedFunctionCall is not defined (/products) #70ab737af9b9
+[medium] link: Link is broken (404): http://127.0.0.1:8765/sale (/) #605bc33a44c6
+[medium] image: Broken image: hero-missing.png (/) #5d4b4463ea10
+[medium] console: Console error: Failed to initialise analytics: missing key (/) #717657e7219c
+```
+
+The body accepts the same fields as `test_website`. To wait for a run that was still going:
+
+```sh
+curl -s "http://localhost:7878/api/agent/runs/RUN_ID?wait_seconds=60"
+# or block until it finishes or needs input, then read the exit code (0 passed, 1 problems, 2 input):
+leanqa wait RUN_ID
+```
+
+`POST /api/agent/connect`, `POST /api/agent/projects/{id}/context` and
+`POST /api/agent/requests/{id}` cover the rest of the protocol ([protocol.md](protocol.md#without-mcp)).
+
+Everything else (issues, permissions, questions) is in the JSON API: [api.md](api.md).
+
+## Snippet for your project's `AGENTS.md`
+
+Paste this into the `AGENTS.md` (or the equivalent rules file) of a web project:
+
+```markdown
+## Browser testing with LeanQA
+
+LeanQA is running at http://localhost:7878 (MCP: http://localhost:7878/mcp). Use it instead of
+driving a browser yourself.
+
+- Once per session, call `connect(project_path="<absolute path>", url="http://localhost:3000",
+  capabilities=["read_code", "db_query"], context="<what the app does>")`.
+- After changing anything a user can see (pages, forms, styles, client-side code), call
+  `test_website(url="http://localhost:3000", goal="<what you changed, in a few words>")`.
+- To check a specific journey, call `get_scenario_format` once and pass the steps as `scenarios`.
+  Prefer role/label/text targets.
+- Follow the `NEXT:` line of every result. While `STATE: running`, call `wait_run` as it says.
+- `STATE: needs_agent`: answer each `REQUEST #id` with `answer_request`; decline when you cannot.
+  Never invent data.
+- Fix critical and high issues before you finish; open details with `get_issue(issue_id)`.
+- Never set `approve_side_effects=true` unless the user agreed. If a run asks for permission,
+  ask the user and relay the answer with `answer_permission`.
+- Without MCP: `curl -s -X POST http://localhost:7878/api/agent/test -H 'Content-Type: application/json'
+  -d '{"url": "http://localhost:3000", "goal": "..."}'`
+```
+
+Replace `http://localhost:3000` with your app's address.
+
+## Testing one part
+
+When the user asks to test a page, a feature or a component, test exactly that:
+
+```text
+test_website(url, paths=["/checkout", "/cart"], checks=["forms", "a11y", "api"], selector="#payment",
+             follow_links=false)
+```
+
+- `paths`: pages to test; `/admin` also covers what is under it, `/orders/:id` one level. Nothing else is
+  opened, and routes outside the paths are not reported as untested.
+- `checks`: any of `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`,
+  `clicks`, `forms`, `keyboard`, `slow_network`, `nav_resilience`, `not_found`, `api`, `mobile`, `tablet`.
+  Default: every page check plus `clicks`, `forms`, `keyboard` and `api`. Console errors and failed
+  requests are always watched.
+- `selector`: one component. Accessibility, clicks and forms stay inside it; the other page checks still
+  look at the whole page and say so in the coverage (`(whole page)`).
+- `follow_links`: also the pages those pages link to, inside the same paths.
+
+The report starts with a `SCOPE:` line and ends with `SCOPE COMPLETE` or `SCOPE INCOMPLETE`;
+`get_coverage(run_id)` lists every check that did not run, per page, with the reason. Do not tell the user a
+part was tested when the coverage says it was not.
+
+## What the user does is reported to you
+
+A person can pause, resume or cancel a run (test bar or panel), close the test window, hide the bar,
+allow or refuse a permission, answer a request or give sign-in details in the panel, or change settings
+while it runs. Each is recorded with who did it, where the run was, and the effect on the results, and
+appears under `USER ACTIONS` in the next report (`NEW` the first time). `wait_run` returns as soon as it
+happens. Tell your user, and do not undo it or restart the run unless they ask. `get_user_actions(run_id)`
+lists them all.

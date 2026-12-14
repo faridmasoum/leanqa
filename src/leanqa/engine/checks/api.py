@@ -1,0 +1,361 @@
+"""Backend checks on the app's own API, from the calls its pages make.
+
+Passive (every same-origin XHR/fetch answer the browser receives, nothing extra is sent):
+- a stack trace, SQL error or server path in the answer (it tells attackers how the server is built);
+- secrets in a JSON answer (password hashes, private keys, card numbers);
+- an answer that says it is JSON but is not;
+- an error reported with HTTP 200 (clients that check the status miss it);
+- slow answers.
+
+Active and safe (GET only, read-only): a call made while signed in is repeated without the session (no cookies, no
+Authorization header). When it still answers with the signed-in account's own data, anyone can read it.
+
+Active with side effects, only with the user's consent to submit test data: a syntactically broken JSON body is sent
+to each POST/PUT/PATCH endpoint the pages used. Broken JSON cannot create anything; a 5xx means the endpoint
+crashes on bad input instead of answering 400.
+
+At the end of the run, an OpenAPI/Swagger description (if the app serves one) is compared with what was called:
+endpoints no page used are listed as untested, so the report never implies they were checked.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+from ..context import url_pattern
+
+if TYPE_CHECKING:
+    from playwright.async_api import Request, Response
+
+    from ..context import RunContext
+    from .monitor import PageMonitor
+
+MAX_BODY = 2_000_000
+SLOW_MS = (3000, 8000)  # low, medium
+MAX_REPLAYS = 15
+MAX_MALFORMED = 10
+LEAK = re.compile(
+    r"Traceback \(most recent call last\)|\bat [\w$.]+\([\w$]+\.(java|kt|scala):\d+\)|SQLSTATE\[|You have an error in "
+    r"your SQL syntax|syntax error at or near|\bORA-\d{5}\b|PDOException|ActiveRecord::\w+Error|django\.db\.\w+|"
+    r"SequelizeDatabaseError|PrismaClient\w*Error|Stack trace:\s*\n\s*#0|\.php on line \d+|Fatal error: |"
+    r"Exception in thread \"|(?:/var/www|/home/\w+|/usr/src/app|[A-Z]:\\\\(?:inetpub|Users))[/\\][\w./\\-]+\.\w{2,4}"
+    r"|\n\s+at [\w.<>$]+ \((?:/|[A-Z]:\\)[^)]+:\d+:\d+\)",
+)
+SECRET_KEYS = re.compile(
+    r"^(password|passwd|password_?hash|hashed_?password|pass_?hash|salt|secret_?key|private_?key|client_?secret|"
+    r"card_?number|cvv|cvc|ssn|social_?security_?number|otp_?secret|two_?factor_?secret|remember_?token)$", re.I,
+)
+ERROR_BODY = re.compile(r'^\s*\{\s*"(error|errors|exception)"\s*:', re.I)
+OPENAPI_PATHS = ("/openapi.json", "/swagger.json", "/api/openapi.json", "/api/swagger.json", "/v3/api-docs",
+                 "/api-docs", "/api/docs/openapi.json", "/docs/openapi.json", "/api/schema/")
+METHODS = ("get", "post", "put", "patch", "delete")
+
+
+class ApiChecks:
+    def __init__(self, ctx: RunContext):
+        self.ctx = ctx
+        self.endpoints: dict[str, dict[str, Any]] = {}  # "GET host/path/{id}" -> what was seen and checked
+        self.replayed: set[str] = set()
+        self.malformed: set[str] = set()
+        self.reported: set[str] = set()
+
+    @staticmethod
+    def of(ctx: RunContext) -> ApiChecks:
+        if ctx.api_checks is None:
+            ctx.api_checks = ApiChecks(ctx)
+        return ctx.api_checks
+
+    def enabled(self) -> bool:
+        return self.ctx.wants("api") and self.ctx.option("check_api", True) is not False
+
+    # --- passive ---------------------------------------------------------------------------------------------
+    def observe(self, monitor: PageMonitor, request: Request, response: Response) -> asyncio.Future[Any] | None:
+        """Called by the monitor for every answer; returns the inspection task for API calls of this app."""
+        if request.resource_type not in ("xhr", "fetch") or not self.ctx.same_origin(response.url):
+            return None
+        if monitor.muted or not self.enabled():
+            return None
+        key = f"{request.method} {url_pattern(response.url.split('?')[0])}"
+        entry = self.endpoints.setdefault(key, {"method": request.method, "url": response.url.split("?")[0],
+                                                "statuses": [], "pages": [], "checks": set()})
+        if response.status not in entry["statuses"]:
+            entry["statuses"].append(response.status)
+        page_url = monitor.page.url
+        if page_url not in entry["pages"] and len(entry["pages"]) < 5:
+            entry["pages"].append(page_url)
+        self.ctx.cover(page_url, "api")
+        return asyncio.ensure_future(self._inspect(monitor, request, response, key, page_url))
+
+    async def _inspect(self, monitor: PageMonitor, request: Request, response: Response, key: str,
+                       page_url: str) -> None:
+        from .monitor import Finding
+
+        entry = self.endpoints[key]
+        status = response.status
+        try:
+            headers = {k.lower(): v for k, v in response.headers.items()}
+        except Exception:
+            headers = {}
+        if int(headers.get("content-length") or 0) > MAX_BODY:
+            return
+        try:
+            body = (await response.body())[:MAX_BODY].decode("utf-8", "replace")
+        except Exception:
+            return  # redirects and aborted calls have no body
+        entry["checks"].update({"leaks", "secrets", "json"})
+        endpoint = f"{request.method} {response.url.split('?')[0]}"
+
+        leak = LEAK.search(body)
+        if leak and status != 429:
+            snippet = body[max(0, leak.start() - 80): leak.end() + 200].strip()
+            monitor.pending.append(Finding(
+                "security", "medium", f"API answer reveals server internals: {endpoint[:110]}",
+                f"The answer to {endpoint} (HTTP {status}) contains a stack trace, a database error or a server file "
+                "path. It tells an attacker which software, queries and folders the server uses. Return a generic "
+                f"error and log the detail on the server instead (turn off debug mode).\n\nExcerpt:\n{snippet[:600]}",
+                page_url, {"resource": response.url, "status": status, "method": request.method, "endpoint": key},
+                fingerprint=f"api|leak|{key}",
+            ))
+
+        content_type = headers.get("content-type", "")
+        data: Any = None
+        if "json" in content_type and body.strip():
+            try:
+                data = json.loads(body)
+            except ValueError:
+                monitor.pending.append(Finding(
+                    "network", "medium", f"API answer is not valid JSON: {endpoint[:110]}",
+                    f"{endpoint} says it answers JSON ({content_type}) but the body cannot be parsed, so the page's "
+                    f"code that reads it fails. Start of the answer:\n{body[:300]}",
+                    page_url, {"resource": response.url, "status": status, "endpoint": key},
+                    fingerprint=f"api|badjson|{key}",
+                ))
+        if data is not None:
+            found = _secret_fields(data)
+            if found:
+                monitor.pending.append(Finding(
+                    "security", "high", f"API answer contains secrets: {endpoint[:110]}",
+                    f"The JSON answer of {endpoint} includes {', '.join(sorted(found)[:6])}. Anyone who can open the "
+                    "page can read them in the browser's network panel. Remove these fields from the response "
+                    "(hide them in the model's serialisation).",
+                    page_url, {"resource": response.url, "fields": sorted(found)[:20], "endpoint": key},
+                    fingerprint=f"api|secret|{key}",
+                ))
+            if 200 <= status < 300 and _error_with_ok(data, body):
+                monitor.pending.append(Finding(
+                    "network", "low", f"API reports an error with HTTP {status}: {endpoint[:110]}",
+                    f"{endpoint} answered HTTP {status} (success) with an error in the body. Clients, caches and "
+                    "monitoring that look at the status miss the failure. Answer with a 4xx/5xx status.\n\n"
+                    f"Answer: {body[:300]}",
+                    page_url, {"resource": response.url, "status": status, "endpoint": key},
+                    fingerprint=f"api|error200|{key}",
+                ))
+
+        await self._timing(monitor, request, response, key, endpoint, page_url)
+        if request.method == "GET" and 200 <= status < 300 and data is not None:
+            await self._replay_signed_out(monitor, request, response, key, endpoint, body, page_url)
+        elif request.method in ("POST", "PUT", "PATCH") and status < 500:
+            await self._malformed(monitor, request, key, endpoint, page_url)
+
+    async def _timing(self, monitor: PageMonitor, request: Request, response: Response, key: str, endpoint: str,
+                      page_url: str) -> None:
+        from .monitor import Finding
+
+        try:
+            await asyncio.wait_for(response.finished(), 10)
+            timing = request.timing
+            took = timing.get("responseEnd", -1)
+        except Exception:
+            return
+        if not took or took < 0:
+            return
+        self.endpoints[key]["ms"] = max(self.endpoints[key].get("ms", 0), int(took))
+        if took >= SLOW_MS[0] and not self.ctx.throttled_until > time.time():
+            severity = "medium" if took >= SLOW_MS[1] else "low"
+            monitor.pending.append(Finding(
+                "perf", severity, f"Slow API call ({took / 1000:.1f}s): {endpoint[:110]}",
+                f"{endpoint} took {took / 1000:.1f}s to answer. The page waits for it, so visitors see a spinner or "
+                "an empty area. Check its queries (indexes, N+1) or cache the result.",
+                page_url, {"resource": response.url, "ms": int(took), "endpoint": key},
+                fingerprint=f"api|slow|{key}",
+            ))
+
+    # --- active, safe ----------------------------------------------------------------------------------------
+    async def _replay_signed_out(self, monitor: PageMonitor, request: Request, response: Response, key: str,
+                                 endpoint: str, body: str, page_url: str) -> None:
+        """A GET made while signed in, repeated without the session. Reported only when the anonymous answer still
+        contains the signed-in account's identifier: public data (a product list) is never reported."""
+        from .monitor import Finding
+
+        if not self.ctx.signed_in or key in self.replayed or len(self.replayed) >= MAX_REPLAYS:
+            return
+        identifier = _identifier(self.ctx)
+        if not identifier or identifier.lower() not in body.lower():
+            return
+        try:
+            sent = await request.all_headers()
+        except Exception:
+            sent = dict(request.headers)
+        if not any(k.lower() in ("cookie", "authorization") for k in sent):
+            return
+        self.replayed.add(key)
+        self.endpoints[key]["checks"].add("without sign-in")
+        headers = {k: v for k, v in sent.items() if k.lower() not in ("cookie", "authorization", "x-xsrf-token",
+                                                                      "x-csrf-token") and not k.startswith(":")}
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(verify=False, follow_redirects=False, timeout=10) as client:
+                answer = await client.get(response.url, headers=headers)
+        except Exception:
+            return
+        if answer.status_code < 300 and identifier.lower() in answer.text.lower():
+            monitor.pending.append(Finding(
+                "security", "high", f"API gives the account's data without signing in: {endpoint[:100]}",
+                f"{endpoint} was called again with no cookie and no Authorization header, and it still answered "
+                f"HTTP {answer.status_code} with the signed-in account's data (it contains {_mask(identifier)}). "
+                "Anyone who knows the address can read it. Require authentication on this endpoint.",
+                page_url, {"resource": response.url, "status": answer.status_code, "endpoint": key},
+                fingerprint=f"api|noauth|{key}",
+            ))
+
+    # --- active, with consent ----------------------------------------------------------------------------------
+    async def _malformed(self, monitor: PageMonitor, request: Request, key: str, endpoint: str,
+                         page_url: str) -> None:
+        from .monitor import Finding
+
+        if key in self.malformed or len(self.malformed) >= MAX_MALFORMED or self.ctx.forms_allowed is not True:
+            return
+        content_type = (request.headers.get("content-type") or "").lower()
+        if "json" not in content_type:
+            return
+        self.malformed.add(key)
+        self.endpoints[key]["checks"].add("malformed body")
+        try:
+            headers = {k: v for k, v in (await request.all_headers()).items() if not k.startswith(":")
+                       and k.lower() not in ("content-length", "host")}
+            answer = await monitor.page.context.request.fetch(
+                request.url, method=request.method, headers=headers, data='{"leanqa": ', timeout=10000,
+                fail_on_status_code=False, max_redirects=0,
+            )
+            status = answer.status
+            text = (await answer.text())[:400]
+        except Exception:
+            return
+        if status >= 500:
+            monitor.pending.append(Finding(
+                "network", "high", f"API crashes on a malformed request (HTTP {status}): {endpoint[:100]}",
+                f"{endpoint} was sent a broken JSON body (`{{\"leanqa\": `) and answered HTTP {status}. Bad input "
+                "must be answered with 400, not a server error: a crash on input is often a way in for attacks "
+                f"and fills the error logs.\n\nAnswer: {text}",
+                page_url, {"resource": request.url, "status": status, "endpoint": key},
+                fingerprint=f"api|malformed|{key}",
+            ))
+
+    # --- end of the run --------------------------------------------------------------------------------------
+    async def finish(self) -> None:
+        """Compare an OpenAPI description, if the app serves one, with the endpoints the pages called."""
+        ctx = self.ctx
+        if not self.enabled() or not ctx.base_url.startswith("http"):
+            return
+        spec = await _openapi(ctx.base_url)
+        if spec is None:
+            return
+        documented = _documented(spec)
+        if not documented:
+            return
+        seen = {(e["method"], urlsplit(e["url"]).path) for e in self.endpoints.values()}
+        untested = []
+        for method, path in documented:
+            pattern = re.compile("^" + re.sub(r"\\\{[^}]+\\\}", "[^/]+", re.escape(path)) + "/?$")
+            if not any(m == method and pattern.match(p) for m, p in seen):
+                untested.append(f"{method} {path}")
+        ctx.api_untested = untested
+        ctx.log(f"API description found: {len(documented)} endpoints documented, {len(documented) - len(untested)} "
+                f"called by the pages that were opened, {len(untested)} not called (listed in the coverage)")
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "called": [{"endpoint": k, "statuses": e["statuses"], "checks": sorted(e["checks"]),
+                        "ms": e.get("ms")} for k, e in list(self.endpoints.items())[:200]],
+            "untested": (self.ctx.api_untested or [])[:200],
+        }
+
+
+def _secret_fields(data: Any, depth: int = 0, found: set[str] | None = None) -> set[str]:
+    found = set() if found is None else found
+    if depth > 6 or len(found) > 20:
+        return found
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if SECRET_KEYS.match(str(key)) and isinstance(value, str) and len(value) >= 4:
+                found.add(str(key))
+            elif isinstance(value, (dict, list)):
+                _secret_fields(value, depth + 1, found)
+    elif isinstance(data, list):
+        for item in data[:50]:
+            _secret_fields(item, depth + 1, found)
+    return found
+
+
+def _error_with_ok(data: Any, body: str) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if data.get("success") is False or str(data.get("status", "")).lower() in ("error", "fail", "failed"):
+        return True
+    return bool(ERROR_BODY.match(body)) and len(data) <= 3 and bool(data.get("error") or data.get("exception"))
+
+
+def _identifier(ctx: RunContext) -> str:
+    state = ctx.auth
+    values = getattr(state, "values", None) or {}
+    value = str(values.get("identifier") or "").strip()
+    return value if len(value) >= 4 else ""
+
+
+def _mask(value: str) -> str:
+    return value[:2] + "…" + value[-2:] if len(value) > 6 else "•••"
+
+
+async def _openapi(base_url: str) -> dict[str, Any] | None:
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=5, follow_redirects=True) as client:
+            for path in OPENAPI_PATHS:
+                try:
+                    answer = await client.get(base_url.rstrip("/") + path)
+                except Exception:
+                    continue
+                if answer.status_code == 200 and "json" in answer.headers.get("content-type", ""):
+                    try:
+                        data = answer.json()
+                    except ValueError:
+                        continue
+                    if isinstance(data, dict) and isinstance(data.get("paths"), dict):
+                        return data
+    except Exception:
+        return None
+    return None
+
+
+def _documented(spec: dict[str, Any]) -> list[tuple[str, str]]:
+    prefix = ""
+    servers = spec.get("servers")
+    if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+        prefix = urlsplit(str(servers[0].get("url") or "")).path.rstrip("/")
+    elif spec.get("basePath"):
+        prefix = str(spec["basePath"]).rstrip("/")
+    out = []
+    for path, item in (spec.get("paths") or {}).items():
+        if not isinstance(item, dict):
+            continue
+        for method in METHODS:
+            if method in item:
+                out.append((method.upper(), prefix + str(path)))
+    return out[:1000]

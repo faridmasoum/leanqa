@@ -1,0 +1,1764 @@
+"""The application core: projects, scenarios, the run queue, permissions and live events.
+
+The web panel, the command line and the MCP server are thin layers over :class:`LeanQA`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import launcher, notify, project_settings, projectfile
+from .ai.router import AiRouter
+from .analyzer import analyze_project
+from .analyzer.ai_resolve import resolve_with_ai
+from .analyzer.data_hints import find_data
+from .analyzer.detect import walk
+from .analyzer.runtime import asset_refs, origin_of
+from .config import Settings, get_settings
+from .db import Database, get_db, new_id
+from .engine.browser import BrowserManager
+from .engine.context import SEVERITIES, RunContext
+from .engine.network import NetworkGuard
+from .engine.progress import Progress
+from .engine.runner import execute_run, expand_for_roles
+from .mcp import protocol
+from .scenarios import generator
+from .scenarios.model import Scenario, ScenarioError
+from .secrets import Secrets, env_file_path, read_env_file
+
+EDITABLE_SETTINGS = {
+    "ai_mode": str, "ai_budget_usd": float, "headless": bool, "extension": bool, "max_parallel": int,
+    "agent_help": bool, "step_timeout_ms": int, "trace": bool, "record_video": bool, "show_bar": bool,
+    "real_input": bool, "click_links": bool, "nav_timeout_ms": int, "agent_max_questions": int,
+}
+NO_MODEL_AGENT_QUESTIONS = 20  # with no text model the agent is the only one who can decide: it may be asked more
+SIGNIN_KINDS = ("identifier", "password", "otp", "extra")
+ACTIVE = ("queued", "starting", "running", "waiting_permission", "waiting_agent", "waiting_signin", "paused")
+PERMISSION_TIMEOUT_S = 900
+PROGRESS_PHASES = {"starting": "starting"}  # run status -> progress phase (the runner sets the later ones)
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+OUTPUT_LINES = 400  # lines of a started command's output kept in memory (the tail explains a failure)
+TAIL_LINES = 30
+SETUP_QUESTIONS = {
+    "start_app": "start and stop the app itself (start_app: true|false)",
+    "submit_forms": "submit test data (empty, invalid and hostile values) into forms (submit_forms: true|false)",
+    "signin": "when a page asks to sign in and no account is declared: skip it, or ask (signin: skip|ask)",
+}
+SAFE_ANSWERS = {"start_app": False, "submit_forms": False, "signin": "skip"}
+STACK_FRAME = re.compile(r'^\s*(at\s|File "|\^|~+$|\.\.\.)')
+
+
+def _exit_reason(output: list[str]) -> str:
+    """The line most likely to say why a start command died: an error message, not a stack frame."""
+    lines = [line.strip() for line in output if line.strip() and not STACK_FRAME.match(line)]
+    for line in reversed(lines):
+        if "error" in line.lower():
+            return line[:300]
+    return lines[-1][:300] if lines else ""
+
+
+def _failure(command: str, code: int | None, output: list[str], what: str = "failed") -> str:
+    """How a project command failed: the command, its exit code and the last lines it printed."""
+    reason = _exit_reason(output)
+    tail = "\n".join(line[:300] for line in output[-TAIL_LINES:])
+    head = f"`{command}` {what}" + (f" with exit code {code}" if code is not None else "")
+    return head + (f": {reason}" if reason else "") + (f"\nLast lines of its output:\n{tail}" if tail else "")
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _fill(text: str, values: dict[str, str]) -> str:
+    return re.sub(r"\{(port|tmp|project)\}", lambda m: values[m.group(1)], text)
+
+
+def _kill_tree(pid: int, *, force: bool) -> None:
+    """Stop a started app together with the children its shell spawned."""
+    if sys.platform == "win32":  # no process groups there; taskkill /T walks the tree
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", *(["/F"] if force else [])],
+            capture_output=True, check=False,
+        )
+        return
+    os.killpg(os.getpgid(pid), signal.SIGKILL if force else signal.SIGTERM)
+
+
+class NotFound(LookupError):
+    pass
+
+
+async def _terminate(process: asyncio.subprocess.Process) -> None:
+    try:
+        _kill_tree(process.pid, force=False)
+        await asyncio.wait_for(process.wait(), 8)
+    except (ProcessLookupError, PermissionError):
+        pass
+    except TimeoutError:
+        try:
+            _kill_tree(process.pid, force=True)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+async def _asset_refs_of(url: str) -> list[str]:
+    """Scripts and stylesheets the start page loads from another local server."""
+    try:
+        async with httpx.AsyncClient(timeout=8, verify=False, follow_redirects=True) as client:
+            response = await client.get(url, headers={"Accept": "text/html"})
+    except Exception:
+        return []
+    if "html" not in response.headers.get("content-type", ""):
+        return []
+    return asset_refs(response.text[:500_000], str(response.url))
+
+
+async def _answers(url: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=4, verify=False) as client:
+            await client.get(url)
+        return True
+    except Exception:
+        return False
+
+
+def _serves_root(analysis: dict[str, Any]) -> bool:
+    """The project's own code answers at "/" (so a 404 there means another server owns the port)."""
+    return any(r.get("path") == "/" and r.get("method") in ("GET", "PAGE") and r.get("framework") != "static file"
+               for r in analysis.get("routes") or [])
+
+
+class Hub:
+    """Fan-out of live events to every connected panel or agent."""
+
+    def __init__(self) -> None:
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2000)
+        self._subscribers.add(queue)
+        return queue
+
+    @property
+    def listening(self) -> bool:
+        """Whether anyone (the panel, the terminal) would see a request right now."""
+        return bool(self._subscribers)
+
+    def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        self._subscribers.discard(queue)
+
+    def publish(self, event: dict[str, Any]) -> None:
+        for queue in list(self._subscribers):
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                pass  # a stalled client must not slow down a test run
+
+
+class LeanQA:
+    def __init__(self, settings: Settings | None = None, db: Database | None = None):
+        self.base_settings = settings or get_settings()
+        self.db = db or get_db()
+        self.hub = Hub()
+        self.db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self.browser = BrowserManager(self.settings)
+        self._gate: asyncio.Semaphore | None = None
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self.contexts: dict[str, RunContext] = {}
+        self._waiters: dict[str, asyncio.Future[Any]] = {}
+        self._actions_told: dict[str, int] = {}  # run id -> the last user action the agent was told about
+        self._changes: dict[str, asyncio.Event] = {}  # run id -> set when its status changes (see wait_for_change)
+        self._agent_requests: dict[str, int] = {}  # run id -> requests sent to the agent
+        # Pending "how do I sign in?" requests. Kept in memory only: what people type there is never written to
+        # disk unless they ask for it to be remembered.
+        self._signin_requests: dict[str, dict[str, Any]] = {}
+        self._apps: dict[str, asyncio.subprocess.Process] = {}
+        self._asset_apps: dict[str, asyncio.subprocess.Process] = {}  # e.g. Vite next to Laravel, started by us
+        self._compose: dict[str, tuple[str, list[str]]] = {}  # project id -> (folder, compose files) we started
+        self._paused: dict[str, list[str]] = {}  # project id -> other containers we stopped to free a port
+        self.api_url = ""  # where the panel and its API answer, once the server runs (the test bar's buttons use it)
+        self._before_pause: dict[str, str] = {}  # run id -> its status when it was paused
+        self._pauses_told: dict[str, float] = {}  # run id -> the pause the agent was last told about
+        # run id -> secret values given for that run only (run_project/test_website ``secrets``): kept in memory,
+        # never in the run's stored options, dropped when the run starts using them.
+        self._run_secrets: dict[str, dict[str, str]] = {}
+        self._managed: dict[str, dict[str, Any]] = {}  # run id -> an app started from the project file (see app:)
+        self.docker = launcher.Docker()
+        # Runs that were active when the process last stopped can never finish.
+        self.db.execute(
+            f"UPDATE runs SET status = 'error', error = 'LeanQA was stopped during this run' "
+            f"WHERE status IN ({', '.join('?' for _ in ACTIVE)})", ACTIVE,
+        )
+        self.db.execute("UPDATE permissions SET status = 'denied' WHERE status = 'pending'")
+        self.db.execute("UPDATE questions SET status = 'expired' WHERE status = 'pending'")
+
+    # --- settings -----------------------------------------------------------
+    @property
+    def settings(self) -> Settings:
+        """Environment settings with the overrides saved from the panel applied on top."""
+        overrides: dict[str, Any] = {}
+        for row in self.db.query("SELECT key, value FROM kv"):
+            caster = EDITABLE_SETTINGS.get(row["key"])
+            if caster is bool:
+                overrides[row["key"]] = row["value"] == "true"
+            elif caster:
+                overrides[row["key"]] = caster(row["value"])
+        return self.base_settings.model_copy(update=overrides) if overrides else self.base_settings
+
+    def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        for key, value in values.items():
+            caster = EDITABLE_SETTINGS.get(key)
+            if caster is None:
+                continue
+            if key == "ai_mode" and value not in ("off", "minimal", "full"):
+                raise ValueError("ai_mode must be off, minimal or full")
+            stored = ("true" if value else "false") if caster is bool else str(caster(value))
+            self.db.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", [key, stored])
+        self.browser.settings = self.settings
+        self._gate = None
+        return self.settings.public_dict()
+
+    def router(self, settings: Settings | None = None) -> AiRouter:
+        return AiRouter(settings or self.settings, self.db)
+
+    # --- projects -----------------------------------------------------------
+    def project(self, project_id: str) -> dict[str, Any]:
+        project = self.db.get("projects", project_id)
+        if project is None:
+            raise NotFound(f"project {project_id} does not exist")
+        return project
+
+    def projects(self) -> list[dict[str, Any]]:
+        projects = self.db.query("SELECT * FROM projects ORDER BY created_at DESC")
+        for project in projects:
+            project["last_run"] = self.db.one(
+                "SELECT id, status, summary, created_at FROM runs WHERE project_id = ? ORDER BY created_at DESC LIMIT 1",
+                [project["id"]],
+            )
+            project["scenario_count"] = (self.db.one(
+                "SELECT COUNT(*) AS n FROM scenarios WHERE project_id = ?", [project["id"]]) or {}).get("n", 0)
+        return projects
+
+    async def create_project(self, *, path: str = "", base_url: str = "", name: str = "",
+                             start_command: str | None = None, settings: dict[str, Any] | None = None,
+                             with_outline: bool = True) -> dict[str, Any]:
+        """Register a project from a folder, a URL, or both. A folder is analysed immediately."""
+        path = str(Path(path).expanduser().resolve()) if path else ""
+        if not path and not base_url:
+            raise ValueError("give a project folder, a URL, or both")
+        if path and not Path(path).is_dir():
+            raise ValueError(f"folder not found: {path}")
+        analysis: dict[str, Any] = {}
+        if path:
+            analysis = await asyncio.to_thread(analyze_project, path, with_outline=with_outline)
+        user_url = bool(base_url)
+        if path and not base_url:
+            analysis = await self._consult_ai_if_unsure(path, analysis)
+        target = self._best_target(analysis)
+        if not base_url and target:
+            base_url = target["base_url"]
+        if start_command is None:
+            start_command = target["command"] if target else ""
+        if not name:
+            name = Path(path).name if path else (urlsplit(base_url).netloc or base_url)
+        project = self.db.insert("projects", {
+            "name": name, "path": path, "base_url": base_url.rstrip("/"), "start_command": start_command,
+            "settings": {**(settings or {}), "base_url_source": "user" if user_url else "auto"}, "analysis": analysis,
+        })
+        self.reset_scenarios(project["id"], keep_custom=False)
+        return self.project(project["id"])
+
+    def find_project_by_path(self, path: str) -> dict[str, Any] | None:
+        folder = str(Path(path).expanduser().resolve())
+        return self.db.one("SELECT * FROM projects WHERE path = ? ORDER BY created_at DESC LIMIT 1", [folder])
+
+    def find_project_by_url(self, base_url: str) -> dict[str, Any] | None:
+        return self.db.one("SELECT * FROM projects WHERE base_url = ? ORDER BY created_at DESC LIMIT 1",
+                           [base_url.rstrip("/")])
+
+    async def reanalyze(self, project_id: str, *, with_outline: bool = True) -> dict[str, Any]:
+        """Read the folder again. Unless the person set the URL themselves, the URL and start command follow."""
+        project = self.project(project_id)
+        if not project["path"]:
+            raise ValueError("this project has no folder to analyse")
+        analysis = await asyncio.to_thread(analyze_project, project["path"], with_outline=with_outline)
+        settings = project.get("settings") or {}
+        values: dict[str, Any] = {}
+        if settings.get("base_url_source", "auto") != "user":
+            analysis = await self._consult_ai_if_unsure(project["path"], analysis, project_id)
+            target = self._best_target(analysis)
+            if target:
+                values = {"base_url": target["base_url"].rstrip("/"), "start_command": target["command"],
+                          "settings": {**settings, "base_url_source": "auto"}}
+        analysis["sitemap"] = (project.get("analysis") or {}).get("sitemap", []) if not values or \
+            values["base_url"] == project["base_url"] else []
+        self.db.update("projects", project_id, {"analysis": analysis, **values})
+        self.reset_scenarios(project_id, keep_custom=True)
+        return self.project(project_id)
+
+    def update_project(self, project_id: str, values: dict[str, Any]) -> dict[str, Any]:
+        project = self.project(project_id)
+        allowed = {k: v for k, v in values.items() if k in ("name", "base_url", "start_command", "settings")}
+        incoming = allowed.get("settings")
+        if isinstance(incoming, dict):  # the keys LeanQA reads are checked; a wrong value is refused, not stored
+            known = project_settings.clean({k: v for k, v in incoming.items() if k in project_settings.PROJECT_KEYS})
+            incoming = {**{k: v for k, v in incoming.items() if k not in known},
+                        **{k: v for k, v in known.items() if v is not None}}
+            allowed["settings"] = incoming
+        if isinstance(incoming, dict) and isinstance(incoming.get("signin"), dict):
+            # The panel never receives the stored password, so a save without one keeps it.
+            stored = ((project.get("settings") or {}).get("signin") or {})
+            signin = {k: v for k, v in incoming["signin"].items() if k != "password_set"}
+            if "password" not in signin and stored.get("password"):
+                signin["password"] = stored["password"]
+            allowed["settings"] = {**incoming, "signin": {k: v for k, v in signin.items() if v}}
+        if "base_url" in allowed:
+            allowed["base_url"] = str(allowed["base_url"]).rstrip("/")
+        changed_target = any(k in allowed and allowed[k] != project.get(k) for k in ("base_url", "start_command"))
+        if changed_target:  # a person chose the URL: re-analysis must not overwrite it
+            allowed["settings"] = {**(project.get("settings") or {}), **(allowed.get("settings") or {}),
+                                   "base_url_source": "user"}
+        self.db.update("projects", project_id, allowed)
+        return self.project(project_id)
+
+    async def resolve_target(self, project_id: str) -> dict[str, Any]:
+        """Ask AI where the app runs, check the answer, and use it when it is better than what is stored."""
+        project = self.project(project_id)
+        if not project["path"]:
+            raise ValueError("this project has no folder to read")
+        router = self.router()
+        if not router.text_enabled:
+            raise ValueError("no text model is configured; add one in Settings or set LEANQA_TEXT_MODEL")
+        analysis = project.get("analysis") or {}
+        current = await launcher.probe(project["base_url"], root_expected=_serves_root(analysis)) \
+            if project["base_url"] else None
+        problem = "" if current is None or current.is_app else current.describe()
+        found = await resolve_with_ai(router, Path(project["path"]), analysis, problem=problem, project_id=project_id)
+        if not found:
+            raise ValueError("the model gave no usable answer")
+        values: dict[str, Any] = {"base_url": found["base_url"],
+                                  "settings": {**(project.get("settings") or {}), "base_url_source": "ai"}}
+        if found["start_command"]:
+            values["start_command"] = found["start_command"]
+        analysis = {**analysis, "runtime": {**(analysis.get("runtime") or {}), "ai": found}}
+        self.db.update("projects", project_id, {**values, "analysis": analysis})
+        return {"project": self.project(project_id), "answer": found}
+
+    @staticmethod
+    def _best_target(analysis: dict[str, Any]) -> dict[str, Any] | None:
+        ai = (analysis.get("runtime") or {}).get("ai")
+        starts = analysis.get("start") or []
+        if ai and (not starts or starts[0].get("confidence") == "low"):
+            return {"base_url": ai["base_url"], "command": ai["start_command"] or (starts[0]["command"] if starts else "")}
+        return starts[0] if starts else None
+
+    async def _consult_ai_if_unsure(self, path: str, analysis: dict[str, Any], project_id: str = "") -> dict[str, Any]:
+        """When the files do not say clearly where the app runs, ask the cheapest model once."""
+        runtime = analysis.get("runtime") or {}
+        if runtime.get("confidence") not in ("low", "none"):
+            return analysis
+        router = self.router()
+        if not router.text_enabled:
+            return analysis
+        found = await resolve_with_ai(router, Path(path), analysis, project_id=project_id,
+                                      problem="the local analysis is not sure where the app runs")
+        if found:
+            analysis = {**analysis, "runtime": {**runtime, "ai": found}}
+        return analysis
+
+    def delete_project(self, project_id: str) -> None:
+        for run in self.db.query("SELECT id FROM runs WHERE project_id = ?", [project_id]):
+            self.cancel_run(run["id"])
+        self.db.delete_project(project_id)
+
+    # --- scenarios ----------------------------------------------------------
+    def scenarios(self, project_id: str) -> list[dict[str, Any]]:
+        return self.db.query("SELECT * FROM scenarios WHERE project_id = ? ORDER BY created_at, name", [project_id])
+
+    def reset_scenarios(self, project_id: str, *, keep_custom: bool) -> None:
+        """(Re)create generated scenarios. Hand-written, AI and agent scenarios are kept."""
+        project = self.project(project_id)
+        existing = {(s["source"], s["origin"], s["name"]): s for s in self.scenarios(project_id)}
+        if not keep_custom:
+            self.db.execute("DELETE FROM scenarios WHERE project_id = ?", [project_id])
+            existing = {}
+        base = time.time()
+        for offset, item in enumerate(generator.default_scenarios(project.get("analysis") or {})):
+            known = existing.get((item["source"], item["origin"], item["name"]))
+            if known:
+                if item["source"] == "project-test":  # the project's test changed: follow it
+                    self.db.update("scenarios", known["id"], {"yaml": item["yaml"]})
+                continue
+            self.db.insert("scenarios", {**item, "project_id": project_id, "enabled": True,
+                                         "created_at": base + offset / 1000})
+
+    def save_scenario(self, project_id: str, yaml_text: str, *, source: str = "manual", scenario_id: str | None = None,
+                      enabled: bool | None = None) -> dict[str, Any]:
+        scenario = Scenario.from_yaml(yaml_text)  # raises ScenarioError with a readable message
+        if scenario_id:
+            values: dict[str, Any] = {"name": scenario.name, "yaml": yaml_text}
+            if enabled is not None:
+                values["enabled"] = enabled
+            self.db.update("scenarios", scenario_id, values)
+            return self.db.get("scenarios", scenario_id)  # type: ignore[return-value]
+        self.project(project_id)
+        return self.db.insert("scenarios", {"project_id": project_id, "name": scenario.name, "source": source,
+                                            "origin": "", "enabled": True if enabled is None else enabled,
+                                            "yaml": yaml_text})
+
+    async def suggest_scenarios(self, project_id: str, goal: str = "") -> list[dict[str, Any]]:
+        """Ask the model ladder for flow scenarios and store them (disabled until reviewed is not needed)."""
+        project = self.project(project_id)
+        router = self.router()
+        if not router.text_enabled:
+            raise ValueError("no text model is configured; add one in Settings or set LEANQA_TEXT_MODEL")
+        scenarios = await generator.plan_with_ai(router, project, goal)
+        return [self.save_scenario(project_id, s.to_yaml(), source="ai") for s in scenarios]
+
+    # --- runs -----------------------------------------------------------------
+    def run(self, run_id: str) -> dict[str, Any]:
+        run = self.db.get("runs", run_id)
+        if run is None:
+            raise NotFound(f"run {run_id} does not exist")
+        return run
+
+    def run_detail(self, run_id: str) -> dict[str, Any]:
+        run = self.run(run_id)
+        run["results"] = self.db.query("SELECT * FROM results WHERE run_id = ?", [run_id])
+        run["issues"] = self.db.query(
+            "SELECT * FROM issues WHERE run_id = ? ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+            "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, created_at", [run_id])
+        run["questions"] = self.db.query("SELECT * FROM questions WHERE run_id = ? AND status = 'pending'", [run_id])
+        run["permissions"] = self.db.query("SELECT * FROM permissions WHERE run_id = ? AND status = 'pending'", [run_id])
+        run["signin_requests"] = self.signin_requests(run_id)
+        run["project"] = self.db.one("SELECT id, name, base_url FROM projects WHERE id = ?", [run["project_id"]])
+        run["progress"] = self.progress(run_id, run)
+        ctx = self.contexts.get(run_id)
+        run["paused"] = dict(ctx.paused) if ctx is not None and ctx.paused else None
+        return run
+
+    def progress(self, run_id: str, run: dict[str, Any] | None = None) -> dict[str, Any]:
+        """How far a run is and how long it will still take (see engine.progress)."""
+        ctx = self.contexts.get(run_id)
+        if ctx is not None:
+            return ctx.progress.snapshot()
+        run = run or self.run(run_id)
+        total = len((run.get("options") or {}).get("scenarios") or [])
+        finished = run["status"] not in ACTIVE
+        elapsed = ((run.get("finished_at") or time.time()) - run["started_at"]) if run.get("started_at") else 0.0
+        return {"percent": 100 if finished else 0, "phase": "done" if finished else run["status"], "scenario": "",
+                "scenario_index": total if finished else 0, "scenario_total": total, "step_index": 0,
+                "step_total": 0, "elapsed_s": round(elapsed, 1), "eta_s": 0.0 if finished else None}
+
+    async def wait_for_change(self, run_id: str, timeout: float) -> None:
+        """Sleep until the run's status changes (a request, a pause, the end) or ``timeout`` passes. No polling:
+        an agent holding a wait_run call open costs nothing while the run works."""
+        event = self._changes.setdefault(run_id, asyncio.Event())
+        try:
+            await asyncio.wait_for(event.wait(), max(0.0, timeout))
+        except TimeoutError:
+            pass
+
+    def _changed(self, run_id: str) -> None:
+        event = self._changes.pop(run_id, None)
+        if event is not None:
+            event.set()
+
+    async def start_run(self, project_id: str, *, scenario_ids: list[str] | None = None,
+                        scenarios: list[Scenario] | None = None, options: dict[str, Any] | None = None,
+                        secrets: dict[str, str] | None = None) -> dict[str, Any]:
+        """Queue a run. ``scenarios`` are ad-hoc (not stored); otherwise the project's enabled ones run.
+        ``secrets`` (NAME -> value) exist for this run only, in memory: see leanqa.secrets."""
+        project = self.project(project_id)
+        options = dict(options or {})
+        options.pop("secrets", None)  # never stored with the run
+        spec = projectfile.resolve(project.get("path") or "", options.pop("settings", None))
+        if spec is not None:
+            options["spec"] = {**spec.model_dump(), "source": spec.source}
+        managed = spec is not None and spec.app is not None and bool(spec.app.start)
+        if not project["base_url"] and not managed:
+            raise ValueError("the project has no URL yet; set its base URL first, or declare app.start in leanqa.yml")
+        items: list[tuple[str, str, Scenario]] = []
+        scope = options.get("scope")
+        if scope:
+            from .scenarios import scope as scoping
+
+            scope = {"paths": scoping.clean_paths(scope.get("paths")),
+                     "checks": scoping.clean_checks(scope.get("checks")),
+                     "selector": str(scope.get("selector") or "").strip(),
+                     "follow_links": bool(scope.get("follow_links"))}
+            options["scope"] = scope
+            if not scenarios and not scenario_ids:  # saved or given scenarios run as they are, kept inside the scope
+                scenarios = scoping.scenarios_for_scope(scope["paths"], scope["checks"],
+                                                        follow_links=scope["follow_links"],
+                                                        selector=scope["selector"])
+                options["scope_only"] = True
+        if scenarios:
+            items = [("", "agent" if (options or {}).get("agent") else "adhoc", s) for s in scenarios]
+        else:
+            rows = self.scenarios(project_id)
+            rows = [r for r in rows if r["id"] in scenario_ids] if scenario_ids else [r for r in rows if r["enabled"]]
+            for row in rows:
+                try:
+                    items.append((row["id"], row["source"], Scenario.from_yaml(row["yaml"])))
+                except ScenarioError:
+                    continue
+        items = self._focus_on_changes(project, items, options, keep=bool(scenarios))
+        if not items:
+            raise ValueError("there is nothing to run: no enabled scenarios")
+        items = expand_for_roles(items, spec)
+        options["scenarios"] = [s.name for _, _, s in items]
+        run = self.db.insert("runs", {"project_id": project_id, "status": "queued", "options": options})
+        if secrets:
+            self._run_secrets[run["id"]] = {str(k): str(v) for k, v in secrets.items() if v is not None}
+        self._publish_status(run["id"], project_id, "queued")
+        self._tasks[run["id"]] = asyncio.create_task(self._run_task(run["id"], project, items, options))
+        return self.run(run["id"])
+
+    async def start_load_test(self, project_id: str, load: dict[str, Any] | None = None, *, profile: str = "",
+                              settings: Any = None, user_confirmed: bool = False,
+                              secrets: dict[str, str] | None = None) -> dict[str, Any]:
+        """Queue a load test as a run. ``load`` holds LoadSpec fields; ``profile`` names one of leanqa.yml's
+        load.profiles (``load`` values win over it). Raises LoadRefused when it may not run as asked."""
+        from .load.model import LoadSpec
+        from .load.run import check_allowed
+
+        project = self.project(project_id)
+        spec_file = projectfile.resolve(project.get("path") or "", settings)
+        section = spec_file.load if spec_file is not None else None
+        raw: dict[str, Any] = {}
+        if profile:
+            if section is None or profile not in section.profiles:
+                known = ", ".join(section.profiles) if section is not None and section.profiles else "none"
+                raise ValueError(f"no load profile “{profile}” in leanqa.yml (load.profiles: {known})")
+            raw = section.profiles[profile].model_dump(exclude_defaults=True)
+        raw.update({k: v for k, v in (load or {}).items() if v not in (None, "", [], {}, 0)})
+        try:
+            spec = LoadSpec.model_validate(raw)
+        except Exception as exc:
+            raise ValueError(f"load test settings: {str(exc).splitlines()[0]}; see get_load_test_format") from None
+        managed = spec_file is not None and spec_file.app is not None and bool(spec_file.app.start)
+        if not project["base_url"] and not managed:
+            raise ValueError("the project has no URL yet; set its base URL first, or declare app.start in leanqa.yml")
+        check_allowed(project["base_url"] or "http://127.0.0.1/", spec, section.allow_hosts if section else [],
+                      confirmed=user_confirmed, writes_ok=user_confirmed)
+        options: dict[str, Any] = {"kind": "load", "load": spec.model_dump(), "agent": True,
+                                   "scenarios": [f"Load test ({spec.kind})"]}
+        if spec_file is not None:
+            options["spec"] = {**spec_file.model_dump(), "source": spec_file.source}
+        run = self.db.insert("runs", {"project_id": project_id, "status": "queued", "options": options})
+        if secrets:
+            self._run_secrets[run["id"]] = {str(k): str(v) for k, v in secrets.items() if v is not None}
+        self._publish_status(run["id"], project_id, "queued")
+        self._tasks[run["id"]] = asyncio.create_task(self._run_task(run["id"], project, [], options))
+        return self.run(run["id"])
+
+    def load_stats(self, run_id: str) -> dict[str, Any]:
+        """The live numbers of a load test that runs, or its result once it ended."""
+        run = self.run(run_id)
+        if (run.get("options") or {}).get("kind") != "load":
+            raise ValueError(f"run {run_id} is not a load test")
+        ctx = self.contexts.get(run_id)
+        if ctx is not None and ctx.load_test is not None:
+            return {"status": run["status"], "live": ctx.load_test.live(),
+                    "timeline": ctx.load_test.metrics.timeline(), "plan": [s.model_dump() for s in ctx.load_test.stages],
+                    "changes": ctx.load_test.controls.changes}
+        if ctx is not None and run["status"] in ACTIVE:
+            return {"status": run["status"], "live": ctx.load_live or None}
+        return {"status": run["status"], "result": (run.get("summary") or {}).get("load")}
+
+    def adjust_load(self, run_id: str, *, by: str = "agent", **changes: Any) -> dict[str, Any]:
+        """Change a load test while it runs: users (fixed count; -1 back to the plan), rps (0: no cap), extend_s,
+        next_stage."""
+        ctx = self.contexts.get(run_id)
+        if ctx is None or ctx.load_test is None:
+            raise ValueError(f"run {run_id} is not a load test that is running now")
+        change = ctx.load_test.controls.apply(max_users=self.settings.load_max_users, **changes)
+        detail = ", ".join(f"{k}={v}" for k, v in change.items() if k != "at")
+        if by == "agent":
+            ctx.log(f"the agent changed the load test: {detail}")
+        else:  # a person, in the panel: the agent that started the run is told
+            ctx.user_action("load_adjusted", by, detail, "the load from here on follows the new values")
+        return change
+
+    def _focus_on_changes(self, project: dict[str, Any], items: list[tuple[str, str, Scenario]],
+                          options: dict[str, Any], *, keep: bool) -> list[tuple[str, str, Scenario]]:
+        """``changed_files`` (e.g. ``git diff --name-only``) and ``routes``: test those pages first, or only them
+        with ``only_changed``. Files that map to no page (a layout, a stylesheet) make it a full run."""
+        changed = [str(f).strip() for f in options.get("changed_files") or [] if str(f).strip()]
+        routes = [str(r).strip() for r in options.get("routes") or [] if str(r).strip().startswith("/")]
+        if not changed and not routes:
+            return items
+        from .analyzer.impact import routes_for_files
+
+        paths, unmapped = routes_for_files(project.get("path") or "", project.get("analysis") or {}, changed)
+        paths = list(dict.fromkeys([*routes, *paths]))
+        options["priority_paths"] = paths
+        options["impact"] = {"files": len(changed), "paths": paths[:50], "unmapped": unmapped[:20]}
+        if not options.get("only_changed") or not paths or unmapped or keep:
+            return items
+        crawl = {"start": paths, "max_pages": len(paths) + 2, "depth": 0, "use_routes": False}
+        focused = [
+            Scenario.from_dict({"name": "Changed pages", "steps": [{"crawl": crawl}, {"fuzz_forms": {"max_forms": 4}}]}),
+            Scenario.from_dict({"name": "Changed pages on a phone", "viewport": "mobile",
+                                "steps": [{"crawl": {**crawl, "interact": False}}]}),
+        ]
+        return [("", "agent", s) for s in focused]
+
+    def pause_run(self, run_id: str, by: str = "user", reason: str = "") -> dict[str, Any]:
+        """Hold a run at its next checkpoint until ``resume_run`` or ``cancel_run``. ``by``: "user:bar",
+        "user:panel", "agent", ..."""
+        ctx = self.contexts.get(run_id)
+        if ctx is None:
+            raise NotFound(f"run {run_id} is not running")
+        return ctx.request_pause(by, reason)
+
+    def resume_run(self, run_id: str, by: str = "user") -> bool:
+        ctx = self.contexts.get(run_id)
+        if ctx is None:
+            raise NotFound(f"run {run_id} is not running")
+        return ctx.resume(by)
+
+    def note_user_action(self, run_id: str, kind: str, by: str, detail: str = "", effect: str = "") -> None:
+        """A person did something about a run from outside it (the panel): kept with the run's other actions."""
+        ctx = self.contexts.get(run_id or "")
+        if ctx is not None:
+            ctx.user_action(kind, by, detail, effect)
+
+    def note_user_action_for_project(self, project_id: str, kind: str, by: str, detail: str = "",
+                                     effect: str = "") -> None:
+        for ctx in list(self.contexts.values()):
+            if ctx.project.get("id") == project_id and not ctx.cancelled.is_set():
+                ctx.user_action(kind, by, detail, effect)
+
+    def user_actions(self, run_id: str) -> list[dict[str, Any]]:
+        """What people did during the run, in order: live while it runs, from its summary afterwards."""
+        ctx = self.contexts.get(run_id)
+        if ctx is not None:
+            return list(ctx.user_actions)
+        run = self.db.get("runs", run_id) or {}
+        return list((run.get("summary") or {}).get("user_actions") or [])
+
+    def untold_user_actions(self, run_id: str) -> list[dict[str, Any]]:
+        told = self._actions_told.get(run_id, 0)
+        return [a for a in self.user_actions(run_id) if a.get("n", 0) > told]
+
+    def user_actions_told(self, run_id: str) -> None:
+        actions = self.user_actions(run_id)
+        if actions:
+            self._actions_told[run_id] = max(a.get("n", 0) for a in actions)
+
+    def pause_told(self, run_id: str, pause: dict[str, Any]) -> None:
+        """The agent has been told about this pause (it is told once, not on every wait)."""
+        self._pauses_told[run_id] = float(pause.get("at") or 0)
+
+    def pause_was_told(self, run_id: str) -> bool:
+        ctx = self.contexts.get(run_id)
+        if ctx is None or not ctx.paused:
+            return True
+        return self._pauses_told.get(run_id) == float(ctx.paused.get("at") or 0)
+
+    def _on_pause(self, run_id: str, project_id: str, info: dict[str, Any] | None) -> None:
+        if info is not None:
+            status = self.run(run_id)["status"]
+            self._before_pause[run_id] = status if status != "paused" else "running"
+            self._set_status(run_id, project_id, "paused")
+            self.hub.publish({"type": "run.paused", "run_id": run_id, "project_id": project_id, "pause": info,
+                              "ts": time.time()})
+        else:
+            self._set_status(run_id, project_id, self._before_pause.pop(run_id, "running"))
+            self.hub.publish({"type": "run.resumed", "run_id": run_id, "project_id": project_id, "ts": time.time()})
+
+    def cancel_run(self, run_id: str, by: str = "agent") -> None:
+        ctx = self.contexts.get(run_id)
+        if ctx is not None:
+            if not ctx.cancelled.is_set():
+                ctx.stopped_by = by
+                ctx.stop_info = {"by": by, "at": time.time(), "progress": ctx.progress.snapshot(),
+                                 "scenario": ctx.scenario}
+                ctx.log(f"cancelled by {by}", "warning")
+                if by.startswith("user"):
+                    ctx.user_action("cancelled", by, "", "the run stopped: the results cover only what ran before; "
+                                    "the rest was not tested")
+            ctx.cancelled.set()
+        for key, waiter in list(self._waiters.items()):
+            if key.startswith(run_id + ":") and not waiter.done():
+                waiter.set_result(None)
+        task = self._tasks.get(run_id)
+        run = self.db.get("runs", run_id)
+        if run and run["status"] in ("queued", "starting") and task and not task.done():
+            task.cancel()
+
+    async def wait_run(self, run_id: str, timeout: float | None = None) -> dict[str, Any]:
+        task = self._tasks.get(run_id)
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout)
+            except (TimeoutError, asyncio.CancelledError):
+                pass
+        return self.run(run_id)
+
+    def _durations(self, project_id: str) -> dict[str, float]:
+        """Scenario name -> seconds it took in the project's recent runs: the basis of the time-left estimate."""
+        rows = self.db.query(
+            "SELECT r.name, AVG(r.duration_ms) AS ms FROM results r JOIN runs ON runs.id = r.run_id "
+            "WHERE runs.project_id = ? AND r.status IN ('passed', 'failed') "
+            "AND runs.created_at > ? GROUP BY r.name", [project_id, time.time() - 30 * 86400])
+        return {row["name"]: float(row["ms"]) / 1000 for row in rows if row["ms"]}
+
+    async def _refresh_data_hints(self, ctx: RunContext, project: dict[str, Any]) -> dict[str, Any]:
+        """Read the test data in the project's code again (seeders, fixed codes, test values, validation rules): it
+        is cheap and keeps up with seeders that changed since the project was analysed."""
+        path = project.get("path") or ""
+        if not path or not Path(path).expanduser().is_dir():
+            return project
+        try:
+            root = Path(path).expanduser().resolve()
+            data = await asyncio.to_thread(lambda: find_data(root, list(walk(root))))
+        except Exception:
+            return project
+        analysis = {**(project.get("analysis") or {}), "data": data}
+        self.db.update("projects", project["id"], {"analysis": analysis})
+        found = [f"{len(data['accounts'])} accounts"] if data["accounts"] else []
+        if data["otp"]:
+            found.append("a fixed verification code")
+        if data["rules"]:
+            found.append(f"validation rules for {len(data['rules'])} fields")
+        if found:
+            ctx.log("test data found in the project's code: " + ", ".join(found))
+        return {**project, "analysis": analysis}
+
+    def _publish_status(self, run_id: str, project_id: str, status: str, **extra: Any) -> None:
+        event = {"type": "run.status", "run_id": run_id, "project_id": project_id, "status": status,
+                 "ts": time.time(), **extra}
+        self.db.add_event(run_id, event)
+        self.hub.publish(event)
+        self._changed(run_id)
+
+    def _set_status(self, run_id: str, project_id: str, status: str, **values: Any) -> None:
+        ctx = self.contexts.get(run_id)
+        if ctx is not None:  # time spent waiting for a person or the agent is not counted as work
+            if status.startswith("waiting_") or status == "paused":
+                ctx.progress.pause()
+            else:
+                ctx.progress.resume()
+                if status in PROGRESS_PHASES:
+                    ctx.progress.set_phase(PROGRESS_PHASES[status])
+        self.db.update("runs", run_id, {"status": status, **values})
+        self._publish_status(run_id, project_id, status, **{k: v for k, v in values.items() if k in ("summary", "error")})
+
+    async def _run_task(self, run_id: str, project: dict[str, Any], items: list[tuple[str, str, Scenario]],
+                        options: dict[str, Any]) -> None:
+        settings = project_settings.apply_overrides(self.settings, project.get("settings") or {})
+        overrides = {k: options[k] for k in ("ai_mode", "headless") if options.get(k) is not None}
+        if options.get("agent") and not (project.get("settings") or {}).get("agent_max_questions") and \
+                not AiRouter(settings, self.db).text_enabled:
+            overrides["agent_max_questions"] = max(settings.agent_max_questions, NO_MODEL_AGENT_QUESTIONS)
+        if overrides:
+            settings = settings.model_copy(update=overrides)
+        if self._gate is None:
+            self._gate = asyncio.Semaphore(max(1, settings.max_parallel))
+        project_id = project["id"]
+        router = self.router(settings)
+        ctx = RunContext(
+            run_id=run_id, project=project, settings=settings, db=self.db, emit=self.hub.publish,
+            ask_permission=lambda kind, detail: self.ask_permission(project_id, run_id, kind, detail,
+                                                                    auto=bool(options.get("auto_approve"))),
+            ai=router, options=options,
+            ask_credentials=lambda url, fields, note: self.ask_credentials(project_id, run_id, url, fields, note),
+            ask_agent=lambda kind, question, **extra: self.request_agent(run_id, project_id, kind, question, **extra),
+            progress=Progress([(s.name, [step.action for step in s.steps]) for _, _, s in items]
+                              if options.get("kind") != "load" else [("Load test", ["load"])],
+                              history=self._durations(project_id)),
+        )
+        self.contexts[run_id] = ctx
+        ctx.on_pause = lambda info: self._on_pause(run_id, project_id, info)
+        ctx.on_user_action = lambda _item: self._changed(run_id)
+        ctx.api_url = self.api_url
+        if options.get("agent") and settings.agent_help:
+            router.agent_askers[run_id] = lambda purpose, question: self.ask_agent(run_id, project_id, purpose, question)
+            router.look_askers[run_id] = lambda purpose, question, image: self.request_agent(
+                run_id, project_id, "look", f"{question}\n\nScreenshot: {image}",
+                payload={"screenshot": image}, purpose=purpose)
+        started_app = False
+        held_before = self._holds(project_id)
+        given = self._run_secrets.pop(run_id, {})
+        try:
+            ctx.spec = projectfile.from_options(options)
+            ctx.secret_store = self._secrets_for(ctx, project, given)
+            async with self._gate:
+                self._set_status(run_id, project_id, "starting", started_at=time.time())
+                if ctx.spec is not None:
+                    ctx.log(f"project file: {ctx.spec.source}" + (" (unattended)" if ctx.spec.unattended else ""))
+                    if ctx.spec.unattended:
+                        router.agent_askers.pop(run_id, None)
+                        router.look_askers.pop(run_id, None)
+                if project.get("path") and "runtime" not in (project.get("analysis") or {}) and \
+                        (project.get("settings") or {}).get("base_url_source", "auto") != "user":
+                    ctx.log("this project was analysed by an older version: reading its folder again")
+                    ctx.project = project = await self.reanalyze(project_id, with_outline=False)
+                    ctx.log(f"the app is expected at {project['base_url']}"
+                            + (f" (`{project['start_command']}`)" if project["start_command"] else ""))
+                ctx.project = project = await self._refresh_data_hints(ctx, project)
+                if options.get("kind") != "load":  # a load test submits no form and signs in only as `role`
+                    await self._decide_upfront(ctx)
+                started_app = await self._ensure_app(ctx)
+                started_app = await self._ensure_assets(ctx, started_app) or started_app
+                if ctx.spec is not None and ctx.spec.network.block_external:
+                    ctx.guard = NetworkGuard(ctx.base_url, ctx.spec.network.allow)
+                self._set_status(run_id, project_id, "running")
+                if options.get("kind") == "load":
+                    from .load.run import execute_load
+
+                    summary = await execute_load(ctx, self.browser)
+                else:
+                    summary = await execute_run(ctx, items, self.browser)
+                self._set_status(run_id, project_id, summary["status"], summary=summary, finished_at=time.time())
+        except asyncio.CancelledError:
+            self._set_status(run_id, project_id, "cancelled", finished_at=time.time())
+        except Exception as exc:
+            text = ANSI_ESCAPE.sub("", str(exc)).strip()
+            message = ctx.redact(text[:3000]) if text else exc.__class__.__name__
+            ctx.log(f"run stopped: {message}", "error")
+            self._set_status(run_id, project_id, "error", error=message, finished_at=time.time())
+        finally:
+            router.forget_run(run_id)
+            ctx.progress.finish()
+            self.contexts.pop(run_id, None)
+            self._tasks.pop(run_id, None)
+            self._agent_requests.pop(run_id, None)
+            self._changed(run_id)
+            await self._stop_managed(run_id)
+            # Also when starting failed half-way (cancelled while waiting, compose timed out): whatever this run
+            # started is stopped, not left running.
+            started_here = started_app or (not held_before and self._holds(project_id))
+            if started_here and not (project.get("settings") or {}).get("keep_app_running"):
+                await self._stop_app(project_id)
+
+    @staticmethod
+    def _secrets_for(ctx: RunContext, project: dict[str, Any], given: dict[str, str]) -> Secrets:
+        """The run's secret values: given for this run, then the project's signin.env_file, then the environment.
+        Every value is redacted from everything the run writes."""
+        file_values: dict[str, str] = {}
+        env_file = ctx.spec.signin.env_file if ctx.spec is not None else ""
+        path = env_file_path(project.get("path") or "", env_file)
+        if path is not None:
+            if path.is_file():
+                file_values = read_env_file(path)
+                ctx.log(f"read {len(file_values)} values from {path.name} (signin.env_file); none is stored")
+            else:
+                ctx.log(f"signin.env_file {env_file} was not found next to the project", "warning")
+        store = Secrets(given, file_values, on_use=ctx.add_secret)
+        for name, value in [*given.items(), *file_values.items()]:
+            store._used(name, value)
+        return store
+
+    def _holds(self, project_id: str) -> bool:
+        return any(project_id in d for d in (self._apps, self._asset_apps, self._compose, self._paused))
+
+    # --- deciding before the browser starts ---------------------------------------------
+    async def _decide_upfront(self, ctx: RunContext) -> None:
+        """With a project file, everything the run may need to ask is settled now, at once: declared answers are
+        used, an unattended run takes the safe answer for the rest, and otherwise one SETUP request lists every open
+        question (answer_run_setup). No question is asked in the middle of the run."""
+        spec = ctx.spec
+        if spec is None:
+            return
+        open_ = spec.undecided()
+        managed = spec.app is not None and bool(spec.app.start)
+        if (spec.app is None or spec.app.manage is None) and (managed or ctx.project.get("start_command")):
+            if managed or not (await self.check_target(ctx.project)).is_app:
+                open_.insert(0, "start_app")
+        if ctx.options.get("auto_approve"):
+            # approve_side_effects answers "yes" to the side effects the file leaves open (never to one it declares
+            # "no"); the rest (how to treat a sign-in screen) follows the usual rules below.
+            approved = [k for k in open_ if k in ("submit_forms", "start_app")]
+            ctx.decisions.update({k: True for k in approved})
+            if approved:
+                ctx.log("approve_side_effects allowed what leanqa.yml leaves open: " + ", ".join(approved))
+            open_ = [k for k in open_ if k not in approved]
+        if not open_:
+            return
+        if spec.unattended:
+            ctx.decisions.update({k: SAFE_ANSWERS[k] for k in open_})
+            ctx.notice("undeclared", "Some decisions were not in the project file, so the safe answer was used",
+                       "Not declared: " + "; ".join(SETUP_QUESTIONS[k] for k in open_) + ". The run went on without "
+                       "them (forms not submitted, sign-in skipped, the app not started). Declare them in leanqa.yml "
+                       "(get_project_file_format), or pass approve_side_effects=true to allow the side effects the "
+                       "file leaves open (a \"no\" in the file always wins).")
+            return
+        project_id, run_id = ctx.project["id"], ctx.run_id
+        detail = "Before testing, decide once whether LeanQA may: " + "; ".join(SETUP_QUESTIONS[k] for k in open_)
+        request = self.db.insert("permissions", {"project_id": project_id, "run_id": run_id, "kind": "run_setup",
+                                                 "detail": detail, "status": "pending", "remember": False})
+        ctx.options["_setup_keys"] = open_
+        previous = self.run(run_id)["status"]
+        self._set_status(run_id, project_id, "waiting_permission")
+        self.hub.publish({"type": "permission.request", "run_id": run_id, "project_id": project_id,
+                          "permission": request, "ts": time.time()})
+        self._call_attention("LeanQA needs a few answers before it starts", detail)
+        answer = await self._wait(f"{run_id}:permission:{request['id']}", PERMISSION_TIMEOUT_S)
+        if isinstance(answer, dict):
+            chosen = {k: answer[k] for k in open_ if k in answer}
+        elif answer is True:  # "allow" in the panel: yes to everything, and ask for sign-in details
+            chosen = {k: ("ask" if k == "signin" else True) for k in open_}
+        else:
+            chosen = {}
+        ctx.decisions.update({k: chosen.get(k, SAFE_ANSWERS[k]) for k in open_})
+        if answer is None:
+            self.db.update("permissions", request["id"], {"status": "denied"})
+        if self.run(run_id)["status"] == "waiting_permission":
+            self._set_status(run_id, project_id, previous)
+        ctx.log("decided before starting: " + ", ".join(f"{k}={v}" for k, v in ctx.decisions.items()))
+
+    def answer_run_setup(self, run_id: str, *, start_app: bool | None = None, submit_forms: bool | None = None,
+                         signin: str | None = None) -> dict[str, Any]:
+        """Answer the SETUP request of a run in one go. A question left out gets the safe answer."""
+        row = self.db.one("SELECT * FROM permissions WHERE run_id = ? AND kind = 'run_setup' AND status = 'pending' "
+                          "ORDER BY created_at DESC LIMIT 1", [run_id])
+        if row is None:
+            raise NotFound(f"run {run_id} is not waiting for setup answers")
+        if signin not in (None, "skip", "ask"):
+            raise ValueError("signin must be skip or ask")
+        answer = {k: v for k, v in (("start_app", start_app), ("submit_forms", submit_forms), ("signin", signin))
+                  if v is not None}
+        self.db.update("permissions", row["id"], {"status": "allowed"})
+        waiter = self._waiters.get(f"{run_id}:permission:{row['id']}")
+        if waiter and not waiter.done():
+            waiter.set_result(answer)
+        self.hub.publish({"type": "permission.answered", "run_id": run_id, "permission_id": row["id"],
+                          "allowed": True, "ts": time.time()})
+        return {"run_id": run_id, "answers": answer}
+
+    # --- an app started from the project file (app:) ---------------------------------------
+    async def _start_managed(self, ctx: RunContext) -> bool:
+        """Prepare and start the app exactly as the project file says: a throwaway folder and database, setup
+        commands, the server on a free port, then wait until ``ready_url`` answers. Stopped after the run."""
+        app = ctx.spec.app
+        project = ctx.project
+        cwd = project.get("path") or str(Path.cwd())
+        if app.setup and app.database != "disposable":
+            raise RuntimeError("leanqa.yml: app.setup only runs when app.database is \"disposable\" (LeanQA never "
+                               "prepares a database you keep). Point app.env at a throwaway database and declare it.")
+        port = _free_port() if app.port == "auto" else int(app.port)
+        tmp = tempfile.mkdtemp(prefix="leanqa-app-")
+        values = {"port": str(port), "tmp": tmp, "project": cwd}
+        env = {k: _fill(v, values) for k, v in app.env.items()}
+        start = _fill(app.start, values)
+        ready = _fill(app.ready_url or "http://127.0.0.1:{port}/", values)
+        state: dict[str, Any] = {"tmp": tmp, "teardown": [_fill(c, values) for c in app.teardown], "env": env,
+                                 "cwd": cwd, "process": None}
+        self._managed[ctx.run_id] = state
+        if not await ctx.ask_permission("run_command", f"Start the app from the project file in {cwd}: `{start}`"):
+            raise RuntimeError("the project file declares how to start the app, but starting it was not allowed "
+                               "(app.manage)")
+        for command in app.setup:
+            command = _fill(command, values)
+            ctx.log(f"setup: {command}")
+            code, output = await self._run_shell(ctx, command, cwd, env, float(app.timeout_s))
+            if code != 0:
+                raise RuntimeError("setup " + _failure(command, code, output))
+        origin = launcher.origin(ready)
+        ctx.project = {**project, "base_url": origin}  # this run only: the port changes every time
+        ctx.log(f"starting the app: {start}")
+        process, output = await self._spawn(ctx, start, cwd, "app", env)
+        state["process"] = process
+        deadline = time.monotonic() + float(app.timeout_s)
+        last = launcher.Probe(ready)
+        while time.monotonic() < deadline:
+            ctx.check_cancelled()
+            last = await launcher.probe(ready)
+            if last.is_app and last.status < 400:
+                ctx.log(f"the app is up at {origin}")
+                return True
+            if process.returncode is not None:
+                await asyncio.sleep(0.2)
+                raise RuntimeError(_failure(start, process.returncode, output, "exited before the app came up"))
+            await asyncio.sleep(0.5)
+        raise RuntimeError(_failure(start, None, output, f"was started, but {ready} did not answer "
+                                    f"{'200' if not last.answered else f'200 (last: {last.describe()})'} within "
+                                    f"{app.timeout_s} s"))
+
+    async def _stop_managed(self, run_id: str) -> None:
+        state = self._managed.pop(run_id, None)
+        if state is None:
+            return
+        process = state.get("process")
+        if process is not None and process.returncode is None:
+            await _terminate(process)
+        for command in state["teardown"]:
+            try:
+                await self._run_shell(None, command, state["cwd"], state["env"], 120)
+            except Exception:
+                pass
+        shutil.rmtree(state["tmp"], ignore_errors=True)
+
+    async def _run_shell(self, ctx: RunContext | None, command: str, cwd: str, env: dict[str, str],
+                         timeout: float) -> tuple[int, list[str]]:
+        """Run one project command to completion; its output is kept (and its first lines logged)."""
+        process = await asyncio.create_subprocess_shell(
+            command, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL, start_new_session=True,
+            env={**os.environ, "CI": "1", "FORCE_COLOR": "0", "NO_COLOR": "1", **env},
+        )
+        output: list[str] = []
+
+        async def pump() -> None:
+            assert process.stdout is not None
+            async for raw in process.stdout:
+                line = ANSI_ESCAPE.sub("", raw.decode("utf-8", "ignore")).rstrip()
+                if line:
+                    output.append(line)
+                    if len(output) > OUTPUT_LINES:
+                        del output[: OUTPUT_LINES // 2]
+                    if ctx is not None and len(output) <= 30:
+                        ctx.log(f"[setup] {line[:300]}")
+
+        reader = asyncio.create_task(pump())
+        try:
+            await asyncio.wait_for(process.wait(), timeout)
+        except TimeoutError:
+            await _terminate(process)
+            output.append(f"(stopped after {int(timeout)} s)")
+            return 124, output
+        except asyncio.CancelledError:
+            await _terminate(process)
+            raise
+        finally:
+            try:
+                await asyncio.wait_for(reader, 5)
+            except (TimeoutError, Exception):
+                pass
+        return process.returncode or 0, output
+
+    # --- starting the application under test --------------------------------------
+    @staticmethod
+    async def reachable(url: str) -> bool:
+        try:
+            async with httpx.AsyncClient(timeout=4, verify=False, follow_redirects=True) as client:
+                response = await client.get(url)
+                return response.status_code < 600
+        except Exception:
+            return False
+
+    async def _ensure_app(self, ctx: RunContext) -> bool:
+        """Make sure *this project* answers at its URL, starting it (with permission) when it does not.
+
+        Returns True when LeanQA started something that it must stop after the run.
+        """
+        if ctx.spec is not None and ctx.spec.app is not None and ctx.spec.app.start:
+            return await self._start_managed(ctx)
+        project = ctx.project
+        url = ctx.base_url
+        command = (project.get("start_command") or "").strip()
+        result = await self.check_target(project)
+        if result.is_app:
+            return False
+        if result.answered and not result.retry:
+            ctx.log(f"wrong server: {result.reason}", "warn")
+            if launcher.is_compose_command(command) and project.get("path"):
+                return await self._start_compose(ctx, command)
+            if await self._ask_ai_for_target(ctx, result.reason):
+                return await self._ensure_app(ctx)
+            raise RuntimeError(f"{result.reason}. Set the project's URL to where the app really runs, "
+                               "or configure a text model so LeanQA can ask AI.")
+        if not command or not project.get("path"):
+            if await self._ask_ai_for_target(ctx, f"nothing answers at {url} and no start command is known"):
+                return await self._ensure_app(ctx)
+            raise RuntimeError(
+                f"nothing answers at {url}. Start the application, or set a start command for this project."
+            )
+        if launcher.is_compose_command(command):
+            return await self._start_compose(ctx, command)
+        return await self._start_process(ctx, command)
+
+    async def check_target(self, project: dict[str, Any]) -> launcher.Probe:
+        """Does the project's own app answer at its URL (not an asset server or another project's container)?"""
+        url = project["base_url"]
+        result = await launcher.probe(url, root_expected=_serves_root(project.get("analysis") or {}))
+        if result.is_app:
+            owner = await self._foreign_owner(project, url)
+            if owner is not None:
+                result.is_app = False
+                result.reason = f"{url} is served by container “{owner.name}” of another project"
+        return result
+
+    async def _foreign_owner(self, project: dict[str, Any], url: str) -> launcher.Container | None:
+        """A container from a different compose project that publishes this URL's port."""
+        if not project.get("path") or urlsplit(url).hostname not in ("localhost", "127.0.0.1", "0.0.0.0"):
+            return None
+        if not (await self.docker.available())[0]:
+            return None
+        return await self.docker.port_owner(launcher.url_port(url), project["path"])
+
+    async def _ask_ai_for_target(self, ctx: RunContext, problem: str) -> bool:
+        """Ask the model ladder for a better URL or start command; True when the project changed."""
+        project = ctx.project
+        if not project.get("path") or ctx.options.get("_asked_ai_for_target") or ctx.ai is None:
+            return False
+        ctx.options["_asked_ai_for_target"] = True
+        if not ctx.ai.can_ask_text(ctx.run_id):
+            ctx.log("no text model is configured, so AI cannot be asked where the app runs", "warn")
+            return False
+        ctx.log(f"asking AI where the app runs ({problem})")
+        found = await resolve_with_ai(ctx.ai, Path(project["path"]), project.get("analysis") or {}, problem=problem,
+                                      run_id=ctx.run_id, project_id=project["id"])
+        if not found:
+            ctx.log("AI gave no usable answer", "warn")
+            return False
+        command = found["start_command"] or project.get("start_command") or ""
+        if found["base_url"] == ctx.base_url and command == project.get("start_command"):
+            ctx.log("AI agrees with the current URL and start command")
+            return False
+        if found["suggested_command"]:
+            ctx.log(f"AI suggested `{found['suggested_command']}`, which LeanQA will not run on its own", "warn")
+        ctx.log(f"AI says the app runs at {found['base_url']}: {found['reason']}")
+        values = {"base_url": found["base_url"], "start_command": command,
+                  "settings": {**(project.get("settings") or {}), "base_url_source": "ai"}}
+        self.db.update("projects", project["id"], values)
+        project.update(values)
+        return True
+
+    async def _stream(self, ctx: RunContext, argv: list[str], cwd: str, timeout: float) -> tuple[int, list[str]]:
+        """Run a short-lived command (e.g. ``docker compose up -d``), mirroring its output into the run log."""
+        process = await asyncio.create_subprocess_exec(
+            *argv, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL, env={**os.environ, "FORCE_COLOR": "0", "NO_COLOR": "1"},
+        )
+        output: list[str] = []
+
+        async def pump() -> None:
+            assert process.stdout is not None
+            async for raw in process.stdout:
+                line = ANSI_ESCAPE.sub("", raw.decode("utf-8", "ignore")).rstrip()
+                if line:
+                    output.append(line)
+                    if len(output) <= 80:
+                        ctx.log(f"[docker] {line[:300]}")
+
+        reader = asyncio.create_task(pump())
+        try:
+            while process.returncode is None:
+                if ctx.cancelled.is_set():
+                    process.terminate()
+                    ctx.check_cancelled()
+                try:
+                    await asyncio.wait_for(process.wait(), 1)
+                except TimeoutError:
+                    timeout -= 1
+                    if timeout <= 0:
+                        process.kill()
+                        raise RuntimeError(f"`{' '.join(argv)}` did not finish in time") from None
+        finally:
+            await asyncio.wait_for(reader, 5)
+        return process.returncode or 0, output
+
+    async def _start_compose(self, ctx: RunContext, command: str) -> bool:
+        """Bring the project's Docker Compose services up, with permission, and wait until the app answers."""
+        project, url = ctx.project, ctx.base_url
+        path = project["path"]
+        analysis = project.get("analysis") or {}
+        compose = (analysis.get("runtime") or {}).get("compose") or {}
+        files = launcher.compose_files_in(command) or compose.get("files") or []
+        timeout = float((project.get("settings") or {}).get("start_timeout_s", 600))
+        ok, why = await self.docker.available()
+        if not ok:
+            raise RuntimeError(f"{project['name']} runs with Docker Compose, but {why}.")
+
+        rows = await self.docker.compose_ps(path, files)
+        states = {str(r.get("Service")): str(r.get("State", "")).lower() for r in rows}
+        expected = [s["name"] for s in compose.get("services") or [] if s.get("role") == "web"]
+        if expected and all(states.get(name) == "running" for name in expected):
+            ctx.log(f"the compose services are running; waiting for {url}")
+            await self._wait_for_app(ctx, path, files, min(timeout, 90))
+            return False
+
+        # Ports that another project's containers already hold would make `up` fail half-way.
+        holders: dict[str, tuple[launcher.Container, list[int]]] = {}
+        running = await self.docker.running()
+        for _service, port in launcher.published_ports(analysis):
+            for container in running:
+                if port in container.ports and container.project_dir and not launcher._same_dir(container.project_dir, path):
+                    holders.setdefault(container.name, (container, []))[1].append(port)
+        if holders:
+            names = sorted(holders)
+            busy = "; ".join(f"{n} holds port {', '.join(map(str, holders[n][1]))}" for n in names)
+            allowed = await ctx.ask_permission(
+                "stop_containers",
+                f"Stop {', '.join(names)} ({busy}) so {project['name']} can start; they are started again after the run",
+            )
+            if not allowed:
+                raise RuntimeError(f"cannot start {project['name']}: {busy}. Stop it, change the port in "
+                                   f"{(files or ['docker-compose.yml'])[0]}, or allow LeanQA to stop it.")
+            for name in names:
+                code, out = await self.docker.runner(["docker", "stop", name], "", 60)
+                if code != 0:
+                    raise RuntimeError(f"could not stop {name}: {out.strip()[:300]}")
+                ctx.log(f"stopped {name} to free port {', '.join(map(str, holders[name][1]))}")
+                self._paused.setdefault(project["id"], []).append(name)
+
+        allowed = await ctx.ask_permission("run_command", f"Run `{command}` in {path} to start the app")
+        if not allowed:
+            raise RuntimeError(f"nothing answers at {url} and permission to start the app was denied")
+        argv = shlex.split(command)
+        if "-d" not in argv and "--detach" not in argv and "up" in argv:
+            argv.insert(argv.index("up") + 1, "-d")  # a foreground `up` would never return
+        ctx.log(f"starting the app: {' '.join(argv)} (building images can take a few minutes)")
+        self._compose[project["id"]] = (path, files)
+        code, output = await self._stream(ctx, argv, path, timeout)
+        if code != 0:
+            reason = _exit_reason(output)
+            tail = "\n".join(output[-10:])
+            raise RuntimeError(f"`{' '.join(argv)}` failed with code {code}: {reason}\n{tail}")
+        await self._wait_for_app(ctx, path, files, timeout)
+        return True
+
+    async def _wait_for_app(self, ctx: RunContext, path: str, files: list[str], timeout: float) -> None:
+        url = ctx.base_url
+        analysis = ctx.project.get("analysis") or {}
+        deadline = time.monotonic() + timeout
+        last = launcher.Probe(url)
+        checks = 0
+        while time.monotonic() < deadline:
+            ctx.check_cancelled()
+            last = await launcher.probe(url, root_expected=_serves_root(analysis))
+            if last.is_app:
+                ctx.log(f"the app is up at {url}")
+                return
+            if last.answered and not last.retry:
+                break  # a different server answers: waiting will not help
+            checks += 1
+            if checks % 5 == 0:
+                exited = [r for r in await self.docker.compose_ps(path, files)
+                          if str(r.get("State", "")).lower() in ("exited", "dead")]
+                if exited:
+                    service = str(exited[0].get("Service", ""))
+                    logs = await self.docker.logs(path, files, service)
+                    raise RuntimeError(f"compose service “{service}” stopped while starting: "
+                                       f"{_exit_reason(logs.splitlines())}\n{chr(10).join(logs.splitlines()[-10:])}")
+            await asyncio.sleep(2)
+        logs = await self.docker.logs(path, files, lines=20)
+        raise RuntimeError(f"the containers started but {last.describe()}" + (f"\n{logs[-1500:]}" if logs else ""))
+
+    async def _start_process(self, ctx: RunContext, command: str) -> bool:
+        project, url = ctx.project, ctx.base_url
+        allowed = await ctx.ask_permission("run_command", f"Run `{command}` in {project['path']} to start the app")
+        if not allowed:
+            raise RuntimeError(f"nothing answers at {url} and permission to start the app was denied")
+        ctx.log(f"starting the app: {command}")
+        process, output = await self._spawn(ctx, command, project["path"], "app")
+        self._apps[project["id"]] = process
+        deadline = time.monotonic() + float((project.get("settings") or {}).get("start_timeout_s", 120))
+        analysis = project.get("analysis") or {}
+        while time.monotonic() < deadline:
+            ctx.check_cancelled()
+            result = await launcher.probe(url, root_expected=_serves_root(analysis))
+            if result.is_app:
+                ctx.log(f"the app is up at {url}")
+                return True
+            if result.answered and not result.retry:
+                await self._stop_app(project["id"])
+                raise RuntimeError(f"`{command}` started, but {result.reason}. This command does not serve the "
+                                   "application itself; set the project's URL or start command.")
+            if process.returncode is not None:
+                await asyncio.sleep(0.2)  # let the reader collect the last lines
+                reason = _exit_reason(output)
+                tail = "\n".join(output[-8:])
+                summary = f"`{command}` exited with code {process.returncode} before the app came up"
+                raise RuntimeError(f"{summary}: {reason}\n{tail}" if reason else f"{summary}.\n{tail}")
+            await asyncio.sleep(1)
+        await self._stop_app(project["id"])
+        raise RuntimeError(_failure(command, None, output, f"was started but nothing answered at {url} in time"))
+
+    @staticmethod
+    async def _spawn(ctx: RunContext, command: str, cwd: str, tag: str,
+                     env: dict[str, str] | None = None) -> tuple[asyncio.subprocess.Process, list[str]]:
+        """Start ``command`` in its own process group; its output is collected (the last lines are kept) and the
+        first lines logged. ``env`` is added to this process's environment."""
+        process = await asyncio.create_subprocess_shell(
+            command, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL, start_new_session=True,
+            env={**os.environ, "BROWSER": "none", "CI": "1", "FORCE_COLOR": "0", "NO_COLOR": "1",
+                 # laravel-vite-plugin refuses to start its dev server when CI is set
+                 "LARAVEL_BYPASS_ENV_CHECK": "1", **(env or {})},
+        )
+        output: list[str] = []
+
+        async def pump() -> None:
+            assert process.stdout is not None
+            async for raw in process.stdout:
+                line = ANSI_ESCAPE.sub("", raw.decode("utf-8", "ignore")).rstrip()
+                if line:
+                    output.append(line)
+                    if len(output) > OUTPUT_LINES:
+                        del output[: OUTPUT_LINES // 2]
+                    if len(output) <= 60:
+                        ctx.log(f"[{tag}] {line[:300]}")
+
+        asyncio.create_task(pump())
+        return process, output
+
+    # --- the asset server (Vite next to Laravel, Symfony, Rails, Django) ---------------
+    async def _ensure_assets(self, ctx: RunContext, started_app: bool) -> bool:
+        """The HTML may load its scripts from a second local server. When that one is down nothing renders,
+        so start it (with permission) or stop the run with a clear reason instead of testing blank pages.
+
+        Returns True when LeanQA started the asset server and must stop it after the run.
+        """
+        project, url = ctx.project, ctx.base_url
+        servers = ((project.get("analysis") or {}).get("runtime") or {}).get("asset_servers") or []
+        refs: list[str] = []
+        # Laravel writes public/hot a moment after its dev server starts: give a fresh start some time.
+        attempts = 8 if started_app and servers else 1
+        for attempt in range(attempts):
+            refs = await _asset_refs_of(url)
+            if refs or attempt == attempts - 1:
+                break
+            await asyncio.sleep(2)
+        down: dict[str, str] = {}
+        for ref in refs:
+            origin = origin_of(ref)
+            if origin not in down and not await _answers(ref):
+                down[origin] = ref
+        if not down:
+            return False
+
+        origin, ref = next(iter(down.items()))
+        port = launcher.url_port(origin)
+        command = next((s.get("command") for s in servers if s.get("port") == port and s.get("command")), "") or \
+            next((s.get("command") for s in servers if s.get("command")), "")
+        if not command and project.get("path"):
+            # The stored analysis may predate asset commands: read the folder again, keep only what is needed.
+            try:
+                fresh = await asyncio.to_thread(analyze_project, project["path"], with_outline=False)
+                servers = (fresh.get("runtime") or {}).get("asset_servers") or []
+            except Exception:
+                servers = []
+            command = next((s.get("command") for s in servers if s.get("port") == port and s.get("command")), "") or \
+                next((s.get("command") for s in servers if s.get("command")), "")
+            if command:
+                analysis = dict(project.get("analysis") or {})
+                analysis["runtime"] = {**(analysis.get("runtime") or {}), "asset_servers": servers}
+                self.db.update("projects", project["id"], {"analysis": analysis})
+                project["analysis"] = analysis
+        why = (f"the pages load their scripts from {origin} (e.g. {ref}), but nothing answers there, "
+               "so every page would stay blank")
+        if not command or not project.get("path"):
+            raise RuntimeError(f"{why}. Start the asset dev server (for example `npm run dev`) or build the assets "
+                               "(`npm run build`), then run again.")
+        ctx.log(f"{why}; it is started with `{command}`", "warn")
+        allowed = await ctx.ask_permission("run_command", f"Run `{command}` in {project['path']} to serve the "
+                                                          f"app's scripts at {origin}")
+        if not allowed:
+            raise RuntimeError(f"{why}, and permission to run `{command}` was denied.")
+        process, output = await self._spawn(ctx, command, project["path"], "assets")
+        self._asset_apps[project["id"]] = process
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            ctx.check_cancelled()
+            if all([await _answers(r) for r in down.values()]):
+                ctx.log(f"the asset server is up at {', '.join(down)}")
+                return True
+            if process.returncode is not None:
+                await asyncio.sleep(0.2)
+                await self._stop_app(project["id"])
+                reason = _exit_reason(output)
+                raise RuntimeError(f"`{command}` exited with code {process.returncode}"
+                                   + (f": {reason}" if reason else "") + "\n" + "\n".join(output[-8:]))
+            await asyncio.sleep(1)
+        await self._stop_app(project["id"])
+        raise RuntimeError(f"`{command}` was started but {origin} did not answer within 90 s")
+
+    async def _stop_app(self, project_id: str) -> None:
+        asset_server = self._asset_apps.pop(project_id, None)
+        if asset_server is not None and asset_server.returncode is None:
+            await _terminate(asset_server)
+        compose = self._compose.pop(project_id, None)
+        if compose is not None:
+            path, files = compose
+            await self.docker.runner(["docker", "compose", *launcher._file_args(files), "stop"], path, 120)
+        for name in self._paused.pop(project_id, []):
+            await self.docker.runner(["docker", "start", name], "", 60)
+        process = self._apps.pop(project_id, None)
+        if process is None or process.returncode is not None:
+            return
+        await _terminate(process)
+
+    # --- permissions ------------------------------------------------------------------
+    async def ask_permission(self, project_id: str, run_id: str, kind: str, detail: str, *, auto: bool = False) -> bool:
+        """Ask the user before doing something with side effects. Remembered answers are reused.
+
+        With a project file, its declared answers and the answers given before the run started are used; an
+        unattended run takes "no" for anything else instead of waiting.
+
+        Precedence (the same for every side effect): 1. what leanqa.yml (or ``settings``) declares, also a "no";
+        2. ``approve_side_effects`` (``auto``), for what the file leaves open; 3. an answer given before the run
+        (answer_run_setup); 4. unattended: "no"; 5. ask."""
+        ctx = self.contexts.get(run_id)
+        if ctx is None or ctx.spec is None:
+            if auto:
+                return True
+        if ctx is not None and ctx.spec is not None:
+            key = "start_app" if kind == "run_command" else kind
+            if key in ctx.decisions:
+                return bool(ctx.decisions[key])
+            declared = ctx.spec.decided(kind, ctx.base_url)
+            if declared is not None:
+                if kind == "submit_forms" and ctx.spec.forms.submit and not declared:
+                    ctx.notice("forms-host", "Forms were not submitted: the app's host is not in forms.hosts",
+                               f"{urlsplit(ctx.base_url).hostname} is not listed in forms.hosts "
+                               f"({', '.join(ctx.spec.forms.hosts)}), so no test data was sent.")
+                return declared
+            if auto:
+                return True
+            if ctx.spec.unattended:
+                ctx.notice(f"undeclared|{kind}", "Something was not allowed because the project file does not "
+                           "declare it", f"{detail}. Unattended runs never wait for an answer; declare it in leanqa.yml "
+                           "to allow it.")
+                return False
+        remembered = self.db.one(
+            "SELECT status FROM permissions WHERE project_id = ? AND kind = ? AND detail = ? AND remember = 1 "
+            "AND status IN ('allowed', 'denied') ORDER BY created_at DESC LIMIT 1", [project_id, kind, detail],
+        )
+        if remembered:
+            return remembered["status"] == "allowed"
+        request = self.db.insert("permissions", {"project_id": project_id, "run_id": run_id, "kind": kind,
+                                                 "detail": detail, "status": "pending", "remember": False})
+        previous = self.run(run_id)["status"]
+        self._set_status(run_id, project_id, "waiting_permission")
+        self.hub.publish({"type": "permission.request", "run_id": run_id, "project_id": project_id,
+                          "permission": request, "ts": time.time()})
+        self._call_attention("LeanQA needs your permission", detail)
+        answer = await self._wait(f"{run_id}:permission:{request['id']}", PERMISSION_TIMEOUT_S)
+        if answer is None:
+            self.db.update("permissions", request["id"], {"status": "denied"})
+        if self.run(run_id)["status"] == "waiting_permission":
+            self._set_status(run_id, project_id, previous)
+        return bool(answer)
+
+    def answer_permission(self, permission_id: str, allow: bool, remember: bool = False) -> dict[str, Any]:
+        request = self.db.get("permissions", permission_id)
+        if request is None:
+            raise NotFound("permission request not found")
+        self.db.update("permissions", permission_id, {"status": "allowed" if allow else "denied", "remember": remember})
+        waiter = self._waiters.get(f"{request['run_id']}:permission:{permission_id}")
+        if waiter and not waiter.done():
+            waiter.set_result(allow)
+        self.hub.publish({"type": "permission.answered", "run_id": request["run_id"], "permission_id": permission_id,
+                          "allowed": allow, "ts": time.time()})
+        return self.db.get("permissions", permission_id)  # type: ignore[return-value]
+
+    # --- sign-in details ----------------------------------------------------------------
+    async def ask_credentials(self, project_id: str, run_id: str, url: str, fields: list[dict[str, Any]],
+                              note: str = "") -> dict[str, str] | None:
+        """Pause the run until someone types the sign-in details the page asks for. ``None``: continue without."""
+        ctx = self.contexts.get(run_id)
+        if ctx is not None and ctx.spec is not None:
+            choice = ctx.decisions.get("signin") or ctx.spec.signin.on_missing
+            if ctx.spec.unattended or choice == "skip" or (choice is None and ctx.spec.signin.roles):
+                ctx.log("a page asks to sign in with details the project file does not declare; continuing without "
+                        "(signin.on_missing)", "warning")
+                return None
+        if not self.hub.listening and not (ctx is not None and ctx.options.get("agent")):
+            if ctx is not None:
+                ctx.log("a page asks to sign in, but nobody is watching this run to give the details; continuing "
+                        "without. Add them in the project's settings (Settings → Sign in) or set "
+                        "LEANQA_SIGNIN_USER and LEANQA_SIGNIN_PASSWORD.", "warning")
+            return None
+        project = self.db.get("projects", project_id) or {}
+        request = {"id": new_id(), "run_id": run_id, "project_id": project_id, "project_name": project.get("name", ""),
+                   "url": url, "fields": fields, "note": note, "created_at": time.time()}
+        self._signin_requests[request["id"]] = request
+        previous = self.run(run_id)["status"]
+        self._set_status(run_id, project_id, "waiting_signin")
+        self.hub.publish({"type": "signin.request", "run_id": run_id, "project_id": project_id, "request": request,
+                          "ts": time.time()})
+        wanted = " and ".join(str(f.get("label", "")).lower() for f in fields)
+        self._call_attention(f"LeanQA is waiting for the {wanted}",
+                             f"{project.get('name', '')}: {urlsplit(url).path or '/'} asks for the {wanted}. "
+                             "Type it in the LeanQA panel to continue the test.")
+        try:
+            answer = await self._wait(f"{run_id}:signin:{request['id']}", PERMISSION_TIMEOUT_S)
+        finally:
+            self._signin_requests.pop(request["id"], None)
+            self.hub.publish({"type": "signin.answered", "run_id": run_id, "request_id": request["id"],
+                              "ts": time.time()})
+            if self.run(run_id)["status"] == "waiting_signin":
+                self._set_status(run_id, project_id, previous)
+        if not answer:
+            return None
+        values, remember = answer
+        if remember:
+            stored = self.db.get("projects", project_id)
+            if stored is not None:
+                settings = dict(stored.get("settings") or {})
+                signin = dict(settings.get("signin") or {})
+                # A one-time code is not kept: the next run gets a new one. A fixed development code can be typed
+                # into the project's settings instead.
+                signin.update({k: v for k, v in values.items() if v and k != "otp"})
+                settings["signin"] = signin
+                self.db.update("projects", project_id, {"settings": settings})
+        return values
+
+    def _call_attention(self, title: str, message: str) -> None:
+        """A run waits for the person: the panel opens its prompt itself; a desktop notification reaches them when
+        the panel is in a background tab or closed."""
+        notify.desktop(title, message, enabled=self.settings.notify)
+
+    def signin_requests(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        return [r for r in self._signin_requests.values() if run_id is None or r["run_id"] == run_id]
+
+    def answer_credentials(self, request_id: str, values: dict[str, str] | None, remember: bool = False) -> dict[str, Any]:
+        """``values`` None (or empty) means: continue the run without signing in."""
+        request = self._signin_requests.pop(request_id, None)  # answered: no longer listed as waiting
+        if request is None:
+            raise NotFound("this sign-in request is no longer waiting")
+        # Every detail given is kept, also one the request did not list (an email with the password asked for):
+        # the sign-in screen may take it, and asking again for it would cost another round.
+        clean = {k: str(v).strip() for k, v in (values or {}).items() if k in SIGNIN_KINDS and str(v or "").strip()}
+        waiter = self._waiters.get(f"{request['run_id']}:signin:{request_id}")
+        if waiter and not waiter.done():
+            waiter.set_result((clean, remember) if clean else None)
+        return {"ok": True, "skipped": not clean, "run_id": request["run_id"]}
+
+    # --- the coding agent: what it declared, and requests to it --------------------------------
+    def agent_profile(self, project_id: str) -> dict[str, Any]:
+        """What the agent said in `connect`: its capabilities and its description of the project."""
+        project = self.db.get("projects", project_id) or {}
+        return dict((project.get("settings") or {}).get("agent") or {})
+
+    def set_agent_profile(self, project_id: str, **values: Any) -> dict[str, Any]:
+        project = self.project(project_id)
+        settings = dict(project.get("settings") or {})
+        profile = {**(settings.get("agent") or {}), **{k: v for k, v in values.items() if v is not None}}
+        settings["agent"] = profile
+        self.db.update("projects", project_id, {"settings": settings})
+        return profile
+
+    async def ask_agent(self, run_id: str, project_id: str, purpose: str, question: str) -> str | None:
+        """Last rung of the model ladder (see ai.router): a plain question to the agent."""
+        return await self.request_agent(run_id, project_id, "question", question, purpose=purpose)
+
+    async def request_agent(self, run_id: str, project_id: str, kind: str, question: str, *,
+                            payload: dict[str, Any] | None = None, expects: str = "text", key: str = "",
+                            validate: Any = None, purpose: str = "") -> str | None:
+        """Park the run and hand the agent something LeanQA cannot do itself (see mcp.protocol).
+
+        ``None`` means: no agent behind this run, it did not declare the capability, it declined, it did not answer
+        in time, or the run already asked enough. Callers then carry on with what LeanQA can do alone. ``key`` keeps
+        the answer for the project, so later runs get it without asking. ``validate(answer) -> str`` returns why an
+        answer cannot be used ("" when it can); an unusable answer is sent back once with the reason.
+        """
+        if key:
+            known = self.db.get_knowledge(project_id, key)
+            if known is not None:
+                return known
+        ctx = self.contexts.get(run_id)
+        settings = ctx.settings if ctx is not None else self.settings
+        if ctx is None or not ctx.options.get("agent") or not settings.agent_help:
+            return None
+        if ctx.spec is not None and ctx.spec.unattended:
+            return None  # an unattended run finishes on its own: it parks for nobody
+        if not protocol.allowed(kind, self.agent_profile(project_id).get("capabilities") or []):
+            return None
+        asked = self._agent_requests.get(run_id, 0)
+        if asked >= settings.agent_max_questions:
+            ctx.notice("agent-requests-limit", "LeanQA stopped asking the coding agent in this run",
+                       f"It already sent {asked} requests (LEANQA_AGENT_MAX_QUESTIONS). The rest of the run uses only "
+                       "what LeanQA can find by itself.")
+            return None
+        self._agent_requests[run_id] = asked + 1
+        if kind in protocol.SIDE_EFFECTS:
+            detail = f"let the coding agent {'run a seeder' if kind == 'seed' else 'run a command'}: {question[:300]}"
+            if not await self.ask_permission(project_id, run_id, f"agent_{kind}", detail,
+                                             auto=bool(ctx.options.get("auto_approve"))):
+                return None
+        text = question
+        for _attempt in range(2):
+            answer = await self._ask_agent_once(run_id, project_id, kind, text, payload or {}, expects,
+                                                purpose or kind)
+            if answer is None:
+                return None
+            problem = validate(answer) if validate else ""
+            if not problem:
+                if key:
+                    self.db.set_knowledge(project_id, key, answer)
+                return answer
+            text = f"{question}\n\nYour previous answer could not be used: {problem}. Answer again."
+        return None
+
+    async def _ask_agent_once(self, run_id: str, project_id: str, kind: str, question: str,
+                              payload: dict[str, Any], expects: str, purpose: str) -> str | None:
+        row = self.db.insert("questions", {"run_id": run_id, "project_id": project_id, "purpose": purpose,
+                                           "question": question, "status": "pending", "kind": kind,
+                                           "payload": payload, "expects": expects})
+        previous = self.run(run_id)["status"]
+        self._set_status(run_id, project_id, "waiting_agent")
+        self.hub.publish({"type": "question", "run_id": run_id, "project_id": project_id, "question": row,
+                          "ts": time.time()})
+        answer = await self._wait(f"{run_id}:question:{row['id']}", self.settings.agent_help_timeout_s)
+        if answer is None and (self.db.get("questions", row["id"]) or {}).get("status") == "pending":
+            self.db.update("questions", row["id"], {"status": "expired"})
+            self.hub.publish({"type": "question.answered", "run_id": run_id, "question_id": row["id"],
+                              "status": "expired", "ts": time.time()})
+        if self.run(run_id)["status"] == "waiting_agent" and not self.db.one(
+                "SELECT id FROM questions WHERE run_id = ? AND status = 'pending'", [run_id]):
+            self._set_status(run_id, project_id, previous if previous != "waiting_agent" else "running")
+        return answer
+
+    def answer_question(self, question_id: str, answer: str, *, decline: bool = False) -> dict[str, Any]:
+        """The agent's (or a person's) answer to a request. ``decline``: it cannot help; the run carries on."""
+        row = self.db.get("questions", question_id)
+        if row is None:
+            raise NotFound("request not found")
+        if row["status"] != "pending":
+            raise ValueError(f"this request is no longer waiting for an answer (it is {row['status']})")
+        if not decline and not str(answer or "").strip():
+            raise ValueError("the answer is empty; give one, or decline")
+        status = "declined" if decline else "answered"
+        self.db.update("questions", question_id, {"status": status, "answer": "" if decline else answer})
+        waiter = self._waiters.get(f"{row['run_id']}:question:{question_id}")
+        if waiter and not waiter.done():
+            waiter.set_result(None if decline else answer)
+        self.hub.publish({"type": "question.answered", "run_id": row["run_id"], "question_id": question_id,
+                          "status": status, "ts": time.time()})
+        return self.db.get("questions", question_id)  # type: ignore[return-value]
+
+    async def _wait(self, key: str, timeout: float) -> Any:
+        waiter: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._waiters[key] = waiter
+        try:
+            return await asyncio.wait_for(waiter, timeout)
+        except TimeoutError:
+            return None
+        finally:
+            self._waiters.pop(key, None)
+
+    # --- baseline: what a run found that is new ------------------------------------------
+    def compare(self, run_id: str) -> dict[str, Any]:
+        """A run's issues against the project's baseline (issues accepted once are not new again): new ones (worst
+        first), still open, fixed (accepted, not seen again on a page this run covered), and the new ones below the
+        project's minimum severity, which stay out of the default answer."""
+        run = self.run(run_id)
+        spec = projectfile.from_options(run.get("options") or {})
+        minimum = spec.report.min_severity if spec is not None else "info"
+        rank = {name: i for i, name in enumerate(SEVERITIES)}
+        issues = self.db.query("SELECT * FROM issues WHERE run_id = ?", [run_id])
+        issues.sort(key=lambda i: (rank.get(i["severity"], 9), i["created_at"]))
+        baseline = {row["stable"]: row for row in self.db.query("SELECT * FROM baseline WHERE project_id = ?",
+                                                                 [run["project_id"]])}
+        visited = set(((run.get("summary") or {}).get("visited")) or [])
+        current = {i["stable"] or i["fingerprint"] for i in issues}
+        new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline]
+        # Other plugins', trackers' and CDNs' problems (scope.scripts): counted, never in the default answer.
+        third = [i for i in new if (i.get("details") or {}).get("third_party")]
+        own = [i for i in new if not (i.get("details") or {}).get("third_party")]
+        shown = [i for i in own if rank.get(i["severity"], 9) <= rank[minimum]]
+        fixed = [b for b in baseline.values() if b["stable"] not in current
+                 and (urlsplit(b["url"]).path.rstrip("/") or "/") in visited]
+        return {"baseline": len(baseline), "new": new, "shown": shown, "below": len(own) - len(shown),
+                "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third)}
+
+    def accept_baseline(self, run_id: str, issue_ids: list[str] | None = None) -> int:
+        """Accept a run's issues (all, or the given ones): later runs report them as still open, not as new."""
+        run = self.run(run_id)
+        rows = self.db.query("SELECT * FROM issues WHERE run_id = ?", [run_id])
+        wanted = {i.lstrip("#") for i in issue_ids or []}
+        count = 0
+        for issue in rows:
+            if wanted and issue["id"] not in wanted:
+                continue
+            self.db.insert("baseline", {
+                "project_id": run["project_id"], "stable": issue["stable"] or issue["fingerprint"],
+                "rule": issue.get("rule") or "", "severity": issue["severity"], "title": issue["title"],
+                "url": issue["url"], "run_id": run_id, "accepted_at": time.time()})
+            count += 1
+        if not wanted:
+            # Accepting a whole run also accepts how its pages look: later visual changes are regressions.
+            from .engine.checks.page import accept_looks
+
+            accept_looks(self.settings.home / "baselines" / run["project_id"])
+        return count
+
+    def clear_baseline(self, project_id: str) -> None:
+        self.db.execute("DELETE FROM baseline WHERE project_id = ?", [project_id])
+
+    # --- analytics ---------------------------------------------------------------------
+    def analytics(self, project_id: str | None = None) -> dict[str, Any]:
+        where, params = ("WHERE project_id = ?", [project_id]) if project_id else ("", [])
+        runs = self.db.query(
+            f"SELECT id, project_id, status, summary, created_at, started_at, finished_at FROM runs {where} "
+            "ORDER BY created_at DESC LIMIT 60", params)
+        finished = [r for r in runs if r["status"] in ("passed", "failed")]
+        issues_where = "WHERE i.status = 'open'" + (" AND i.project_id = ?" if project_id else "")
+        latest = {}
+        for run in finished:  # "open issues" always means: as of each project's latest finished run
+            latest.setdefault(run["project_id"], run["id"])
+        latest_ids = list(latest.values())
+        marks = ", ".join("?" for _ in latest_ids) or "''"
+        open_issues = self.db.query(
+            f"SELECT severity, kind, url, title FROM issues i {issues_where} AND i.run_id IN ({marks})",
+            [*params, *latest_ids])
+        by_severity: dict[str, int] = {}
+        by_kind: dict[str, int] = {}
+        by_page: dict[str, int] = {}
+        for issue in open_issues:
+            by_severity[issue["severity"]] = by_severity.get(issue["severity"], 0) + 1
+            by_kind[issue["kind"]] = by_kind.get(issue["kind"], 0) + 1
+            page = urlsplit(issue["url"]).path or "/"
+            by_page[page] = by_page.get(page, 0) + 1
+        flaky = self.db.query(
+            f"SELECT r.name, COUNT(*) AS runs, SUM(r.status = 'failed') AS failed FROM results r "
+            f"JOIN runs ON runs.id = r.run_id {where.replace('project_id', 'runs.project_id')} "
+            "GROUP BY r.name HAVING failed > 0 AND failed < runs ORDER BY failed DESC LIMIT 10", params)
+        ai = self.db.query(
+            f"SELECT tier, model, COUNT(*) AS calls, SUM(cached) AS hits, SUM(cost_usd) AS cost, "
+            f"SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out FROM ai_usage {where} GROUP BY tier, model",
+            params)
+        return {
+            "runs": {"total": len(runs), "passed": sum(r["status"] == "passed" for r in runs),
+                     "failed": sum(r["status"] == "failed" for r in runs),
+                     "pass_rate": round(sum(r["status"] == "passed" for r in finished) / len(finished), 3) if finished else None},
+            "trend": [
+                {"run_id": r["id"], "at": r["created_at"], "status": r["status"],
+                 "issues": ((r.get("summary") or {}).get("issues") or {}).get("total", 0),
+                 "by_severity": ((r.get("summary") or {}).get("issues") or {}).get("by_severity", {}),
+                 "duration_ms": (r.get("summary") or {}).get("duration_ms", 0),
+                 "ai_cost_usd": ((r.get("summary") or {}).get("ai") or {}).get("cost_usd", 0)}
+                for r in reversed(runs[:30])
+            ],
+            "open_issues": {"total": len(open_issues), "by_severity": by_severity, "by_kind": by_kind,
+                            "worst_pages": sorted(by_page.items(), key=lambda kv: -kv[1])[:8]},
+            "flaky": flaky,
+            "ai": {"by_model": [{**{k: v for k, v in a.items() if k != "hits"}, "cached": int(a["hits"] or 0)} for a in ai],
+                   "total_cost_usd": round(sum(float(a["cost"] or 0) for a in ai), 6),
+                   "calls": sum(int(a["calls"] or 0) for a in ai), "cached": sum(int(a["hits"] or 0) for a in ai)},
+        }
+
+    async def shutdown(self) -> None:
+        for run_id in list(self._tasks):
+            self.cancel_run(run_id)
+        for task in list(self._tasks.values()):
+            task.cancel()
+        for project_id in {*self._apps, *self._asset_apps}:
+            await self._stop_app(project_id)
+        for run_id in list(self._managed):
+            await self._stop_managed(run_id)
+        await self.browser.shutdown()

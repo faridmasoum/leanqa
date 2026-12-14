@@ -1,0 +1,403 @@
+"""The project file (``leanqa.yml``): what a project declares so a run never has to stop and ask.
+
+It lives in the tested project's own repository, next to its code, and holds no secret: accounts name the
+environment variables that hold their values. The same structure can be passed to ``run_project`` /
+``test_website`` as ``settings``; those values win over the file.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from .load.model import LoadSection
+
+FILE_NAMES = ("leanqa.yml", "leanqa.yaml", ".leanqa.yml", ".leanqa.yaml")
+SEVERITIES = ("critical", "high", "medium", "low", "info")
+LOCAL_HOSTS = ["localhost", "127.0.0.1"]
+SIGNIN_PRESETS = {
+    "wordpress": {"login_url": "/wp-login.php", "check_url": "/wp-admin/profile.php", "identifier": "#user_login",
+                  "password": "#user_pass", "submit": "#wp-submit", "success": "#wpadminbar"},
+}
+SECRET_KEYS = {"password", "identifier", "user", "username", "email", "otp", "code", "token", "secret", "pass"}
+
+
+class ProjectFileError(ValueError):
+    """The project file (or the ``settings`` argument) cannot be used; the message says what to change."""
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class AppSpec(_Strict):
+    manage: bool | None = None  # may LeanQA start and stop the app itself
+    start: str = ""  # the command that serves the app; {port}, {tmp} and {project} are filled in
+    ready_url: str = ""  # answers 200 once the app is up (default http://127.0.0.1:{port}/)
+    port: int | Literal["auto"] = "auto"
+    env: dict[str, str] = Field(default_factory=dict)
+    database: Literal["", "disposable"] = ""  # setup commands run only against a database declared disposable
+    setup: list[str] = Field(default_factory=list)
+    teardown: list[str] = Field(default_factory=list)
+    timeout_s: int = Field(default=120, ge=5, le=1800)
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _stringify(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {str(k): "" if v is None else str(v) for k, v in value.items()}
+        return value
+
+
+class FormsSpec(_Strict):
+    submit: bool | None = None  # submit test data (empty, invalid, hostile values) into forms
+    hosts: list[str] = Field(default_factory=lambda: list(LOCAL_HOSTS))  # only on these hosts
+
+
+class RoleSpec(_Strict):
+    identifier_env: str = ""  # environment variable holding the username, email or phone number
+    password_env: str = ""
+    otp_env: str = ""  # a fixed development code, when the app asks for one
+    extra_env: str = ""  # another code the sign-in screen asks for (an invitation code)
+    login_url: str = ""  # where to sign in (default: the start page, which usually sends there)
+    check_url: str = ""  # a page only this role can open: proves the sign-in worked
+
+
+class SigninSpec(_Strict):
+    on_missing: Literal["skip", "ask"] | None = None  # a sign-in screen LeanQA has no details for
+    roles: dict[str, RoleSpec] = Field(default_factory=dict)
+    repeat: Literal["crawl", "all"] = "crawl"  # scenarios without a role run again per role: crawls only, or all
+    # A file of NAME=value lines (relative to the project), read when a run starts: the values the *_env keys and
+    # ${NAME} in scenarios name. Never stored, never echoed. Keep it out of version control.
+    env_file: str = ""
+    preset: Literal["", "wordpress"] = ""  # known sign-in screens: login address, fields and success check
+
+    @model_validator(mode="after")
+    def _apply_preset(self) -> SigninSpec:
+        """``preset: wordpress``: every role signs in at /wp-login.php and proves it on a page only a signed-in
+        user can open (/wp-admin/profile.php). A role's own login_url / check_url win."""
+        defaults = SIGNIN_PRESETS.get(self.preset)
+        if defaults:
+            for role in self.roles.values():
+                role.login_url = role.login_url or defaults["login_url"]
+                role.check_url = role.check_url or defaults["check_url"]
+        return self
+
+
+class LinksAudit(_Strict):
+    enabled: bool = True
+    exclude: list[str] = Field(default_factory=list)  # never probed (same patterns as routes.exclude)
+
+
+class AuditsSpec(_Strict):
+    links: bool | LinksAudit = True  # false: no link probing at all
+
+    def links_spec(self) -> LinksAudit:
+        return self.links if isinstance(self.links, LinksAudit) else LinksAudit(enabled=bool(self.links))
+
+
+class ScopeSpec(_Strict):
+    # Addresses (prefixes or substrings, e.g. /wp-content/plugins/my-plugin/) of the scripts under test. Console
+    # errors, exceptions and failed requests from anything else are "third-party": grouped, kept out of the default
+    # report and of the pass/fail decision. Empty: everything on the app's own host is under test.
+    scripts: list[str] = Field(default_factory=list)
+
+
+class NetworkSpec(_Strict):
+    block_external: bool = True  # the browser sends nothing to hosts outside ``allow`` and the app's own host
+    allow: list[str] = Field(default_factory=list)  # extra hosts; "*.example.com" matches subdomains
+
+
+class RoutesSpec(_Strict):
+    include: list[str] = Field(default_factory=list)  # always tested, linked or not
+    exclude: list[str] = Field(default_factory=list)  # never opened (prefixes, or patterns with :params)
+    params: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)  # "/orders/:id": [{id: 1}]
+    values: dict[str, Any] = Field(default_factory=dict)  # a value for every parameter with this name
+    params_file: str = ""  # JSON written by setup, in the same shape as ``params`` (relative to the project)
+
+
+class ReportSpec(_Strict):
+    min_severity: Literal["critical", "high", "medium", "low", "info"] = "info"
+    fail_on: Literal["", "critical", "high", "medium", "low", "info"] = ""
+
+
+class ProjectFile(_Strict):
+    version: int = 1
+    unattended: bool = False  # never wait for a person: whatever was not declared gets the safe answer
+    app: AppSpec | None = None
+    forms: FormsSpec = Field(default_factory=FormsSpec)
+    signin: SigninSpec = Field(default_factory=SigninSpec)
+    network: NetworkSpec = Field(default_factory=NetworkSpec)
+    routes: RoutesSpec = Field(default_factory=RoutesSpec)
+    report: ReportSpec = Field(default_factory=ReportSpec)
+    audits: AuditsSpec = Field(default_factory=AuditsSpec)
+    scope: ScopeSpec = Field(default_factory=ScopeSpec)
+    load: LoadSection = Field(default_factory=LoadSection)
+    source: str = ""  # where it came from (file path, "settings", or both); filled by load/resolve
+
+    # --- what was decided in advance -------------------------------------------------------------------------
+    def decided(self, kind: str, base_url: str = "") -> bool | None:
+        """The declared answer to a permission LeanQA would otherwise ask for; ``None`` when not declared."""
+        from urllib.parse import urlsplit
+
+        if kind == "run_command":
+            return self.app.manage if self.app is not None else None
+        if kind == "submit_forms":
+            if self.forms.submit is None:
+                return None
+            if not self.forms.submit:
+                return False
+            return host_allowed(urlsplit(base_url).hostname or "", self.forms.hosts)
+        return None
+
+    def undecided(self) -> list[str]:
+        """Questions a run may need answered that the file leaves open (asked once, before the browser starts)."""
+        open_ = []
+        if self.forms.submit is None:
+            open_.append("submit_forms")
+        if self.signin.on_missing is None and not self.signin.roles:
+            open_.append("signin")
+        return open_
+
+
+def host_allowed(host: str, patterns: list[str]) -> bool:
+    host = (host or "").lower().strip(".")
+    for raw in patterns:
+        pattern = str(raw).lower().strip()
+        if not pattern:
+            continue
+        if pattern.startswith("*."):
+            if host == pattern[2:] or host.endswith(pattern[1:]):
+                return True
+        elif host == pattern:
+            return True
+    return False
+
+
+def path_matches(pattern: str, path: str) -> bool:
+    """``/admin`` matches /admin and everything under it; ``/orders/:id`` matches one segment per parameter;
+    ``*`` matches anything."""
+    import re
+
+    pattern = "/" + str(pattern).strip().strip("/")
+    path = "/" + path.strip("/")
+    if ":" in pattern or "*" in pattern:
+        regex = re.sub(r":\w+", "[^/]+", re.escape(pattern).replace(r"\:", ":")).replace(r"\*", ".*")
+        return re.fullmatch(regex, path) is not None
+    return path == pattern or path.startswith(pattern.rstrip("/") + "/")
+
+
+def url_matches(pattern: str, url: str) -> bool:
+    """``path_matches`` for a whole address: ``/wp-login.php?action=logout`` matches that path when the address
+    has ``action=logout`` among its parameters (other parameters may follow). A full URL pattern is cut to its
+    path and query."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    pattern = str(pattern).strip()
+    if pattern.startswith(("http://", "https://")):
+        cut = urlsplit(pattern)
+        pattern = (cut.path or "/") + (f"?{cut.query}" if cut.query else "")
+    raw_path, _, raw_query = pattern.partition("?")
+    parts = urlsplit(url)
+    if not path_matches(raw_path or "/", parts.path or "/"):
+        return False
+    if not raw_query:
+        return True
+    have = parse_qsl(parts.query, keep_blank_values=True)
+    for key, value in parse_qsl(raw_query, keep_blank_values=True):
+        if not any(k == key and (value in ("", "*") or v == value) for k, v in have):
+            return False
+    return True
+
+
+def find(root: str | Path) -> Path | None:
+    folder = Path(root).expanduser()
+    for name in FILE_NAMES:
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _check_no_secrets(data: Any, where: str = "") -> None:
+    """Accounts are named by environment variable, never written into the file (it is committed)."""
+    roles = ((data or {}).get("signin") or {}).get("roles") if isinstance(data, dict) else None
+    if not isinstance(roles, dict):
+        return
+    for role, values in roles.items():
+        if not isinstance(values, dict):
+            raise ProjectFileError(f"{where}signin.roles.{role} must be a mapping")
+        for key in values:
+            if str(key).lower() in SECRET_KEYS:
+                raise ProjectFileError(
+                    f"{where}signin.roles.{role}.{key}: write the name of an environment variable instead "
+                    f"({key}_env: QA_{str(role).upper()}_{str(key).upper()}); the value itself must not be in the file")
+
+
+def _explain(exc: ValidationError, where: str) -> str:
+    parts = []
+    for error in exc.errors()[:5]:
+        location = ".".join(str(p) for p in error["loc"])
+        message = "unknown setting" if error["type"] == "extra_forbidden" else error["msg"]
+        parts.append(f"{location}: {message}")
+    return f"{where}" + "; ".join(parts) + ". See get_project_file_format for the format."
+
+
+def parse(data: Any, where: str = "") -> ProjectFile:
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ProjectFileError(f"{where}must be a mapping (YAML object)")
+    _check_no_secrets(data, where)
+    try:
+        return ProjectFile.model_validate({k: v for k, v in data.items() if k != "source"})
+    except ValidationError as exc:
+        raise ProjectFileError(_explain(exc, where)) from None
+
+
+def read_file(path: Path) -> dict[str, Any]:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ProjectFileError(f"{path.name}: invalid YAML: {str(exc).splitlines()[0]}") from None
+    except OSError as exc:
+        raise ProjectFileError(f"{path.name} cannot be read: {exc}") from None
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ProjectFileError(f"{path.name} must be a mapping (YAML object)")
+    return data
+
+
+def _merge(base: dict[str, Any], top: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, value in top.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict) and key not in ("env", "params", "values"):
+            out[key] = _merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def coerce_settings(raw: Any) -> dict[str, Any]:
+    """The ``settings`` argument of the agent tools: a mapping, or JSON/YAML text."""
+    if raw in (None, "", {}):
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            try:
+                raw = yaml.safe_load(raw)
+            except yaml.YAMLError as exc:
+                raise ProjectFileError(f"settings: invalid JSON/YAML: {str(exc).splitlines()[0]}") from None
+    if not isinstance(raw, dict):
+        raise ProjectFileError("settings must be an object with the same keys as leanqa.yml")
+    return raw
+
+
+def resolve(project_path: str = "", settings: Any = None) -> ProjectFile | None:
+    """The effective declaration for a run: the project's file with ``settings`` on top. ``None`` when the project
+    declares nothing (runs then behave as before: interactive)."""
+    override = coerce_settings(settings)
+    path = find(project_path) if project_path else None
+    if path is None and not override:
+        return None
+    data: dict[str, Any] = {}
+    sources = []
+    if path is not None:
+        data = read_file(path)
+        _check_no_secrets(data, f"{path.name}: ")
+        sources.append(str(path))
+    if override:
+        _check_no_secrets(override, "settings: ")
+        data = _merge(data, override)
+        sources.append("settings")
+    spec = parse(data, f"{path.name}: " if path is not None and not override else "")
+    spec.source = " + ".join(sources)
+    return spec
+
+
+def from_options(options: dict[str, Any]) -> ProjectFile | None:
+    raw = options.get("spec")
+    if not isinstance(raw, dict):
+        return None
+    source = raw.get("source", "")
+    spec = parse(raw)
+    spec.source = source
+    return spec
+
+
+REFERENCE = """\
+LeanQA project file: leanqa.yml in the project's root (commit it). Every key is optional. The same keys can be
+passed as `settings` to run_project / test_website; they win over the file. It never holds a secret.
+
+version: 1
+unattended: true            # never wait for a person: anything not declared gets the safe answer (no, skip)
+app:                        # LeanQA starts the app itself, on a throwaway database, and stops it afterwards
+  manage: true              # may LeanQA run the commands below
+  database: disposable      # required for `setup`: LeanQA never runs setup against a database you keep
+  port: auto                # a free port; {port}, {tmp} (a temporary folder) and {project} fill in below
+  env: {DB_CONNECTION: sqlite, DB_DATABASE: "{tmp}/app.sqlite", MAIL_MAILER: log}
+  setup: ["php -r \\"touch('{tmp}/app.sqlite');\\"", "php artisan migrate --force --seed"]
+  start: "php artisan serve --host=127.0.0.1 --port={port}"
+  ready_url: "http://127.0.0.1:{port}/"   # must answer before testing starts
+  teardown: []              # the server is stopped and {tmp} deleted anyway
+  timeout_s: 120
+forms:
+  submit: true              # submit empty, invalid and hostile values into forms
+  hosts: [localhost, 127.0.0.1]   # only when the app runs on one of these hosts
+signin:
+  on_missing: skip          # a sign-in screen with no declared account: skip | ask
+  repeat: crawl             # scenarios without a role run again per role: crawl (crawls only) | all
+  env_file: .leanqa.env     # NAME=value lines read when a run starts (keep it out of git); never stored or echoed
+  preset: wordpress         # optional: /wp-login.php, #user_login / #user_pass / #wp-submit, check /wp-admin/profile.php
+  roles:                    # each role signs in once; its pages get the same checks as public ones
+    admin: {identifier_env: QA_ADMIN_USER, password_env: QA_ADMIN_PASSWORD, login_url: /login, check_url: /admin}
+  # *_env names are looked up in: run_project/test_website `secrets` (this run only), then env_file, then
+  # LeanQA's environment. Scenarios may type them as ${NAME}.
+network:
+  block_external: true      # the browser sends nothing outside the app's host and `allow`; blocked hosts are listed
+  allow: ["*.example-cdn.com"]
+routes:
+  include: [/reports]       # always tested, even when nothing links there
+  exclude: [/logout, /admin/danger, "/wp-login.php?action=logout"]   # a query names parameters it must have
+  values: {id: 1}           # a value for every route parameter with this name
+  params: {"/invoices/:kind/:id": [{kind: sale, id: 1}]}
+  params_file: storage/leanqa-params.json   # written by setup (same shape as params)
+report:
+  min_severity: medium      # lower findings stay out of the default answer (list_issues min_severity='info' shows them)
+  fail_on: high             # `leanqa run --fail-on` default
+audits:
+  links: {exclude: [/download]}   # or links: false. Links that change state (sign out, delete, a nonce or CSRF
+                                  # token in the address) are never requested, and links are checked without the
+                                  # session's cookies first.
+scope:
+  scripts: [/wp-content/plugins/my-plugin/]   # what is under test; errors from other scripts (other plugins,
+                                  # trackers, CDNs) are third-party: grouped, out of the report and of pass/fail
+load:                       # load and stress tests (get_load_test_format)
+  allow_hosts: [staging.example.com]        # hosts outside this machine that may receive load
+  profiles: {peak: {kind: load, users: 50, duration_s: 300, thresholds: {p95_ms: 800}}}
+
+Side effects, one rule: what this file declares wins (also forms.submit: false); approve_side_effects=true on
+run_project / test_website (or `leanqa run --yes`) allows what the file leaves open; an unattended run takes "no"
+for the rest; otherwise the run asks once, before the browser starts (answer_run_setup: start_app, submit_forms,
+signin).
+
+WordPress plugin or theme: LeanQA does not start WordPress (run `npx @wordpress/env start` or a Docker WordPress
+and set the project's URL). get_project_file_format(project_path) on the plugin folder suggests signin.preset,
+the admin screens it registers (routes.include) and scope.scripts.
+
+What a run reports on its own: a page answering 5xx is a high issue (with the first lines of the error); a 403/404
+on a route from the framework's own route list (no sign-in, no parameters) is a medium one. A form answer that is
+an error, a 429 (rate limit) or a redirect back to the form without a success message never counts as accepted;
+announced limits (X-RateLimit-Remaining) are waited out, and a form the limit keeps refusing is left half-tested
+with a note, not a defect.
+
+LeanQA sees only the browser. Mail, SMS, payments and queues sent by the server are the project's job: point them
+at local drivers in app.env (MAIL_MAILER=log, QUEUE_CONNECTION=sync, test payment keys).
+"""

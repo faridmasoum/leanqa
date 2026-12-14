@@ -1,0 +1,44 @@
+:root {
+  color-scheme: light dark;
+  --fg: #111827; --muted: #6b7280; --bg: #ffffff; --line: #d1d5db; --accent: #2563eb; --danger: #b91c1c;
+  --ok: #15803d; --panel: #f3f4f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #f3f4f6; --muted: #9ca3af; --bg: #111827; --line: #374151; --accent: #60a5fa; --danger: #f87171;
+    --ok: #4ade80; --panel: #1f2937; }
+}
+* { box-sizing: border-box; }
+body { width: 400px; margin: 0; padding: 12px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--fg); background: var(--bg); }
+header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+h1 { font-size: 15px; margin: 0; }
+h2 { font-size: 13px; margin: 12px 0 4px; }
+label { display: block; margin: 8px 0 2px; color: var(--muted); }
+input, select, textarea { width: 100%; font: inherit; color: inherit; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; }
+textarea { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; resize: vertical; }
+button { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel);
+  color: inherit; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled { opacity: 0.5; cursor: default; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px; }
+.row { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+.row select { flex: 1; width: auto; min-width: 0; }
+#save { margin-top: 8px; width: 100%; }
+.badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--panel); color: var(--muted); }
+.badge.on { background: var(--danger); color: #fff; }
+.muted { color: var(--muted); font-weight: normal; }
+.steps { margin: 0; padding: 0 0 0 22px; max-height: 160px; overflow-y: auto; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--panel); }
+.steps:empty::before { content: "No steps yet."; display: block; padding: 6px; margin-left: -22px; color: var(--muted); }
+.steps li { padding: 3px 4px; border-bottom: 1px solid var(--line); }
+.steps li:last-child { border-bottom: 0; }
+.step { display: flex; gap: 4px; align-items: flex-start; }
+.step code { flex: 1; min-width: 0; overflow-wrap: anywhere; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.step button { padding: 0 6px; line-height: 1.4; }
+.hint, .note { margin: 6px 0; padding: 6px 8px; border-radius: 6px; background: var(--panel); }
+.note { border-left: 3px solid #d97706; }
+.message { min-height: 1.4em; margin: 6px 0 0; overflow-wrap: anywhere; }
+.message.error { color: var(--danger); }
+.message.ok { color: var(--ok); }

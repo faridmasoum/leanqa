@@ -1,0 +1,637 @@
+"""Per-run state shared by the runner, the checks and the crawler."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import re
+import time
+import weakref
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from ..config import Settings
+from ..db import Database, new_id
+from . import js
+from .progress import Progress
+
+if TYPE_CHECKING:
+    from playwright.async_api import Page
+
+    from ..ai.router import AiRouter
+
+SEVERITIES = ("critical", "high", "medium", "low", "info")
+PACES = {"fast": 0, "normal": 500, "gentle": 2000}  # milliseconds between pages and form submissions
+CALM_PAGES = 5
+Emit = Callable[[dict[str, Any]], None]
+PermissionAsker = Callable[[str, str], Awaitable[bool]]
+# (url, fields, note) -> the values typed by the user, or None when they chose to continue without signing in
+CredentialsAsker = Callable[[str, list[dict[str, Any]], str], Awaitable[dict[str, str] | None]]
+# (kind, question, payload, expects, key, validate) -> the agent's answer, or None (no agent, declined, timed out).
+# See leanqa.mcp.protocol for the kinds; core.LeanQA.request_agent decides whether the agent is asked at all.
+AgentRequester = Callable[..., Awaitable[str | None]]
+PROGRESS_EVERY_S = 1.0
+
+
+class RunCancelled(Exception):
+    """Raised inside the runner when the user cancels a run."""
+
+
+def route_key(url: str) -> str:
+    """How a page is named in coverage: its path, plus the screen-choosing parameters (``/wp-admin/admin.php?page=x``)
+    for apps routed by query."""
+    parts = urlsplit(url)
+    path = parts.path or ("/" if parts.netloc else url) or "/"
+    kept = [p for p in parts.query.split("&") if p and p.partition("=")[0] in ROUTING_KEYS and p.partition("=")[2]
+            and not p.partition("=")[2].isdigit()]
+    return path + ("?" + "&".join(sorted(kept)) if kept and path.endswith(".php") else "")
+
+
+def url_key(url: str) -> str:
+    """Normalise a URL for de-duplication: no fragment, no trailing slash, sorted query."""
+    parts = urlsplit(url)
+    query = "&".join(sorted(p for p in parts.query.split("&") if p))
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit((parts.scheme, parts.netloc.lower(), path, query, ""))
+
+
+# Query parameters that choose the screen rather than the data (``admin.php?page=my-plugin``): their value is part of
+# what kind of page it is, so two WordPress admin screens are not counted as the same page.
+ROUTING_KEYS = {"page", "tab", "post_type", "taxonomy", "screen", "section", "view", "route"}
+
+
+def url_pattern(url: str) -> str:
+    """Collapse ids so /product/1 and /product/2 count as the same kind of page."""
+    parts = urlsplit(url)
+    path = re.sub(r"/(\d+|[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{16,})(?=/|$)", "/{id}", parts.path.rstrip("/") or "/")
+    pairs = [p.partition("=") for p in parts.query.split("&") if p]
+    keys = ",".join(sorted(f"{k}={v}" if k in ROUTING_KEYS and v and not v.isdigit() else k for k, _, v in pairs))
+    return f"{parts.netloc.lower()}{path}?{keys}" if keys else f"{parts.netloc.lower()}{path}"
+
+
+@dataclass
+class RunContext:
+    run_id: str
+    project: dict[str, Any]
+    settings: Settings
+    db: Database
+    emit: Emit
+    ask_permission: PermissionAsker
+    ai: AiRouter | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+    ask_credentials: CredentialsAsker | None = None
+    ask_agent: AgentRequester | None = None
+    progress: Progress = field(default_factory=Progress)
+    session: Any = None  # the run's BrowserSession, so a sign-in anywhere is kept for the rest of the run
+    auth: Any = None  # engine.auth.AuthState, created on first use
+
+    scenario: str = ""
+    viewport: str = "desktop"
+    issues: dict[str, dict[str, Any]] = field(default_factory=dict)
+    audited: set[tuple[str, str, str]] = field(default_factory=set)
+    checked_links: dict[str, int] = field(default_factory=dict)
+    sitemap: dict[str, dict[str, Any]] = field(default_factory=dict)
+    main_headers: dict[str, dict[str, str]] = field(default_factory=dict)
+    vision_calls: int = 0
+    signed_in: bool = False  # signed in (steps or automatically); the session is reused by every scenario
+    signing_in: bool = False  # while the sign-in steps run: no audits
+    redirects: dict[str, set[str]] = field(default_factory=dict)
+    behind_signin: int = 0  # addresses that only showed the sign-in page  # landing page key -> addresses that led there
+    page: Any = None  # the page currently under test, if any
+    notices: dict[str, dict[str, Any]] = field(default_factory=dict)  # code -> what LeanQA was not sure about
+    overlays: dict[str, dict[str, Any]] = field(default_factory=dict)  # dialog fingerprint -> decision
+    throttled_until: float = 0.0  # the app answered 429: no new page before this time
+    throttle_wait_s: float = 0.0  # the longest wait the app asked for (Retry-After, or retry_after in its answer)
+    throttle_url: str = ""
+    extra_delay_ms: int = 0  # added after the app rate-limited the test
+    calm_pages: int = 0  # pages in a row without being rate-limited: the extra delay is halved every few
+    form_started: float = 0.0  # when the form under test started; throttled after that: stop testing it
+    acted: set[str] = field(default_factory=set)  # controls already clicked in this run (see engine.interact)
+    actions: dict[str, int] = field(default_factory=dict)  # what clicking did: clicked, dialogs, forms, skipped...
+    action: str = ""  # the click being tested; findings made meanwhile say they followed it
+    forms_allowed: bool | None = None  # asked once per run
+    forms_tested: set[str] = field(default_factory=set)  # form signatures already tested in this run
+    found_pages: list[str] = field(default_factory=list)  # pages a completed step led to; the crawler queues them
+    api_ok_sections: set[str] = field(default_factory=set)  # site sections whose API calls worked while signed in
+    api_bearer: bool = False  # those calls carried an Authorization header (a token, not only cookies)
+    completing: bool = False
+    testing_form: bool = False  # submitting test values into a form: 400 and 422 answers are expected  # a page's main button waits for all its items: boxes are finished, not just opened
+    spec: Any = None  # projectfile.ProjectFile: what the project declared (None: nothing, interactive as before)
+    guard: Any = None  # engine.network.NetworkGuard when requests outside the machine are blocked
+    role: str = ""  # the declared role this part of the run is signed in as ("" = signed out / the only account)
+    secrets: set[str] = field(default_factory=set)
+    secret_store: Any = None  # leanqa.secrets.Secrets: the values ${NAME} and the *_env keys name (never stored)
+    load_test: Any = None  # leanqa.load.engine.LoadTest while a load test runs (adjust_load reaches it here)
+    load_live: dict[str, Any] = field(default_factory=dict)  # its latest numbers (get_load_stats)
+    stay_under: str = ""  # a crawl step's ``stay_under``: neither links nor clicks lead out of this area  # values never written to logs, events, issues or reports
+    untested: dict[str, dict[str, str]] = field(default_factory=dict)  # path -> {reason, role, url}
+    decisions: dict[str, Any] = field(default_factory=dict)  # answers given once, before the browser started
+    cancelled: asyncio.Event = field(default_factory=asyncio.Event)
+    # Paused by a person (test bar, panel, closing the window) or by the agent: the run holds at its next checkpoint
+    # until resumed or cancelled. ``paused`` describes the pause: by, reason, at, progress when it started.
+    paused: dict[str, Any] | None = None
+    stopped_by: str = ""  # who cancelled the run: "agent", "user:bar", "user:panel", ...
+    stop_info: dict[str, Any] = field(default_factory=dict)  # by, at, progress and scenario when it was cancelled
+    on_pause: Callable[[dict[str, Any] | None], None] | None = None  # set by core: status and events follow
+    on_user_action: Callable[[dict[str, Any]], None] | None = None  # set by core: wakes the agent's wait_run
+    _resumed: asyncio.Event = field(default_factory=lambda: _set_event())
+    api_url: str = ""  # the LeanQA server, when one runs: the test bar's buttons talk to it
+    bar_state: dict[str, Any] = field(default_factory=dict)  # what the test bar shows: scenario, step, status
+    _bar_pages: weakref.WeakSet[Any] = field(default_factory=weakref.WeakSet)
+    api_checks: Any = None  # engine.checks.api.ApiChecks, created on the first API call
+    api_untested: list[str] = field(default_factory=list)  # documented API endpoints no opened page called
+    nav_kind: dict[str, str] = field(default_factory=dict)  # url key -> how it was opened: click, address, ...
+    inert_links: list[dict[str, str]] = field(default_factory=list)  # links whose click did not change the address
+    # url key -> check -> {"status": "done" | "skipped", "reason": ...}: what was checked on each page, and what
+    # was not and why. Reported to the agent (get_coverage), so silence never reads as "fine".
+    coverage: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
+    # What a person did during the run (pause, resume, cancel, closed the window, answered in the panel, ...),
+    # in order. Told to the agent that started the run, each once (see LeanQA.user_actions_since).
+    user_actions: list[dict[str, Any]] = field(default_factory=list)
+    # The last requests the page made (method, address): when a signed-in page suddenly shows the sign-in screen,
+    # the report names what was requested just before.
+    recent_requests: deque[str] = field(default_factory=lambda: deque(maxlen=8))
+    step_times: dict[str, list[float]] = field(default_factory=dict)  # step kind -> seconds each one took
+    phase_times: dict[str, float] = field(default_factory=dict)  # where the time went: clicks, settle, audits...
+    _shots: dict[tuple[str, str], str] = field(default_factory=dict)
+    _progress_sent: float = 0.0
+
+    # --- basics -----------------------------------------------------------
+    @property
+    def base_url(self) -> str:
+        return (self.project.get("base_url") or "").rstrip("/")
+
+    @property
+    def project_settings(self) -> dict[str, Any]:
+        return self.project.get("settings") or {}
+
+    @property
+    def scope(self) -> dict[str, Any]:
+        """What the agent asked to test, when it asked for part of the project: paths, checks, selector."""
+        return self.options.get("scope") or {}
+
+    def in_scope(self, url: str) -> bool:
+        """May this run open ``url``? Always, unless the run was asked to test only some paths."""
+        paths = self.scope.get("paths")
+        if not paths:
+            return True
+        from ..projectfile import path_matches
+
+        path = urlsplit(url).path or "/"
+        return any(path_matches(pattern.split("?")[0], path) for pattern in paths)
+
+    def wants(self, check: str) -> bool:
+        """Was this kind of check asked for? Always, unless the run was asked for some checks only."""
+        checks = self.scope.get("checks")
+        return not checks or check in checks
+
+    def cover(self, url: str, check: str, status: str = "done", reason: str = "") -> None:
+        """Record that ``check`` ran on ``url`` (or was skipped, and why). A later "done" wins over "skipped"."""
+        if not url.startswith("http"):
+            return
+        entry = self.coverage.setdefault(url_key(url), {})
+        known = entry.get(check)
+        if known is not None and known["status"] == "done" and status != "done":
+            return
+        entry[check] = {"status": status, "reason": reason[:200]}
+
+    def user_action(self, kind: str, by: str, detail: str = "", effect: str = "") -> dict[str, Any]:
+        """A person did something to this run. Kept in order, logged, and reported to the agent."""
+        item = {"n": len(self.user_actions) + 1, "kind": kind, "by": by, "detail": detail[:300],
+                "effect": effect[:300], "at": time.time(), "progress": self.progress.snapshot(),
+                "scenario": self.scenario}
+        self.user_actions.append(item)
+        self.log(f"{_who(by)}: {kind.replace('_', ' ')}" + (f" ({detail})" if detail else ""), "warning")
+        self.event({"type": "user_action", "action": item})
+        if self.on_user_action is not None:
+            self.on_user_action(item)
+        return item
+
+    def option(self, key: str, default: Any = None) -> Any:
+        """A setting as this run sees it: the project's own value when it set one, else the global setting."""
+        value = self.project_settings.get(key)
+        if value is not None:
+            return value
+        return getattr(self.settings, key, default)
+
+    @property
+    def run_dir(self) -> Path:
+        path = self.settings.artifacts_dir / self.run_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def resolve(self, path: str) -> str:
+        if re.match(r"^https?://", path or ""):
+            return path
+        return urljoin(self.base_url + "/", (path or "").lstrip("/"))
+
+    def same_origin(self, url: str) -> bool:
+        return urlsplit(url).netloc.lower() == urlsplit(self.base_url).netloc.lower()
+
+    def allowed(self, url: str) -> bool:
+        """May a request to ``url`` leave the browser? Always, unless the project blocks outside hosts."""
+        return self.guard is None or self.guard.allows(url)
+
+    def excluded(self, url: str, extra: list[str] | None = None) -> bool:
+        """The project file's routes.exclude (or ``extra`` patterns) names this address. A pattern with a query
+        (``/wp-login.php?action=logout``) needs the path and every parameter it names."""
+        patterns = [*(self.spec.routes.exclude if self.spec is not None else []), *(extra or [])]
+        if not patterns:
+            return False
+        from ..projectfile import url_matches
+
+        return any(url_matches(pattern, url) for pattern in patterns)
+
+    def third_party(self, source: str) -> bool:
+        """Is ``source`` (a script or request address) outside what is under test? With ``scope.scripts`` declared,
+        only addresses matching one of them are under test; otherwise everything on the app's own host is."""
+        if not source or not source.startswith(("http://", "https://")):
+            return False  # inline code or no address: it belongs to the page
+        patterns = self.spec.scope.scripts if self.spec is not None else []
+        if patterns:
+            path = urlsplit(source).path
+            for pattern in patterns:
+                pattern = str(pattern).strip()
+                if not pattern:
+                    continue
+                if pattern.startswith(("http://", "https://")):
+                    if source.startswith(pattern):
+                        return False
+                elif path.startswith("/" + pattern.lstrip("/")) or pattern in source:
+                    return False
+            return True
+        return not self.same_origin(source)
+
+    def mark_untested(self, url_or_path: str, reason: str) -> None:
+        """Record why an address was not tested (the first reason wins; a later visit removes it)."""
+        path = route_key(url_or_path)
+        if path in self.untested or any(route_key(e.get("url", "")) == path for e in self.sitemap.values()):
+            return
+        self.untested[path] = {"path": path, "reason": reason, "role": self.role}
+
+    # --- secrets -------------------------------------------------------------
+    def add_secret(self, value: str | None) -> None:
+        if value and len(str(value)) >= 3:
+            self.secrets.add(str(value))
+
+    def redact(self, value: Any) -> Any:
+        """``value`` with every known secret replaced; strings, lists and dicts are walked."""
+        if not self.secrets:
+            return value
+        if isinstance(value, str):
+            for secret in sorted(self.secrets, key=len, reverse=True):
+                if secret in value:
+                    value = value.replace(secret, "••••")
+            return value
+        if isinstance(value, dict):
+            return {k: self.redact(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.redact(v) for v in value]
+        return value
+
+    def check_cancelled(self) -> None:
+        if self.cancelled.is_set():
+            raise RunCancelled()
+
+    # --- pause / resume ---------------------------------------------------
+    def request_pause(self, by: str, reason: str = "") -> dict[str, Any]:
+        """Hold the run at its next checkpoint (between pages, form submissions and steps)."""
+        if self.paused is None:
+            self.paused = {"by": by, "reason": reason, "at": time.time(), "progress": self.progress.snapshot(),
+                           "scenario": self.scenario}
+            self._resumed.clear()
+            self.log(f"paused by {_who(by)}" + (f": {reason}" if reason else ""), "warning")
+            if by.startswith("user"):
+                closed = by == "user:window_closed"
+                self.user_action("closed_window" if closed else "paused", by, reason,
+                                 "the run is on hold until the user resumes or cancels it"
+                                 + ("; the window opens again on resume" if closed else ""))
+            if self.on_pause is not None:
+                self.on_pause(self.paused)
+            self._bar_soon(status="paused")
+        return self.paused
+
+    async def bar(self, page: Page | None = None, **update: Any) -> None:
+        """Update the "LeanQA is testing" bar in the page (companion extension): what runs, how far, time left."""
+        self.bar_state.update(update)
+        page = page or self.page or (self.session.page if self.session is not None else None)
+        if page is None:
+            return
+        self._follow_page(page)
+        try:
+            if page.is_closed() or not page.url.startswith("http"):
+                return
+        except Exception:
+            return
+        snap = self.progress.snapshot()
+        payload = {
+            "type": "hud", "run": self.run_id, "api": self.api_url, "project": self.project.get("name", ""),
+            "percent": snap["percent"], "phase": snap["phase"], "scenario_index": snap["scenario_index"],
+            "scenario_total": snap["scenario_total"], "eta_s": snap["eta_s"],
+            "paused": (self.paused or {}).get("by", ""), "hidden": not self.settings.show_bar,
+            **self.redact(self.bar_state),
+        }
+        try:
+            await page.evaluate(js.HUD, payload)
+        except Exception:
+            pass
+
+    def _follow_page(self, page: Page) -> None:
+        """Show the bar again as soon as every new document of ``page`` loads, not when the next step ends."""
+        try:
+            if page in self._bar_pages:
+                return
+            self._bar_pages.add(page)
+        except TypeError:
+            return
+
+        def again(_page: Any) -> None:
+            if self.bar_state and self.bar_state.get("status") != "finished":
+                self._bar_soon()
+
+        try:
+            page.on("domcontentloaded", again)
+        except Exception:
+            pass
+
+    def _bar_soon(self, **update: Any) -> None:
+        """From synchronous code (pause, resume): update the bar without waiting for it."""
+        try:
+            task = asyncio.get_running_loop().create_task(self.bar(**update))
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        except RuntimeError:
+            pass
+
+    def resume(self, by: str = "") -> bool:
+        if self.paused is None:
+            return False
+        held = time.time() - self.paused["at"]
+        self.paused = None
+        self._resumed.set()
+        self.log(f"resumed{f' by {_who(by)}' if by else ''} after {held:.0f}s")
+        if by.startswith("user"):
+            self.user_action("resumed", by, f"after {held:.0f}s on hold", "the run continues where it stopped")
+        if self.on_pause is not None:
+            self.on_pause(None)
+        self._bar_soon(status="running")
+        return True
+
+    async def checkpoint(self) -> None:
+        """Stop here while paused; raise if the run was cancelled (also while paused)."""
+        self.check_cancelled()
+        while not self._resumed.is_set():
+            if self.cancelled.is_set():
+                break
+            try:
+                await asyncio.wait_for(self._resumed.wait(), 0.5)
+            except TimeoutError:
+                continue
+        self.check_cancelled()
+
+    def log(self, message: str, level: str = "info") -> None:
+        self.event({"type": "log", "level": level, "message": message})
+
+    def event(self, data: dict[str, Any]) -> None:
+        data = self.redact({"run_id": self.run_id, "ts": time.time(), **data})
+        try:
+            self.db.add_event(self.run_id, data)
+        finally:
+            self.emit(data)
+
+    def progressed(self, *, force: bool = False) -> None:
+        """Tell live listeners how far the run is: at most once a second, and not written to disk (it is
+        recomputed on demand, so a stream of these would only fill the events table)."""
+        now = time.monotonic()
+        if not force and now - self._progress_sent < PROGRESS_EVERY_S:
+            return
+        self._progress_sent = now
+        self.emit({"type": "run.progress", "run_id": self.run_id, "ts": time.time(), **self.progress.snapshot()})
+
+    # --- notices: what LeanQA could not decide, said plainly ------------------
+    def notice(self, code: str, title: str, detail: str = "", *, needs_model: str | None = None, url: str = "",
+               screenshot: str = "") -> dict[str, Any]:
+        """Tell the user about something LeanQA was unsure of or had to give up on. Once per ``code``."""
+        known = self.notices.get(code)
+        if known is not None:
+            known["count"] += 1
+            if url and url not in known["pages"] and len(known["pages"]) < 20:
+                known["pages"].append(url)
+            return known
+        item = {"code": code, "title": title[:200], "detail": detail[:2000], "needs_model": needs_model or "",
+                "url": url, "pages": [url] if url else [], "screenshot": screenshot, "count": 1,
+                "scenario": self.scenario, "ts": time.time()}
+        self.notices[code] = item
+        self.event({"type": "notice", "notice": item})
+        return item
+
+    # --- pace -------------------------------------------------------------
+    @property
+    def page_delay_ms(self) -> int:
+        pace = self.project_settings.get("pace")
+        base = PACES.get(pace, self.settings.page_delay_ms) if pace else self.settings.page_delay_ms
+        return min(base + self.extra_delay_ms, 15000)
+
+    async def pause(self, factor: float = 1.0) -> None:
+        """Wait between actions so the app is not flooded; longer while it rate-limits the test. Also the run's
+        checkpoint: a paused run holds here."""
+        await self.checkpoint()
+        wait = max(self.page_delay_ms * factor / 1000, self.throttled_until - time.time())
+        while wait > 0:
+            self.check_cancelled()
+            step = min(wait, 0.5)
+            await asyncio.sleep(step)
+            wait -= step
+
+    def throttled(self, url: str, status: int, retry_after: str | None,
+                  headers: dict[str, str] | None = None) -> None:
+        """Something said "too many requests": back off, and say once who said it (the app, or a proxy in front)."""
+        try:
+            seconds = float(retry_after) if retry_after else 0.0
+        except ValueError:
+            seconds = 0.0
+        seconds = min(max(seconds, 2.0), 60.0)
+        self.throttled_until = max(self.throttled_until, time.time() + seconds)
+        self.extra_delay_ms = min(max(self.extra_delay_ms * 2, 1000), 10000)
+        self.calm_pages = 0
+        host = urlsplit(url).netloc
+        proxy, evidence = limiter(headers or {})
+        who = f"{proxy}, in front of the app" if proxy else ("the app" if self.same_origin(url) else host)
+        title = (f"A proxy in front of the app is rate-limiting the test (HTTP {status}, {proxy})" if proxy
+                 else f"The app is rate-limiting the test (HTTP {status})" if self.same_origin(url)
+                 else f"{host} is rate-limiting the test (HTTP {status})")
+        self.notice(
+            "throttled", title,
+            f"{url} answered HTTP {status}; it was answered by {who}"
+            + (f" (response headers: {evidence})" if evidence else "") + f". LeanQA waited {seconds:.0f}s and "
+            f"slowed down to about {self.page_delay_ms / 1000:.1f}s between pages. "
+            + ("The limit belongs to the tunnel or CDN, not to the app: use a direct address, or raise the proxy's "
+               "limit, for a faster test. " if proxy else
+               "If this is a test environment, raise its rate limit, or set the project's pace to “gentle”. ")
+            + "Pages tested while throttled may show missing data.",
+            url=url,
+        )
+
+    def calm(self) -> None:
+        """A page went by without the app rate-limiting: after five in a row, speed up again (halve the extra)."""
+        if not self.extra_delay_ms or time.time() < self.throttled_until:
+            return
+        self.calm_pages += 1
+        if self.calm_pages >= CALM_PAGES:
+            self.calm_pages = 0
+            self.extra_delay_ms = self.extra_delay_ms // 2 if self.extra_delay_ms > 500 else 0
+
+    # --- screenshots ------------------------------------------------------
+    async def screenshot(self, page: Page, name: str = "", highlight: str | None = None) -> str:
+        """Save a screenshot and return its path relative to the artifacts directory."""
+        filename = f"{_slug(name) or 'shot'}-{new_id()}.jpg"
+        target = self.run_dir / filename
+        marked = False
+        try:
+            if highlight:
+                marked = bool(await page.evaluate(js.HIGHLIGHT_ON, highlight))
+            await page.screenshot(path=str(target), type="jpeg", quality=70, timeout=10000, animations="disabled",
+                                  style=js.HIDE_OVERLAY)
+        except Exception:  # a screenshot must never fail a test
+            return ""
+        finally:
+            if marked:
+                try:
+                    await page.evaluate(js.HIGHLIGHT_OFF, highlight)
+                except Exception:
+                    pass
+        return f"{self.run_id}/{filename}"
+
+    async def page_shot(self, page: Page) -> str:
+        """One shared screenshot per page and viewport, reused by issues without a specific element."""
+        key = (url_key(page.url), self.viewport)
+        if key not in self._shots:
+            self._shots[key] = await self.screenshot(page, "page")
+        return self._shots[key]
+
+    def forget_shot(self, page: Page) -> None:
+        self._shots.pop((url_key(page.url), self.viewport), None)
+
+    # --- issues -----------------------------------------------------------
+    async def add_issue(
+        self,
+        kind: str,
+        severity: str,
+        title: str,
+        description: str = "",
+        *,
+        url: str = "",
+        page: Page | None = None,
+        highlight: str | None = None,
+        screenshot: str | None = None,
+        details: dict[str, Any] | None = None,
+        fingerprint: str | None = None,
+        rule: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Record an issue once per run. Returns ``None`` when it is a duplicate.
+
+        ``rule`` groups the same finding across pages in reports (an accessibility rule, "broken link"); by default
+        it is the kind plus the title with its numbers, addresses and quoted parts taken out.
+        """
+        assert severity in SEVERITIES, severity
+        url = url or (page.url if page else "")
+        title, description, details = self.redact(title), self.redact(description), self.redact(dict(details or {}))
+        raw = fingerprint or f"{kind}|{title}|{url_pattern(url) if url else ''}"
+        fp = hashlib.sha1(raw.encode()).hexdigest()[:16]
+        if fp in self.issues:
+            known = self.issues[fp]
+            known["details"]["occurrences"] = known["details"].get("occurrences", 1) + 1
+            # Site-wide findings (one fingerprint per origin) list the pages they were seen on.
+            pages = known["details"].setdefault("pages", [known["url"]] if known["url"] else [])
+            if url and url not in pages and len(pages) < 100:
+                pages.append(url)
+            if self.role and self.role not in known["details"].setdefault("roles", []):
+                known["details"]["roles"].append(self.role)
+            return None
+        if screenshot is None and page is not None:
+            screenshot = (
+                await self.screenshot(page, kind, highlight) if highlight else await self.page_shot(page)
+            )
+        details.setdefault("viewport", self.viewport)
+        if self.role:
+            details["roles"] = [self.role]
+        rule = rule or (f"{kind}:{details['rule']}" if details.get("rule") else f"{kind}:{rule_of(title)}")
+        issue = {
+            "id": new_id(),
+            "run_id": self.run_id,
+            "project_id": self.project["id"],
+            "scenario": self.scenario,
+            "severity": severity,
+            "kind": kind,
+            "title": title[:300],
+            "description": description[:4000],
+            "url": url,
+            "screenshot": screenshot or "",
+            "details": details,
+            "fingerprint": fp,
+            "rule": rule[:200],
+            "stable": stable_key(raw),
+            "status": "open",
+            "created_at": time.time(),
+        }
+        self.issues[fp] = issue
+        self.db.insert("issues", issue)
+        self.event({"type": "issue", "issue": issue})
+        return issue
+
+
+VOLATILE = re.compile(r"\d+|[0-9a-f]{8,}")
+QUOTED = re.compile(r"“[^”]*”|\"[^\"]*\"|'[^']*'|https?://\S+|(?<!\w)/[\w\-./:%?=&]*")
+
+
+PROXY_HEADERS = (("cf-ray", "Cloudflare"), ("x-amz-cf-id", "Amazon CloudFront"), ("x-served-by", "Fastly"),
+                 ("x-akamai-request-id", "Akamai"), ("x-vercel-id", "Vercel"), ("x-nf-request-id", "Netlify"),
+                 ("fly-request-id", "Fly.io"))
+PROXY_SERVERS = {"cloudflare": "Cloudflare", "cloudfront": "Amazon CloudFront", "akamaighost": "Akamai",
+                 "varnish": "Varnish", "ngrok": "ngrok", "vercel": "Vercel", "netlify": "Netlify"}
+
+
+def limiter(headers: dict[str, str]) -> tuple[str, str]:
+    """Which proxy, CDN or tunnel answered (``""`` when nothing says so), and the headers that show it."""
+    lower = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    evidence = [f"{k}: {lower[k][:60]}" for k in ("server", "via", "cf-ray", "x-cache") if k in lower]
+    server = lower.get("server", "").lower()
+    for key, name in PROXY_SERVERS.items():
+        if key in server or key in lower.get("via", "").lower():
+            return name, ", ".join(evidence)
+    for header, name in PROXY_HEADERS:
+        if header in lower:
+            return name, ", ".join(evidence)
+    return "", ", ".join(evidence)
+
+
+def rule_of(title: str) -> str:
+    """What stays the same when the same problem shows up on other pages: the title without its specifics."""
+    text = QUOTED.sub("…", title)
+    text = re.sub(r"\d+(\.\d+)?", "#", text)
+    return re.sub(r"\s+", " ", text).strip()[:160]
+
+
+def stable_key(raw: str) -> str:
+    """An issue's identity across runs (for the baseline): its fingerprint with counts, sizes and ids taken out,
+    so "3 images" and "4 images", or a console message with a timestamp, stay the same issue."""
+    return hashlib.sha1(VOLATILE.sub("#", raw.lower()).encode()).hexdigest()[:16]
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "-", text).strip("-").lower()[:40]
+
+
+def _set_event() -> asyncio.Event:
+    event = asyncio.Event()
+    event.set()
+    return event
+
+
+def _who(by: str) -> str:
+    return {"agent": "the coding agent", "user:bar": "a person (test bar in the page)",
+            "user:panel": "a person (LeanQA panel)", "user:window_closed": "a person (the test window was closed)",
+            "user:browser": "a person (in the test browser)", "user": "a person"}.get(by, by or "someone")

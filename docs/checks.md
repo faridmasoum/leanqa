@@ -1,0 +1,321 @@
+# Checks
+
+Everything on this page runs locally, without AI, unless it says otherwise. Each finding becomes an
+**issue** with a severity, a kind, the page, a screenshot (the element is outlined when there is one)
+and details. The same finding is reported once per run; repeats are counted in `occurrences`.
+
+Severities, worst first: `critical`, `high`, `medium`, `low`, `info`.
+**A run fails when a scenario fails or when at least one critical or high issue is found.** That is
+also when `leanqa run` exits with code 1.
+
+The "False positives?" column is an honest guess at how often a check can be wrong on a real site.
+Heuristic checks are given low severities on purpose.
+
+## On every page, all the time (passive monitor)
+
+These listen to the browser while any scenario runs.
+
+| Finding | Kind | Severity | False positives? |
+|---|---|---|---|
+| `console.error(...)` message (except "Failed to load resource", which the network check reports) | console | medium | Rare; some third-party scripts log errors you cannot fix. Before signing in, errors that only say the visitor is not authenticated become one `info` finding per site. |
+| Uncaught JavaScript exception | console | high | Rare. |
+| The tab crashed | console | critical | No. |
+| Response with HTTP 5xx | network | high | No. |
+| Image request with HTTP 4xx | image | medium | No. |
+| HTTP 401 / 403 | network | low | Often expected (logged-out calls). Before signing in, one `info` finding per API; after signing in, one `medium` finding per API listing every refused endpoint, plus a notice. A section of the site that never accepted the session, or whose requests do not even carry the session's token while the rest do (a separate admin or partner panel), gets an `info` finding instead; so does a 403 for one resource where the session otherwise works. |
+| HTTP 429 (or 503 with `Retry-After`) | (none) | | Not a defect: LeanQA waits as asked, slows down, opens the page again and raises one notice. |
+| A dialog covers the page (install prompt, cookies, newsletter, ...) | overlay | info (medium for an error dialog) | Reported once per dialog; then closed with its harmless button (a labelled close button, or an icon-only X) on every page so the content underneath is tested. Unrecognised dialogs are asked to a text model, or become a notice. |
+| HTTP 4xx for a page, script, stylesheet, XHR/fetch, font or media | network | medium | Rare. |
+| HTTP 4xx for anything else | network | low | Rare. |
+| A request that could not complete (DNS, refused, ...; cancelled navigations are ignored) | network | medium | Sometimes for blocked trackers. When the app's own address redirects to a host that does not answer (a web server dropping the port), the finding names the redirect. |
+| HTTP 400 / 409 / 422 to values the form checks submitted on purpose | (none) | | Validation doing its job: the form checks judge the answer. |
+
+## Page audits
+
+Every page a scenario reaches (by navigation or by `crawl`) gets these audits, once per page; the
+ones marked "per viewport" run again for each viewport. A project can limit them with its `audits`
+setting, a `crawl` step with `audits: [...]`, or turn automatic audits off with `auto_audit: false`.
+
+### `a11y`: accessibility (per viewport)
+
+Runs the bundled [axe-core](https://github.com/dequelabs/axe-core) and reports every violation with the
+affected elements, the WCAG tags and a link to the rule.
+
+| axe impact | LeanQA severity |
+|---|---|
+| critical | high |
+| serious | medium |
+| moderate | low |
+| minor | info |
+
+False positives: rare; axe is designed to avoid them. It cannot find everything (automated tools
+catch only part of accessibility problems).
+
+### `layout`: responsive layout (per viewport)
+
+| Finding | Severity | False positives? |
+|---|---|---|
+| The page is wider than the viewport by more than 2 px, so it scrolls sideways (lists the elements that stick out) | medium | Rare. |
+| At least 3 tap targets (links, buttons, checkboxes, radios) smaller than 24×24 px, only checked when the viewport is 480 px wide or less; links inside running text are ignored | low | Possible (icons with generous padding around them). |
+
+### `images` (per viewport)
+
+| Finding | Severity | False positives? |
+|---|---|---|
+| Broken image (finished loading with no pixels) | medium | No. |
+| Low-resolution image stretched (shown more than 1.6× and more than 80 px larger than the file) | low | Possible for intentionally soft images. |
+| Distorted image (`object-fit: fill` and the shown aspect ratio differs from the file's by more than 12%) | medium | Rare. |
+| Oversized image (file wider than 1600 px and more than 6× the shown area) | low | No, but it may be deliberate. |
+| Blurry image: measured locally from edge sharpness (variance of an edge filter below 14) for up to 8 large images (at least 200×120 px shown) per page | low | **Yes.** Photos with soft backgrounds, gradients and illustrations can score low. |
+
+If a vision model is configured (and the per-run limit of vision questions is not used up: 3 in
+`minimal` mode, 15 in `full`), a locally suspected blurry image is shown to it: if the model says it
+looks fine, nothing is reported; if it agrees, the issue becomes **medium** and says so. See
+[ai.md](ai.md).
+
+### `links`
+
+Every link on the page to the same site is checked (HEAD, then GET when needed), at most 300 links
+per run. Links to other sites are checked only if the project setting `check_external_links` is on.
+Answers 401, 403 and 429 are treated as working.
+
+| Finding | Internal link | External link |
+|---|---|---|
+| Server error (5xx) | high | low |
+| Broken (4xx) | medium | low |
+| Could not be reached | medium | low |
+
+False positives: possible for sites that block automated requests.
+
+### `seo`: document basics
+
+| Finding | Severity |
+|---|---|
+| Empty `<title>` | medium |
+| No `<meta name="viewport">` | medium |
+| No meta description (reported once per site) | low |
+| No `<h1>` | low |
+| More than one `<h1>` | info |
+
+### `security`
+
+| Finding | Severity | Notes |
+|---|---|---|
+| Missing security headers: Content-Security-Policy, X-Frame-Options or CSP `frame-ancestors`, `X-Content-Type-Options: nosniff`, and Strict-Transport-Security on HTTPS | info on local addresses, low otherwise | Reported once per site. |
+| `Server` / `X-Powered-By` headers reveal a version number | info | Not reported for local addresses. |
+| `http://` resources on an HTTPS page (mixed content) | medium | |
+| Password field on a page without HTTPS | high | Not reported for local addresses. |
+| Cookies that look like sessions (`sess`, `token`, `auth`, `sid`, `jwt` in the name) without `Secure` or `HttpOnly`, on HTTPS | medium | Possible: a name match is a guess. |
+| Development or debug controls visible to everyone (`[DEV] …`, `QA …`, "debug", "skip login", «بدون لاگین») | low on local addresses, medium otherwise | Possible when a label merely mentions debugging. LeanQA never clicks these controls: a QA panel can move the account to another state. |
+
+"Local" means `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, `host.docker.internal` and `*.local`.
+These checks look at what the browser sees; they are not a penetration test.
+
+### `i18n`: text quality
+
+| Finding | Severity | False positives? |
+|---|---|---|
+| Most of the text (over 60% of the letters, with more than 40 letters) is in a right-to-left script but the page direction is not `rtl` | medium | Rare. |
+| Garbled characters from a wrong encoding (mojibake such as `Ã©`, `â€™`, `�`) | medium | Rare. |
+| Unrendered template text: `{{ ... }}`, `${...}`, `%(name)s`, `[object Object]`, a lone `undefined` or `NaN` | medium | Possible on pages that document template syntax. |
+
+### `perf`: loading performance (once per page)
+
+Measured in the browser on the real page.
+
+| Metric | low | medium |
+|---|---|---|
+| Largest contentful paint | over 2.5 s | over 4 s |
+| Cumulative layout shift | over 0.1 | over 0.25 |
+| Time to first byte | over 800 ms | over 1800 ms |
+| Data transferred | over 2.5 MB | over 5 MB (the largest resources are listed) |
+
+False positives: the numbers depend on the machine and the network the test runs on.
+
+### `visual`: visual regression (per viewport)
+
+The first time a page is seen at a viewport (signed in and signed out count as different pages), its screenshot
+is stored as the baseline (in
+`~/.leanqa/baselines/`). On later runs, if more than 3% of the pixels changed noticeably (project
+setting `visual_threshold`, default `0.03`), LeanQA reports it with the baseline, the new screenshot
+and a picture with the changes in red: **low**, or **medium** above 25% changed. If the change is
+intended, accept the new screenshot as the baseline from the issue in the panel (`POST /api/issues/{id}/accept-baseline`).
+While a dialog covers the page (an install prompt, a confirmation), no baseline is stored and nothing is compared:
+neither would show the page.
+False positives: likely on pages with changing content (dates, carousels, ads).
+
+### Vision review (only in `full` AI mode, with a vision model)
+
+One screenshot per page and viewport, up to 15 per run, is shown to the vision model, which is asked
+for visible defects only (overlapping or cut-off text, broken layout, unreadable contrast, placeholder
+text, wrong images). Each reported problem becomes a `visual` issue (low, medium or high, as the model
+says) marked "verify by eye". **Expect false positives**: it is a model's opinion.
+
+## Smart scenarios (behaviour checks)
+
+These are the built-in scenarios a project starts with. They can also be used as steps in your own
+scenarios (see [scenarios.md](scenarios.md)).
+
+| Scenario | Step | What it does |
+|---|---|---|
+| Explore every page and audit it | `crawl` (25 pages, depth 3) | Visits the site, runs all page audits and clicks each control once (see below). |
+| Phone layout | `crawl` at 390×844 (12 pages) | Layout, accessibility, images, visual. |
+| Tablet layout | `crawl` at 820×1180 (8 pages) | Layout, visual. |
+| Forms survive bad input | `fuzz_forms` (8 forms) | See below. |
+| Keyboard-only navigation | `keyboard_nav` | See below. |
+| Unknown address handling | `not_found` | See below. |
+| Slow connection | `slow_network` | See below. |
+| Back, forward and reload | `nav_resilience` | See below. |
+
+A page that cannot be opened during a crawl is reported as **high** (network).
+
+### Clicking controls (`crawl` with `interact`)
+
+Each button, tab and menu item is clicked once (destructive ones, and controls of developer tools such as a QA
+panel, never). What it did is noted: opened a page, a dialog, a new tab, changed the page, scrolled, handed
+something to the browser (share sheet, clipboard, a new window), or nothing.
+
+| Finding | Kind | Severity | Not reported when |
+|---|---|---|---|
+| «…» does nothing when clicked | interaction | low | The control had faded out or let clicks through at that moment (a back-to-top button at the top), it is "Home" on the home page, it names the page already open (its title or heading), or it is styled as the current item of its menu. |
+| «…» cannot be clicked: something covers it | interaction | low | |
+| A dialog cannot be closed (neither Escape, nor a close button, nor a click outside) | interaction | medium | The dialog was finished through its own main button. A close button is a labelled one or an icon-only X; a "later" inside a sentence (a card's text) is never taken for one. |
+
+### Forms (`fuzz_forms`)
+
+Submits data into your app, so LeanQA **asks for permission first** (unless pre-approved). Forms whose
+button or action looks destructive (delete, remove, destroy, pay, purchase, checkout, place order,
+unsubscribe, deactivate, cancel account, and a few translations) are **skipped** unless the project
+setting `allow_destructive` is on. The same form repeated on several pages is tested once.
+
+| Attempt | Finding | Kind | Severity | False positives? |
+|---|---|---|---|---|
+| Submit with every field empty | Sent a request and showed no validation message | form | low | **Possible** if the server validates and the message looks unusual. Not reported when the project's validation rules make every field optional. |
+| `not-an-email` in email-like fields, 5000 characters in text fields | An invalid email address was accepted without an error | form | medium | **Possible**, same reason. |
+| Script-injection payload plus international text (Latin, Chinese, Arabic, Persian, Hebrew, emoji, full-width) | The injected markup ran on the page (XSS) | security | critical | No: the payload's code actually ran. |
+| Valid values, then a double click on the button | Two identical POST/PUT/PATCH requests were sent | form | low | Rare. |
+
+Values are written for the app's language (the page's `lang`, or the script its text is in: a Persian
+app gets Persian names, `09…` mobile numbers, national ids with a valid check digit, 10-digit postal
+codes) and fit each field's rules: `type`, `min`/`max`/`step`, `minlength`/`maxlength`, `pattern`
+(satisfied with a regex generator) and the validation rules read from the project's code (Laravel form
+requests, zod schemas: `digits:6`, `in:a,b`, `regex:`, `min`/`max`), matched by the field's `name` or, for
+fields without one, by what the field means (a «نام مستعار» field and a `nickname` rule). Values the project's own tests send
+for a field are used when they fit. Then, for each rule a field states, one value that breaks exactly
+that rule is sent with every other field valid (empty when required, one below the minimum and one above
+the maximum, a digit short, letters in a digits-only field, outside the allowed choices, not matching
+the format, an email without `@`, a phone that is too short, a national id with a wrong check digit),
+up to 12 per form:
+
+| Finding | Kind | Severity |
+|---|---|---|
+| The form sent a value that breaks a stated rule without any error | form | medium |
+| The form refused it but said nothing about why | form | low |
+| The error message is not tied to the field (`aria-describedby`, `role=alert`) | a11y | low |
+
+### Buttons that wait (dialogs, steps, forms)
+
+A main button that is disabled until something is done (read a text to the end, tick every item, add an
+entry, answer the question, play an audio) is not a dead end. LeanQA tries what a person would, cheapest
+first, and looks after each action whether the button became usable: fill the fields with valid values,
+press Enter or the field's *Add* button, choose options (a radio, a checkbox, then all checkboxes, a
+select, chips), scroll every scrollable area to its end, play media to the end, then click the other
+items in the box (never close or destructive controls). A box whose clock is running (an audio lesson
+simulated with a timer, a countdown: a time readout or progress bar that advances) is started if needed, set
+to its fastest speed and waited for, at most 150 seconds. A checklist shown read-only after it was done (all
+its items disabled alike) has no button waiting. When the button works, it is pressed (with the
+form permission) and the next step of the box is followed; what worked is logged and remembered for the
+project. On a page whose main button waits (a profile step that needs a nickname, a list of reasons), the
+fields and options next to it are filled and chosen first, never navigation. A page whose main button waits for
+all its items (every mission of a step) gets each item opened and completed, then the button pressed, so the
+pages behind it are tested too. A button that sends a code, deletes, pays or signs out is never pressed.
+
+| Finding | Kind | Severity |
+|---|---|---|
+| «…» never becomes usable (with everything that was tried) | interaction | medium |
+
+"No validation message" means: no field marked invalid by the browser and no visible element that looks
+like an error message (`role=alert`, classes containing `error`, `invalid-feedback`, ...).
+
+### Keyboard (`keyboard_nav`)
+
+Presses Tab up to 40 times from the top of the page.
+
+| Finding | Kind | Severity | False positives? |
+|---|---|---|---|
+| Tab never reaches any interactive element | a11y | high | Rare. |
+| Focus cycles between 2 or fewer elements although the page has more than 4 | a11y | medium | Possible with intentional dialogs. |
+| More than half of the focused elements show no focus indicator | a11y | low | **Possible**: custom indicators are hard to detect. |
+
+### Unknown address (`not_found`)
+
+Opens `/leanqa-missing-<random>`.
+
+| Finding | Kind | Severity |
+|---|---|---|
+| The server answers 5xx | network | high |
+| A blank page | layout | medium |
+| HTTP 200 and no "not found" wording (a soft 404; wording is recognised in English, Persian, French, Spanish, German) | seo | low |
+
+Single-page apps that answer 200 for every path but show a proper message are fine as long as the
+message contains one of the recognised phrases; otherwise this is a false positive.
+
+### Slow connection (`slow_network`)
+
+Emulates about 400 kbit/s with 400 ms latency and the cache off. If nothing at all (no text, image,
+SVG, canvas or loading indicator) is visible 5 seconds after navigation: **medium** (perf).
+
+### Back, forward, reload (`nav_resilience`)
+
+Goes to page A, then page B, then Back, Forward and Reload.
+
+| Finding | Kind | Severity |
+|---|---|---|
+| Back does not return to page A | network | medium |
+| The page is blank after Back | layout | medium |
+| The page is blank after a reload | layout | medium |
+
+JavaScript errors during these steps are reported by the passive monitor.
+
+### Links that only work one way
+
+Pages are opened by clicking the link that leads there (setting `click_links`). That finds two defects
+an address alone cannot:
+
+| Finding | Kind | Severity |
+|---|---|---|
+| A link does nothing when clicked, yet its address opens (a click handler that never navigates) | interaction | medium |
+| A page opens when its link is clicked, but the server answers 404 for its address: a reload, a bookmark or a shared link fails (no history-API fallback) | link | medium |
+
+## The app's API (`api`, on by default)
+
+Every same-origin XHR / fetch answer the pages receive is read; nothing extra is sent, except where noted.
+Project setting `check_api: false` turns it off.
+
+| Finding | Kind | Severity | Notes |
+|---|---|---|---|
+| A stack trace, SQL error or server file path in an answer | security | medium | Any status. |
+| Secret fields in a JSON answer (`password`, `password_hash`, `salt`, `private_key`, `client_secret`, `card_number`, `cvv`, `ssn`, ...) | security | high | Only non-empty string values. |
+| An answer that says it is JSON but cannot be parsed | network | medium | |
+| An error reported with HTTP 2xx (`{"success": false}`, `{"error": ...}`) | network | low | |
+| A call slower than 3 s (8 s) | perf | low (medium) | Not while the app is rate-limiting the test. |
+| The signed-in account's data served without a session | security | high | A GET made while signed in is repeated with no cookie and no `Authorization` header; reported only when the anonymous answer still contains the account's identifier, so public data is never reported. At most 15 per run. |
+| A write endpoint crashes on a malformed body | network | high | Only with consent to submit test data: a syntactically broken JSON body (which cannot create anything) is sent to each POST / PUT / PATCH endpoint the pages used; a 5xx instead of 400 is reported. At most 10 per run. |
+
+When the app serves an OpenAPI / Swagger description (`/openapi.json`, `/swagger.json`, `/v3/api-docs`,
+...), documented endpoints that no opened page called are listed in the coverage as not tested.
+
+## Coverage
+
+Every check records, per page, whether it ran or why it did not (a limit was reached, a permission was
+denied, the page was blank, a load timing cannot be measured after a client-side route change, ...).
+`get_coverage(run_id)` (MCP) lists it; the run report ends with `SCOPE COMPLETE` or `SCOPE INCOMPLETE`.
+
+## Scenario results
+
+| Finding | Kind | Severity |
+|---|---|---|
+| A step of a scenario failed (with a screenshot of the moment) | assertion | high |
+| A scenario could not run (for example its setup steps failed) | assertion | high |
+| A target was found only by healing ("Test target changed") | locator | info |
+| An `ask_vision` question was answered "no" | the step fails | (assertion, high) |

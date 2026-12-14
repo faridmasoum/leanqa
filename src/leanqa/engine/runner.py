@@ -1,0 +1,1277 @@
+"""Executes scenarios in a real browser and turns what happens into results and issues."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import yaml
+from playwright.async_api import Page
+
+from ..ai.router import parse_json
+from ..db import new_id
+from ..scenarios.model import VIEWPORTS, Scenario, Step
+from . import auth, human, js, overlays
+from .auth import session_ended
+from .browser import BrowserManager, BrowserSession
+from .checks import flows
+from .checks.forms import forms_allowed, fuzz_forms
+from .checks.monitor import PageMonitor
+from .checks.page import audit_page
+from .context import RunCancelled, RunContext, route_key, url_key
+from .crawler import BrowserGone, _body_excerpt, crawl, is_closed_error, settle
+from .locator import TargetNotFound, resolve
+
+NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
+NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision"}
+
+
+class StepFailed(Exception):
+    pass
+
+
+class StepSkipped(Exception):
+    pass
+
+
+async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]], browser: BrowserManager) -> dict[str, Any]:
+    """Run ``(scenario_id, source, scenario)`` items one after another in a single browser session."""
+    started = time.time()
+    human.current.set(ctx)
+    project_settings = ctx.project_settings
+    session = await browser.open(
+        settings=ctx.settings,
+        locale=project_settings.get("locale") or None,
+        timezone=project_settings.get("timezone") or None,
+        video_dir=ctx.run_dir / "video" if ctx.settings.record_video else None,
+        on_wait=ctx.log, project_id=ctx.project.get("id", ""), project_name=ctx.project.get("name", ""),
+    )
+    ctx.log(
+        "browser ready"
+        + (" with the companion extension" if session.with_extension else "")
+        + (" (headless)" if ctx.settings.headless else "")
+    )
+    results: list[dict[str, Any]] = []
+    cancelled = False
+    ctx.session = session
+    roles = declared_roles(ctx)
+    if ctx.guard is not None:
+        await ctx.guard.install(session.context)
+    try:
+        await preflight(ctx, session)
+        ctx.progress.set_phase("signing in")
+        ctx.progressed(force=True)
+        if roles:
+            from .auth import AuthState
+
+            ctx.auth = AuthState(skipped=True)  # the public part of the run stays signed out
+            ctx.log(f"roles declared: {', '.join(roles)}; public pages are tested signed out first")
+        else:
+            await signin(ctx, session)
+        ctx.progress.set_phase("scenarios")
+        current_role = ""
+        failed_roles: dict[str, str] = {}
+        for index, (scenario_id, source, scenario) in enumerate(scenarios, 1):
+            result: dict[str, Any] | None = None
+            for attempt in range(2):  # a scenario cut short by closing the window runs again once
+                try:
+                    await ctx.checkpoint()
+                except RunCancelled:
+                    cancelled = True
+                    break
+                if not await session.alive():
+                    try:
+                        session = await _reopen(ctx, browser, session, project_settings)
+                    except RunCancelled:
+                        cancelled = True
+                        break
+                    if roles and current_role in roles and current_role not in failed_roles:
+                        problem = await sign_in_as(ctx, session, current_role)  # the new window is signed out
+                        if problem:
+                            failed_roles[current_role] = problem
+                if roles and scenario.role != current_role:
+                    await _finish_group(ctx, current_role)
+                    current_role = scenario.role
+                    if current_role not in roles:
+                        failed_roles[current_role] = "it is not declared in the project file (signin.roles)"
+                    elif current_role not in failed_roles:
+                        problem = await sign_in_as(ctx, session, current_role)
+                        if problem:
+                            failed_roles[current_role] = problem
+                if scenario.role and scenario.role in failed_roles:
+                    result = _skipped(ctx, scenario_id, source, scenario, index, len(scenarios),
+                                      f"role “{scenario.role}” could not sign in: {failed_roles[scenario.role]}")
+                    break
+                result = await _run_scenario(ctx, session, scenario_id, source, scenario, index, len(scenarios))
+                if result["status"] == "cancelled" or attempt or await session.alive():
+                    break
+                ctx.db.delete("results", result["id"])  # the cut-short attempt is replaced by the next one
+                ctx.log(f"the window was closed during “{scenario.name}”; it runs again once the window is back")
+            if result is not None:
+                results.append(result)
+            if cancelled or (result is not None and result["status"] == "cancelled"):
+                cancelled = True
+                break
+        if roles and not cancelled:
+            await _finish_group(ctx, current_role)
+    finally:
+        await ctx.bar(session.page, status="finished", step="cancelled" if cancelled else "done")
+        ctx.session = None
+        if session.popups:
+            ctx.log(f"the app opened {len(session.popups)} new tabs; LeanQA closed them and kept testing in its own "
+                    "tab: " + ", ".join(session.popups[:5]))
+        if ctx.guard is not None:
+            await ctx.guard.remove()
+        if roles:
+            await session.forget_state(_origin_of(ctx.base_url))
+        await session.close()
+
+    for issue in ctx.issues.values():  # persist occurrence counts gathered after the first sighting
+        if issue["details"].get("occurrences") or issue["details"].get("roles"):
+            ctx.db.update("issues", issue["id"], {"details": issue["details"]})
+    if ctx.sitemap:
+        _save_sitemap(ctx)
+    if not cancelled and not roles:
+        await _report_pages_behind_signin(ctx)
+    _deep_links(ctx)
+    if ctx.api_checks is not None and not cancelled:
+        try:
+            await ctx.api_checks.finish()
+        except Exception as exc:
+            ctx.log(f"the API description could not be compared: {str(exc).splitlines()[0][:160]}", "warning")
+    _final_coverage(ctx)
+    return summarize(ctx, results, started, cancelled)
+
+
+def declared_roles(ctx: RunContext) -> list[str]:
+    return list(ctx.spec.signin.roles) if ctx.spec is not None else []
+
+
+def expand_for_roles(items: list[tuple[str, str, Scenario]], spec: Any) -> list[tuple[str, str, Scenario]]:
+    """Order a run by role: the signed-out scenarios first, then each declared role with its own scenarios and
+    (``signin.repeat``) the crawls, or every scenario without a role, once more signed in as that role."""
+    roles = list(spec.signin.roles) if spec is not None else []
+    if not roles:
+        return items
+    public = [i for i in items if not i[2].role]
+    out = list(public)
+    for role in roles:
+        out += [i for i in items if i[2].role == role]
+        for scenario_id, source, scenario in public:
+            if spec.signin.repeat == "all" or any(s.action in ("crawl", "fuzz_forms") for s in scenario.steps):
+                copy = scenario.model_copy(update={"role": role, "name": f"{scenario.name} [{role}]"})
+                out.append((scenario_id, source, copy))
+    out += [i for i in items if i[2].role and i[2].role not in roles]  # reported as skipped
+    return out
+
+
+def _origin_of(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme else ""
+
+
+async def sign_in_as(ctx: RunContext, session: BrowserSession, role: str) -> str:
+    """Sign out completely, then sign in as a declared role. Returns why it failed ("" when signed in)."""
+    spec = ctx.spec.signin.roles[role]
+    await session.forget_state(_origin_of(ctx.base_url))
+    ctx.signed_in, ctx.role = False, role
+    ctx.audited.clear()  # the same address shows other content to this role: audit it again
+    ctx.forms_tested.clear()
+    ctx.acted.clear()
+    ctx.redirects.clear()
+    state, problem = auth.role_state(ctx, role, spec)
+    if state is None:
+        ctx.auth = auth.AuthState(skipped=True, role=role)
+        _role_failed(ctx, role, problem)
+        return problem
+    ctx.auth = state
+    page = await session.acquire_page()
+    monitor = PageMonitor(page, ctx)
+    monitor.muted = True
+    ctx.scenario = f"Sign in as {role}"
+    start = ctx.resolve(spec.login_url or "/")
+    try:
+        try:
+            await page.goto(start, wait_until="domcontentloaded")
+        except Exception as exc:
+            problem = f"{start} did not open ({_explain(exc)})"
+            _role_failed(ctx, role, problem)
+            return problem
+        await settle(page, quiet_ms=2000)
+        redirected = url_key(page.url) != url_key(start)
+        screen = await auth.detect(page, ctx, redirected=redirected)
+        if screen is None:
+            problem = f"no sign-in screen at {page.url} (set signin.roles.{role}.login_url)"
+            _role_failed(ctx, role, problem)
+            return problem
+        ctx.page = page
+        verify = ctx.resolve(spec.check_url) if spec.check_url else (start if redirected else "")
+        ok = await auth.ensure_signed_in(page, ctx, session, screen, verify=verify)
+    finally:
+        ctx.page, ctx.scenario = None, ""
+        monitor.detach()
+        await session.release_page(page)
+    if not ok:
+        problem = state.failed or "the app did not accept the sign-in details"
+        _role_failed(ctx, role, problem)
+        return problem
+    ctx.log(f"signed in as {role}; its scenarios and crawls follow")
+    return ""
+
+
+def _role_failed(ctx: RunContext, role: str, problem: str) -> None:
+    ctx.notice(f"role-failed|{role}", f"Could not sign in as “{role}”",
+               f"{problem}. Pages only this role can open were not tested.")
+
+
+def _skipped(ctx: RunContext, scenario_id: str, source: str, scenario: Scenario, index: int, total: int,
+             why: str) -> dict[str, Any]:
+    result = {"id": new_id(), "run_id": ctx.run_id, "scenario_id": scenario_id, "name": scenario.name,
+              "source": source, "status": "skipped", "duration_ms": 0, "steps": [], "error": why}
+    ctx.db.insert("results", result)
+    ctx.progress.scenario_started(index)
+    ctx.progress.scenario_ended(index)
+    ctx.event({"type": "scenario.end", "name": scenario.name, "status": "skipped", "index": index, "total": total,
+               "duration_ms": 0, "error": why, "trace": ""})
+    return result
+
+
+async def _finish_group(ctx: RunContext, role: str) -> None:
+    """End of the part of a run signed in as ``role`` ("" = signed out): note what it could not reach."""
+    if role:
+        await _report_pages_behind_signin(ctx)
+    for landing, sources in ctx.redirects.items():
+        entry = ctx.sitemap.get(landing) or {}
+        if SIGNIN_PATH.search(urlsplit(entry.get("url") or landing).path):
+            for source in sources:
+                ctx.mark_untested(source, "needs_signin" if not role else f"needs another role (not {role})")
+    ctx.redirects.clear()
+
+
+def _final_coverage(ctx: RunContext) -> None:
+    """Every page route from the code that no part of the run opened gets a reason."""
+    from ..projectfile import path_matches
+
+    visited = {urlsplit(e.get("url") or "").path.rstrip("/") or "/" for e in ctx.sitemap.values()}
+    visited |= {route_key(e.get("url") or "") for e in ctx.sitemap.values()}
+    for path in list(ctx.untested):
+        if (path.rstrip("/") or "/") in visited:
+            del ctx.untested[path]
+    for route in (ctx.project.get("analysis") or {}).get("routes") or []:
+        path = route.get("path") if isinstance(route, dict) else None
+        if not isinstance(path, str) or route.get("method", "GET") not in ("GET", "PAGE", "ANY"):
+            continue
+        if path in ctx.untested or any(path_matches(path, v) for v in visited if ":" in path or "*" in path):
+            continue
+        if ctx.scope.get("paths") and not ctx.in_scope(ctx.resolve(path.split(":")[0])):
+            continue  # the agent asked for another part of the project
+        if (path.rstrip("/") or "/") in visited:
+            continue
+        if route.get("auth") and not declared_roles(ctx) and not ctx.signed_in:
+            reason = "needs_signin"
+        elif re.search(r"[:*]", path):
+            reason = "needs_params"
+        else:
+            reason = "not_reached (nothing links to it within the page limit)"
+        ctx.untested[path] = {"path": path, "reason": reason, "role": ""}
+
+
+def _deep_links(ctx: RunContext) -> None:
+    """A link the server answers 404 for, while clicking it inside the app works (a client-side route): the page
+    exists, but reloading it or opening a shared link fails. Say exactly that instead of "broken link"."""
+    for issue in ctx.issues.values():
+        details = issue.get("details") or {}
+        link = details.get("link")
+        if issue["kind"] != "link" or not link or details.get("redirect_to"):
+            continue
+        if ctx.nav_kind.get(url_key(link)) != "click (client-side)" or not 400 <= int(details.get("status") or 0) < 500:
+            continue
+        path = urlsplit(link).path or "/"
+        issue["title"] = f"Page only works inside the app: opening {path} directly answers HTTP {details['status']}"
+        issue["description"] = (
+            f"Clicking the link to {path} works (the app's router shows the page), but the server answers HTTP "
+            f"{details['status']} when the address itself is opened: a reload, a bookmark or a shared link to it "
+            "fails. Let the server answer every app route with the app's page (a history-API fallback: e.g. "
+            "`try_files $uri /index.html` in nginx, a catch-all route in the backend).\n\nLink found on: "
+            f"{issue['url']}")
+        details["client_route"] = True
+        ctx.db.update("issues", issue["id"], {"title": issue["title"], "description": issue["description"],
+                                              "details": details})
+
+
+def _coverage_summary(ctx: RunContext) -> dict[str, Any]:
+    """Per page: which checks ran, which did not and why, and how the page was opened."""
+    pages = []
+    for key, checks in list(ctx.coverage.items())[:300]:
+        entry = ctx.sitemap.get(key) or {}
+        pages.append({
+            "url": entry.get("url") or key, "opened": entry.get("opened") or ctx.nav_kind.get(key, ""),
+            "done": sorted(c for c, r in checks.items() if r["status"] == "done"),
+            "skipped": {c: r["reason"] for c, r in checks.items() if r["status"] != "done"},
+        })
+    for key, entry in ctx.sitemap.items():  # opened, but no check recorded anything on it
+        if key not in ctx.coverage and len(pages) < 300 and (entry.get("status") or 0) < 400:
+            pages.append({"url": entry.get("url") or key, "opened": entry.get("opened", ""), "done": [],
+                          "skipped": {"*": "the page was opened but no check ran on it (only visited)"}})
+    gaps = sum(len(p["skipped"]) for p in pages)
+    return {"pages": pages, "gaps": gaps, "inert_links": ctx.inert_links[:50]}
+
+
+class AppDidNotRender(RuntimeError):
+    pass
+
+
+class SignInFailed(RuntimeError):
+    pass
+
+
+SIGNIN_PATH = auth.SIGNIN_PATH
+
+
+async def signin(ctx: RunContext, session: BrowserSession) -> None:
+    """Sign in once; every scenario then starts with that session.
+
+    With sign-in steps in the project's settings, those run. Otherwise the start page is checked: when it is (or
+    sends to) a sign-in screen, LeanQA signs in by itself and asks for the details it does not have. Signing in
+    before each scenario would be slow and, with one-time codes, hits the app's rate limits.
+    """
+    raw = ctx.project_settings.get("signin_steps")
+    if not raw or not str(raw).strip():
+        await _auto_signin(ctx, session)
+        return
+    data = yaml.safe_load(raw) if isinstance(raw, str) else raw
+    steps = [Step.parse(item) for item in data or []]
+    if not steps:
+        await _auto_signin(ctx, session)
+        return
+    ctx.scenario, ctx.signing_in = "Sign in", True
+    page = await session.acquire_page()
+    monitor = PageMonitor(page, ctx)
+    monitor.muted = True  # the sign-in itself is not under test
+    ctx.page = page
+    ctx.event({"type": "screen", "action": "attach"})
+    ctx.log(f"signing in ({len(steps)} steps)")
+    try:
+        for number, step in enumerate(steps, 1):
+            await ctx.checkpoint()
+            try:
+                await _execute(page, step, ctx, monitor)
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                raise SignInFailed(f"signing in failed at step {number} ({_secret_label(step)}): {_explain(exc)}. "
+                                   "Fix the sign-in steps in the project's settings.") from None
+        await settle(page, quiet_ms=2000)
+        await session.remember_state()
+        ctx.signed_in = True
+        ctx.log(f"signed in; every scenario starts with this session (now on {page.url})")
+    finally:
+        ctx.signing_in, ctx.page, ctx.scenario = False, None, ""
+        monitor.detach()
+        await session.release_page(page)
+
+
+def _secret_label(step: Step) -> str:
+    """A step's label without the value typed into a field: that value may be a password."""
+    if step.action == "fill" and step.target is not None:
+        return f"fill {step.target.describe()}"
+    return step.label()
+
+
+async def _auto_signin(ctx: RunContext, session: BrowserSession) -> None:
+    """Without sign-in steps: when the start page is a sign-in screen, sign in now, before any scenario."""
+    if not ctx.base_url.startswith("http") or ctx.project_settings.get("auto_signin") is False:
+        return
+    page = await session.acquire_page()
+    monitor = PageMonitor(page, ctx)
+    monitor.muted = True
+    ctx.scenario = "Sign in"
+    try:
+        if url_key(page.url) != url_key(ctx.base_url) or not ctx.same_origin(page.url):
+            # The pre-flight normally left the start page open: it is checked as it is, without loading it again.
+            try:
+                await page.goto(ctx.base_url, wait_until="domcontentloaded")
+            except Exception:
+                return
+            await settle(page, quiet_ms=2000)
+        if not ctx.same_origin(page.url):
+            return
+        redirected = url_key(page.url) != url_key(ctx.base_url)
+        screen = await auth.detect(page, ctx, redirected=redirected)
+        if screen is None:
+            return
+        ctx.page = page
+        ctx.event({"type": "screen", "action": "attach"})
+        await auth.ensure_signed_in(page, ctx, session, screen, verify=ctx.base_url if redirected else "")
+    finally:
+        ctx.page, ctx.scenario = None, ""
+        monitor.detach()
+        await session.release_page(page, blank=False)  # the first scenario opens a page next: no white flash
+
+
+async def _report_pages_behind_signin(ctx: RunContext) -> None:
+    """Addresses that all ended on a sign-in page were not tested: say so instead of passing quietly."""
+    for key, sources in ctx.redirects.items():
+        entry = ctx.sitemap.get(key) or {}
+        landing = entry.get("url") or key
+        if len(sources) < 3 or not (SIGNIN_PATH.search(urlsplit(landing).path) or entry.get("forms")):
+            continue
+        listing = "\n".join(f"- {url}" for url in sorted(sources)[:40])
+        state = ctx.auth
+        if ctx.signed_in:
+            title = f"{len(sources)} pages still send to {urlsplit(landing).path} after signing in"
+            advice = ("LeanQA signed in, but these pages still asked to sign in, so they were not tested. "
+                      "They may need another role or account, or the session ends early.")
+        else:
+            title = f"{len(sources)} pages are behind sign-in and were not tested"
+            if state is not None and state.failed:
+                why = f"Signing in failed: {state.failed}. Check the sign-in details in the project's settings."
+            elif state is not None and state.skipped:
+                why = ("No sign-in details were given when LeanQA asked. Add them in the project's settings "
+                       "(Settings → Sign in) or answer the sign-in request during the next run.")
+            else:
+                why = ("Add sign-in details in the project's settings (Settings → Sign in), or answer the sign-in "
+                       "request during the next run.")
+            advice = ("These addresses all sent the browser to the sign-in page, so their content was never "
+                      f"tested. {why}")
+        await ctx.add_issue(
+            "coverage", "high", title, f"{advice}\n\nSent to {landing}:\n{listing}",
+            url=landing, details={"pages": sorted(sources), "landing": landing},
+            fingerprint=f"coverage|signin|{key}",
+        )
+        ctx.behind_signin += len(sources)
+
+
+async def preflight(ctx: RunContext, session: BrowserSession) -> None:
+    """Open the start page once. If it stays blank because its scripts cannot be fetched, every scenario would
+    test an empty page and report noise, so the run stops here with the reason instead."""
+    if not ctx.base_url.startswith("http"):
+        return
+    page = await session.acquire_page()
+    failed: dict[str, str] = {}  # origin -> reason, for scripts and stylesheets only
+
+    def on_failed(request: Any) -> None:
+        reason = request.failure or ""
+        if ctx.guard is not None and ctx.guard.is_blocked_failure(request.url, reason):
+            reason = "ERR_BLOCKED_BY_CLIENT (the network guard)"
+        if request.resource_type in ("script", "stylesheet") and "ERR_ABORTED" not in reason:
+            parts = urlsplit(request.url)
+            failed.setdefault(f"{parts.scheme}://{parts.netloc}", f"{reason} ({request.url})")
+
+    page.on("requestfailed", on_failed)
+    try:
+        try:
+            await page.goto(ctx.base_url, wait_until="domcontentloaded")
+        except Exception as exc:
+            ctx.log(f"pre-flight: {ctx.base_url} did not open ({str(exc).splitlines()[0][:200]})", "warning")
+            return
+        await ctx.bar(page, status="running", step="opening the app")  # the bar is there from the first page
+        await settle(page, quiet_ms=2000)
+        blank = await page.evaluate(
+            "() => !document.body || ((document.body.innerText || '').trim().length === 0 "
+            "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0)"
+        )
+    finally:
+        page.remove_listener("requestfailed", on_failed)
+        await session.release_page(page, blank=False)  # signing in checks this same page: no reload, no flash
+    blocked = {o: why for o, why in failed.items() if "BLOCKED_BY_CLIENT" in why.upper()}
+    if blank and blocked and len(blocked) == len(failed):
+        raise AppDidNotRender(
+            f"the app does not render: {ctx.base_url} stays blank because its scripts/styles come from "
+            f"{', '.join(blocked)}, which the project file's network guard blocks. Add those hosts to "
+            "network.allow (or serve the files locally) and run again."
+        )
+    failed = {o: why for o, why in failed.items() if o not in blocked}
+    if blank and failed:
+        listing = "; ".join(f"{origin}: {why}" for origin, why in failed.items())
+        raise AppDidNotRender(
+            f"the app does not render: {ctx.base_url} stays blank because its scripts/styles could not be loaded "
+            f"({listing}). Start the server that serves them (for a Laravel or Symfony project with Vite: "
+            "`npm run dev`, or build them with `npm run build`) and run again."
+        )
+    if blank:
+        ctx.log(f"pre-flight: {ctx.base_url} shows no content; findings on blank pages are skipped", "warning")
+    elif failed:
+        ctx.log("pre-flight: some scripts or styles failed to load: " + ", ".join(failed), "warning")
+
+
+def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, cancelled: bool) -> dict[str, Any]:
+    by_severity: dict[str, int] = {}
+    by_kind: dict[str, int] = {}
+    third_party: dict[str, int] = {}
+    for issue in ctx.issues.values():
+        if (issue.get("details") or {}).get("third_party"):
+            # Another plugin's, a tracker's or a CDN's problem: counted apart, never a reason for the run to fail.
+            root = issue["details"].get("source_root") or "other"
+            third_party[root] = third_party.get(root, 0) + 1
+            continue
+        by_severity[issue["severity"]] = by_severity.get(issue["severity"], 0) + 1
+        by_kind[issue["kind"]] = by_kind.get(issue["kind"], 0) + 1
+    usage = ctx.db.one(
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(cached), 0) AS hits, COALESCE(SUM(cost_usd), 0) AS cost, "
+        "COALESCE(SUM(tier = 'agent'), 0) AS agent, "
+        "COALESCE(SUM(tokens_in), 0) AS tokens_in, COALESCE(SUM(tokens_out), 0) AS tokens_out "
+        "FROM ai_usage WHERE run_id = ?", [ctx.run_id],
+    ) or {}
+    failed = sum(r["status"] in ("failed", "skipped") for r in results)
+    # Journeys written by a model may hold a wrong guess; they are reported but do not fail the run.
+    failed_for_sure = sum(r["status"] == "failed" and r["source"] != "ai" for r in results)
+    skipped = sum(r["status"] == "skipped" for r in results)
+    blocking = by_severity.get("critical", 0) + by_severity.get("high", 0)
+    status = "cancelled" if cancelled else ("failed" if failed_for_sure or blocking else "passed")
+    return {
+        "status": status,
+        **({"stopped": ctx.stop_info} if cancelled and ctx.stop_info else {}),
+        "scenarios": {"total": len(results), "passed": sum(r["status"] == "passed" for r in results),
+                      "failed": failed - skipped, **({"skipped": skipped} if skipped else {})},
+        "issues": {"total": len(ctx.issues) - sum(third_party.values()), "by_severity": by_severity,
+                   "by_kind": by_kind,
+                   **({"third_party": {"total": sum(third_party.values()), "by_source": third_party}}
+                      if third_party else {})},
+        "timing": _timing(ctx),
+        "pages": len(ctx.sitemap),
+        "pages_behind_signin": ctx.behind_signin,
+        "actions": dict(ctx.actions),
+        "notices": [{k: v for k, v in n.items() if k != "ts"} for n in list(ctx.notices.values())[:20]],
+        "needs_model": sorted({n["needs_model"] for n in ctx.notices.values() if n["needs_model"]}),
+        "signed_in": ctx.signed_in,
+        "roles": declared_roles(ctx),
+        "visited": sorted({urlsplit(e.get("url") or "").path.rstrip("/") or "/" for e in ctx.sitemap.values()})[:300],
+        "untested": _untested_summary(ctx),
+        "coverage": _coverage_summary(ctx),
+        "user_actions": [{k: v for k, v in a.items()} for a in ctx.user_actions],
+        **({"scope": ctx.scope} if ctx.scope else {}),
+        **({"api": ctx.api_checks.summary()} if ctx.api_checks is not None else {}),
+        "blocked": ctx.guard.summary() if ctx.guard is not None else [],
+        "duration_ms": int((time.time() - started) * 1000),
+        "ai": {
+            # calls: every answer used; of those, cached came from earlier runs and agent from the coding agent, so
+            # only calls - cached - agent reached a model and spent tokens.
+            "calls": int(usage.get("calls") or 0), "cached": int(usage.get("hits") or 0),
+            "agent": int(usage.get("agent") or 0),
+            "cost_usd": round(float(usage.get("cost") or 0), 6),
+            "tokens_in": int(usage.get("tokens_in") or 0), "tokens_out": int(usage.get("tokens_out") or 0),
+        },
+    }
+
+
+def _timing(ctx: RunContext) -> dict[str, Any]:
+    """Where the time went: average seconds per kind of step, and the clicking phases (so slow parts show)."""
+    steps = {action: {"count": len(times), "avg_s": round(sum(times) / len(times), 1),
+                      "total_s": round(sum(times), 1)}
+             for action, times in ctx.step_times.items() if times}
+    phases = {k: round(v, 1) for k, v in ctx.phase_times.items()}
+    return {"steps": steps, "phases": phases}
+
+
+def _untested_summary(ctx: RunContext) -> dict[str, Any]:
+    by_reason: dict[str, int] = {}
+    for item in ctx.untested.values():
+        key = item["reason"].split(" (")[0].split(":")[0]
+        by_reason[key] = by_reason.get(key, 0) + 1
+    return {"total": len(ctx.untested), "by_reason": by_reason, "items": list(ctx.untested.values())[:200]}
+
+
+def _save_sitemap(ctx: RunContext) -> None:
+    project = ctx.db.get("projects", ctx.project["id"])
+    if not project:
+        return
+    analysis = project.get("analysis") or {}
+    analysis["sitemap"] = [
+        {k: v for k, v in entry.items() if k in ("url", "title", "status", "forms", "depth")}
+        for entry in list(ctx.sitemap.values())[:200]
+    ]
+    ctx.db.update("projects", project["id"], {"analysis": analysis})
+
+
+async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: str, source: str,
+                        scenario: Scenario, index: int, total: int) -> dict[str, Any]:
+    ctx.scenario = scenario.name
+    ctx.viewport = scenario.viewport
+    if "ai" in scenario.tags:
+        source = "ai"
+    ctx.event({"type": "scenario.start", "name": scenario.name, "index": index, "total": total, "source": source,
+               "steps": [step.label() for step in scenario.steps]})
+    ctx.progress.scenario_started(index)
+    ctx.progressed(force=True)
+    started = time.time()
+    page = await session.acquire_page(scenario.viewport)
+    monitor = PageMonitor(page, ctx)
+    if session.carried:
+        # The start page is still open from the pre-flight. A scenario that checks the open page first loads it
+        # again now, with the monitor listening, so errors raised while it loads are not missed.
+        session.carried = False
+        first = scenario.steps[0].action if scenario.steps else ""
+        if first in NEEDS_PAGE - {"crawl"} and page.url.startswith("http"):
+            try:
+                await page.goto(page.url, wait_until="domcontentloaded")
+                await settle(page)
+            except Exception:
+                pass
+    ctx.page = page  # lets the server stream this page to the panel
+    ctx.event({"type": "screen", "action": "attach"})
+    steps: list[dict[str, Any]] = []
+    status, error = "passed", ""
+    tracing = False
+    if ctx.settings.trace:
+        try:
+            await session.context.tracing.start(screenshots=True, snapshots=True)
+            tracing = True
+        except Exception:
+            pass
+    try:
+        setup = _setup_steps(ctx)
+        for step in setup:
+            await _execute(page, step, ctx, monitor)
+        for number, step in enumerate(scenario.steps, 1):
+            await ctx.checkpoint()
+            record = {"index": number, "label": step.label(), "status": "running", "duration_ms": 0, "error": "", "note": ""}
+            ctx.event({"type": "step", "scenario": scenario.name, **record, "total": len(scenario.steps)})
+            await ctx.bar(page, **{"scenario": scenario.name, "step": step.label(), "index": number,
+                              "total": len(scenario.steps), "status": "running"})
+            began = time.time()
+            working_since = ctx.progress.active()  # time spent waiting for a person or the agent is left out
+            crashes = len(monitor.app_errors)
+            try:
+                note = await _execute(page, step, ctx, monitor)
+                record["status"] = "healed" if note.startswith("healed") else "passed"
+                record["note"] = note
+                crashed = await _crashed(page, ctx, step, monitor, crashes)
+                if crashed:
+                    raise StepFailed(crashed)
+            except StepSkipped as exc:
+                record["status"], record["note"] = "skipped", str(exc)
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                if page.is_closed() or is_closed_error(exc):  # not a defect of the app: the window went away
+                    raise BrowserGone("the browser was closed during this scenario, so it could not finish") from exc
+                record["status"] = "failed"
+                record["error"] = _explain(exc)
+                if (ctx.signed_in and not isinstance(exc, StepFailed) and step.action != "goto"
+                        and auth.SIGNIN_PATH.search(urlsplit(page.url).path)):
+                    record["error"] = session_ended(ctx) + f"\n\n(The step itself said: {record['error'][:300]})"
+                status, error = "failed", f"step {number} ({step.label()}): {record['error']}"
+            record["duration_ms"] = int((time.time() - began) * 1000)
+            worked = ctx.progress.active() - working_since
+            ctx.step_times.setdefault(step.action, []).append(round(worked, 2))
+            if record["status"] != "skipped":
+                ctx.progress.step_measured(step.action, worked)
+            await monitor.flush()
+            if record["status"] == "failed":
+                ctx.forget_shot(page)
+                shot = await ctx.screenshot(page, "failure")
+                record["screenshot"] = shot
+                # A journey written by a model can contain a wrong guess, so it never fails a run by itself.
+                by_model = source == "ai"
+                await ctx.add_issue(
+                    "assertion", "medium" if by_model else "high",
+                    f"Scenario “{scenario.name}” failed at step {number}",
+                    f"Step: {step.label()}\n\n{record['error']}"
+                    + ("\n\nThis scenario was written by a model. Check that the expectation itself is right "
+                       "before treating this as a defect; edit or delete the scenario if it is not." if by_model else ""),
+                    page=page, screenshot=shot,
+                    details={"step": number, "steps": [s.label() for s in scenario.steps], "source": source},
+                    fingerprint=f"assertion|{scenario.name}|{number}|{ctx.viewport}",
+                )
+            steps.append(record)
+            ctx.progress.step_done()
+            ctx.progressed()
+            ctx.event({"type": "step", "scenario": scenario.name, **record, "total": len(scenario.steps)})
+            await ctx.bar(page, **{"scenario": scenario.name, "step": step.label(), "index": number,
+                              "total": len(scenario.steps), "status": record["status"]})
+            if record["status"] == "failed":
+                break
+    except RunCancelled:
+        status, error = "cancelled", "cancelled by the user"
+    except BrowserGone as exc:
+        status, error = "failed", str(exc)
+        ctx.log(f"scenario “{scenario.name}” stopped: {exc}", "error")
+    except Exception as exc:  # setup steps or an unexpected browser failure
+        if page.is_closed() or is_closed_error(exc):
+            status, error = "failed", "the browser was closed during this scenario, so it could not finish"
+            ctx.log(f"scenario “{scenario.name}” stopped: {error}", "error")
+        else:
+            status, error = "failed", _explain(exc)
+            await ctx.add_issue(
+                "assertion", "high", f"Scenario “{scenario.name}” could not run", error, page=page,
+                fingerprint=f"assertion|{scenario.name}|setup",
+            )
+    finally:
+        trace = ""
+        if tracing:
+            try:
+                if status == "failed":
+                    path = ctx.run_dir / f"trace-{new_id()}.zip"
+                    await session.context.tracing.stop(path=str(path))
+                    trace = f"{ctx.run_id}/{path.name}"
+                else:
+                    await session.context.tracing.stop()
+            except Exception:
+                pass
+        ctx.page = None
+        try:
+            await monitor.flush()
+        except Exception:
+            pass
+        monitor.detach()
+        await _refresh_session(ctx, session, page)
+        await session.release_page(page)
+        if ctx.base_url:
+            parts = urlsplit(ctx.base_url)
+            await session.reset_state(f"{parts.scheme}://{parts.netloc}")
+
+    result = ctx.redact({
+        "id": new_id(), "run_id": ctx.run_id, "scenario_id": scenario_id, "name": scenario.name, "source": source,
+        "status": status, "duration_ms": int((time.time() - started) * 1000), "steps": steps, "error": error,
+    })
+    ctx.db.insert("results", result)
+    ctx.progress.scenario_ended(index)
+    ctx.event({"type": "scenario.end", "name": scenario.name, "status": status, "index": index, "total": total,
+               "duration_ms": result["duration_ms"], "error": error, "trace": trace})
+    ctx.progressed(force=True)
+    return result
+
+
+async def _refresh_session(ctx: RunContext, session: BrowserSession, page: Page) -> None:
+    """Apps rotate their tokens: keep the newest signed-in state, not the one from signing in."""
+    if not ctx.signed_in or page.is_closed() or not ctx.same_origin(page.url):
+        return
+    if SIGNIN_PATH.search(urlsplit(page.url).path):
+        return
+    try:
+        await session.remember_state()
+    except Exception:
+        pass
+
+
+def _setup_steps(ctx: RunContext) -> list[Step]:
+    raw = ctx.project_settings.get("setup_steps")
+    if not raw:
+        return []
+    data = yaml.safe_load(raw) if isinstance(raw, str) else raw
+    return [Step.parse(item) for item in data or []]
+
+
+def _explain(exc: Exception) -> str:
+    text = str(exc) or exc.__class__.__name__
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    lines = [line for line in text.splitlines() if line.strip() and "Call log" not in line and not line.startswith("  - ")]
+    return "\n".join(lines[:6])[:900]
+
+
+
+async def _wait_until(check, timeout_ms: int) -> bool:
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        try:
+            if await check():
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.15)
+
+
+def _matches(actual: str, expected: str) -> bool:
+    if expected.startswith("re:"):
+        return re.search(expected[3:], actual) is not None
+    return expected.lower() in actual.lower()
+
+
+async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor) -> str:
+    """Perform one step. Returns a short note (for example how an element was healed)."""
+    action, value, timeout = step.action, step.value, ctx.settings.step_timeout_ms
+    note = ""
+    before = page.url
+
+    if action in NEEDS_PAGE and not page.url.startswith("http"):
+        await page.goto(ctx.resolve("/"), wait_until="domcontentloaded")
+        await settle(page)
+
+    if isinstance(value, str) and "${" in value:
+        if ctx.secret_store is None:
+            from ..secrets import Secrets
+
+            ctx.secret_store = Secrets(on_use=ctx.add_secret)
+        value = ctx.secret_store.expand(value)  # MissingSecret says where to put it; the value is redacted
+
+    locator = None
+    if step.target is not None and action not in ("expect_hidden", "expect_count"):
+        found = await resolve(page, step.target, ctx, want_visible=action != "upload")
+        locator = found.locator
+        if found.healed:
+            note = f"healed ({found.healed})"
+            await ctx.add_issue(
+                "locator", "info", f"Test target changed: {step.target.describe()[:120]}",
+                f"The element described in the scenario was not found as written, so it was matched by similarity "
+                f"({found.healed}). The test continued; update the scenario if the change is permanent.",
+                page=page, details={"target": step.target.model_dump(exclude_none=True), "healed": found.healed},
+                fingerprint=f"locator|{step.target.key()}",
+            )
+
+    match action:
+        case "goto":
+            wanted = ctx.resolve(str(value or "/"))
+            response, _how = await human.open_page(page, ctx, wanted)
+            if response is not None and response.status >= 400:
+                await settle(page)
+                excerpt = ""
+                if response.status >= 500:
+                    try:
+                        excerpt = _body_excerpt(await response.text())
+                    except Exception:
+                        pass
+                raise StepFailed(f"the page answered with HTTP {response.status}"
+                                 + (f": {excerpt.splitlines()[0][:200]}" if excerpt else ""))
+            note = await _signin_on_the_way(page, ctx, monitor, wanted) or note
+            if ctx.same_origin(page.url):
+                await overlays.handle(page, ctx)
+        case "click":
+            await human.click(page, locator, ctx, timeout=timeout)  # type: ignore[arg-type]
+        case "dblclick":
+            await human.dblclick(page, locator, ctx, timeout=timeout)  # type: ignore[arg-type]
+        case "hover":
+            await human.hover(page, locator, ctx, timeout=timeout)  # type: ignore[arg-type]
+        case "fill":
+            await locator.fill("" if value is None else str(value), timeout=timeout)  # type: ignore[union-attr]
+        case "select":
+            try:
+                await locator.select_option(label=str(value), timeout=timeout)  # type: ignore[union-attr]
+            except Exception:
+                await locator.select_option(value=str(value), timeout=timeout)  # type: ignore[union-attr]
+        case "check":
+            await locator.check(timeout=timeout)  # type: ignore[union-attr]
+        case "uncheck":
+            await locator.uncheck(timeout=timeout)  # type: ignore[union-attr]
+        case "upload":
+            path = Path(str(value))
+            if not path.is_absolute():
+                path = Path(ctx.project.get("path") or ".") / path
+            await locator.set_input_files(str(path), timeout=timeout)  # type: ignore[union-attr]
+        case "press":
+            await page.keyboard.press(str(value))
+        case "wait":
+            await page.wait_for_timeout(min(float(value or 500), 15000))
+        case "wait_for":
+            pass  # resolving the target above already waited for it
+        case "back":
+            await page.go_back(wait_until="domcontentloaded")
+        case "forward":
+            await page.go_forward(wait_until="domcontentloaded")
+        case "reload":
+            await page.reload(wait_until="domcontentloaded")
+        case "viewport":
+            name = str(value)
+            if name not in VIEWPORTS:
+                raise StepFailed(f"unknown viewport {name!r}; use one of {', '.join(VIEWPORTS)}")
+            await page.set_viewport_size(VIEWPORTS[name])  # type: ignore[arg-type]
+            ctx.viewport = name
+            await page.wait_for_timeout(300)
+            await _auto_audit(page, ctx)
+        case "screenshot":
+            shot = await ctx.screenshot(page, str(value or "screenshot"))
+            ctx.event({"type": "artifact", "kind": "screenshot", "path": shot, "name": str(value or "screenshot")})
+        case "expect_text":
+            text = str(value)
+            async def has_text() -> bool:
+                if await page.get_by_text(text).first.is_visible():
+                    return True
+                body = await page.evaluate("() => document.body ? document.body.innerText : ''")
+                return text.lower() in body.lower()
+            if not await _wait_until(has_text, timeout):
+                raise StepFailed(f"expected to see the text “{text}” but it is not on the page")
+        case "expect_no_text":
+            text = str(value)
+            await page.wait_for_timeout(300)
+            body = await page.evaluate("() => document.body ? document.body.innerText : ''")
+            if text.lower() in body.lower():
+                raise StepFailed(f"the text “{text}” should not be on the page, but it is")
+        case "expect_url":
+            expected = str(value)
+            async def url_ok() -> bool:
+                return _matches(page.url, expected)
+            if not await _wait_until(url_ok, timeout):
+                raise StepFailed(f"expected the address to contain “{expected}” but it is {page.url}")
+        case "expect_title":
+            expected = str(value)
+            async def title_ok() -> bool:
+                return _matches(await page.title(), expected)
+            if not await _wait_until(title_ok, timeout):
+                raise StepFailed(f"expected the title to contain “{expected}” but it is “{await page.title()}”")
+        case "expect_visible":
+            pass  # resolve() succeeded, so it is visible
+        case "expect_hidden":
+            target = step.target
+            async def gone() -> bool:
+                try:
+                    await resolve(page, target, ctx, timeout_ms=0, heal=False)  # type: ignore[arg-type]
+                    return False
+                except TargetNotFound:
+                    return True
+            if not await _wait_until(gone, timeout):
+                raise StepFailed(f"expected {target.describe()} to be hidden, but it is visible")  # type: ignore[union-attr]
+        case "expect_value":
+            actual = await locator.input_value(timeout=timeout)  # type: ignore[union-attr]
+            if actual != str(value):
+                raise StepFailed(f"expected the field to contain “{value}” but it contains “{actual}”")
+        case "expect_count":
+            from .locator import build_locators
+            wanted = int(value)
+            candidates = build_locators(page, step.target)  # type: ignore[arg-type]
+            async def count_ok() -> bool:
+                return any([await c.count() == wanted for c in candidates])
+            if not await _wait_until(count_ok, timeout):
+                counts = [await c.count() for c in candidates]
+                raise StepFailed(f"expected {wanted} matching elements but found {max(counts) if counts else 0}")
+        case "crawl":
+            options = value if isinstance(value, dict) else {}
+            # The page the scenario is on, exactly (with its query: /wp-admin/admin.php?page=x), and its session.
+            here = page.url if page.url.startswith("http") and ctx.same_origin(page.url) else ""
+            start = [here or "/"]
+            start += _expand_start(ctx, options.get("start", []))
+            max_pages = int(options.get("max_pages", 25))
+            # One page: only that page's controls; the app's route list would add others to the queue.
+            use_routes = options.get("use_routes", max_pages > 1 and not options.get("stay_under"))
+            # Clicking through every control once is enough: by default on the desktop size only, so phone and
+            # tablet runs of the same crawl do not repeat every click.
+            click = options.get("interact", options.get("click"))
+            if click is None:
+                click = ctx.viewport == "desktop" and ctx.project_settings.get("explore_clicks") is not False
+            clicked_before = ctx.actions.get("clicked", 0)
+            stay = str(options.get("stay_under") or "")
+            if stay == "here" and here:
+                parts = urlsplit(here)
+                stay = parts.path + (f"?{parts.query}" if parts.query else "")
+            ctx.stay_under = stay
+            try:
+                visited = await crawl(
+                    page, ctx, monitor, start=start, max_pages=max_pages,
+                    max_depth=int(options.get("depth", 3)), audits=options.get("audits"),
+                    guessed=_static_routes(ctx) if use_routes else [], click=bool(click),
+                    reliable=_reliable_routes(ctx) if use_routes else {},
+                )
+            finally:
+                ctx.stay_under = ""
+            note = f"visited {len(visited)} pages"
+            if ctx.actions.get("clicked", 0) > clicked_before:
+                note += f", clicked {ctx.actions['clicked'] - clicked_before} controls"
+            if not visited:
+                where = ctx.resolve(start[0])
+                landed = page.url
+                if ctx.signed_in and auth.SIGNIN_PATH.search(urlsplit(landed).path):
+                    raise StepFailed(session_ended(ctx, where))
+                raise StepFailed(f"no page could be opened starting from {where} (the browser is on {landed})")
+        case "audit":
+            names = [value] if isinstance(value, str) else (value or None)
+            for marker in [m for m in ctx.audited if m[0] == url_key(page.url)]:
+                ctx.audited.discard(marker)  # an explicit audit always runs
+            await settle(page)
+            await human.scroll_page(page, ctx)
+            await audit_page(page, ctx, names)
+        case "fuzz_forms":
+            options = value if isinstance(value, dict) else {}
+            scoped = [p for p in ctx.scope.get("paths") or [] if ":" not in p and "*" not in p]
+            if not any(e.get("forms") is not None for e in ctx.sitemap.values()):
+                # Nothing has mapped the site in this run yet: find the forms first, without auditing.
+                await crawl(page, ctx, monitor, start=scoped or ["/"],
+                            guessed=[] if scoped else _static_routes(ctx),
+                            max_pages=int(options.get("max_pages", 15)), max_depth=0 if scoped else 2, audits=[])
+            urls = [e["url"] for e in ctx.sitemap.values() if e.get("forms") and ctx.in_scope(e["url"])] \
+                or ([page.url] if ctx.in_scope(page.url) else [])
+            for entry in ctx.sitemap.values():
+                if entry.get("forms") == [] and ctx.in_scope(entry["url"]):
+                    ctx.cover(entry["url"], "forms", "skipped", "the page has no form")
+            if not urls:
+                raise StepSkipped("no form was found on the requested pages")
+            if not await forms_allowed(ctx):
+                raise StepSkipped("permission to submit forms was denied")
+            tested = await fuzz_forms(page, ctx, monitor, urls, max_forms=int(options.get("max_forms", 8)))
+            note = f"tested {tested} forms"
+        case "keyboard_nav":
+            await flows.keyboard_nav(page, ctx)
+        case "not_found":
+            await flows.not_found(page, ctx, monitor)
+        case "slow_network":
+            await flows.slow_network(page, ctx, page.url if ctx.same_origin(page.url) else ctx.resolve("/"))
+        case "nav_resilience":
+            urls = [e["url"] for e in ctx.sitemap.values() if e.get("status", 200) < 400][:2]
+            if len(urls) < 2:
+                links = [link for link in await page.evaluate(js.LINKS) if ctx.same_origin(link)
+                         and url_key(link) != url_key(page.url)]
+                urls = [page.url, *links[:1]]
+            if len(urls) < 2:
+                raise StepSkipped("the site has only one page")
+            await flows.nav_resilience(page, ctx, monitor, urls)
+        case "ask_vision":
+            note = await _ask_vision(page, ctx, value)
+        case "ask_agent":
+            note = await _ask_agent_step(page, ctx, value)
+        case _:
+            raise StepFailed(f"action {action!r} is not implemented")
+
+    if action in NAVIGATING:
+        await settle(page, quiet_ms=1500)
+        if page.url != before or action in ("goto", "reload"):
+            await _auto_audit(page, ctx)
+    return note
+
+
+# Steps that look at many pages: an exception on one of them is reported as an issue, not as this step failing.
+WIDE_STEPS = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "not_found", "slow_network", "nav_resilience",
+              "ask_vision", "ask_agent"}
+MAIN_EMPTY_JS = r"""() => {
+  const main = document.querySelector('main, [role=main], #root, #app, #wpbody-content, .wrap');
+  if (!main) return '';
+  const text = (main.innerText || '').trim();
+  const things = main.querySelectorAll('img,svg,canvas,video,iframe,input,button,select,textarea,table').length;
+  if (text.length > 0 || things > 0) return '';
+  return main.id ? '#' + main.id : (main.getAttribute('role') ? '[role=' + main.getAttribute('role') + ']' : main.tagName.toLowerCase());
+}"""
+
+
+async def _crashed(page: Page, ctx: RunContext, step: Step, monitor: PageMonitor, before: int) -> str:
+    """Why a step that otherwise worked counts as failed: the app's own code threw while it ran, or the page
+    is left with an empty main area. ``""`` when neither."""
+    if step.action in WIDE_STEPS or ctx.signing_in:
+        return ""
+    errors = monitor.app_errors[before:]
+    if errors:
+        return (f"the page crashed: the app's code threw an uncaught exception ({errors[0][:200]})"
+                + (f", and {len(errors) - 1} more" if len(errors) > 1 else "")
+                + ". The step's own check passed, but a person would see a broken page.")
+    if step.action in ("goto", "reload") and page.url.startswith("http") and ctx.same_origin(page.url):
+        try:
+            await page.wait_for_function(f"() => !({MAIN_EMPTY_JS})()", timeout=1500)
+        except Exception:
+            try:
+                empty = await page.evaluate(MAIN_EMPTY_JS)
+            except Exception:
+                empty = ""
+            if empty:
+                return (f"the page's main area ({empty}) is empty after loading: the app rendered nothing where its "
+                        "content belongs (usually a script that failed while starting)")
+    return ""
+
+
+async def _signin_on_the_way(page: Page, ctx: RunContext, monitor: PageMonitor, wanted: str) -> str:
+    """A scenario opened an address and the app answered with its sign-in screen: sign in and open it again."""
+    if ctx.signing_in or not ctx.same_origin(page.url):
+        return ""
+    await settle(page, quiet_ms=1500)
+    if url_key(page.url) == url_key(wanted):
+        return ""  # no redirect: a scenario that opens the sign-in page on purpose is testing it
+    state = auth.auth_state(ctx)
+    if state.skipped or state.failed:
+        return ""
+    screen = await auth.detect(page, ctx, redirected=True)
+    if screen is None:
+        return ""
+    muted, monitor.muted = monitor.muted, True
+    try:
+        signed = await auth.ensure_signed_in(page, ctx, ctx.session, screen, wanted=wanted)
+    finally:
+        monitor.muted = muted
+    return "signed in on the way" if signed else ""
+
+
+async def _auto_audit(page: Page, ctx: RunContext) -> None:
+    if ctx.signing_in:
+        return
+    if ctx.project_settings.get("auto_audit", True) and page.url.startswith("http") and ctx.same_origin(page.url):
+        ctx.sitemap.setdefault(url_key(page.url), {"url": page.url, "status": 200, "depth": 0})
+        await audit_page(page, ctx)
+
+
+PARAM = re.compile(r":(\w+)")
+
+
+async def _reopen(ctx: RunContext, browser: BrowserManager, session: BrowserSession,
+                  project_settings: dict[str, Any]) -> BrowserSession:
+    """The window was closed in the middle of a run. A person did that on purpose more often than not: hold the
+    run (paused, the agent is told once) until it is resumed or cancelled, then reopen the project's window, still
+    signed in. Unattended runs, and runs nobody can resume (``leanqa run`` in a terminal), reopen it at once."""
+    unattended = ctx.spec is not None and ctx.spec.unattended
+    # Only when someone can resume it: the panel (a server runs) or the agent that started the run.
+    resumable = bool(ctx.api_url) or bool(ctx.options.get("agent"))
+    if not unattended and resumable and ctx.options.get("pause_on_close", True):
+        ctx.request_pause("user:window_closed", "the test window was closed while the run was using it")
+    else:
+        ctx.user_action("closed_window", "user:window_closed", "the test window was closed while the run was using it",
+                        "LeanQA opened it again and went on; the scenario that was cut short runs again")
+        await ctx.checkpoint()  # raises RunCancelled when cancelled while paused
+    ctx.log("the browser was closed; opening the project's window again for the remaining scenarios", "warning")
+    saved = session.saved_state
+    await session.close()
+    session = await browser.open(
+        settings=ctx.settings,
+        locale=project_settings.get("locale") or None, timezone=project_settings.get("timezone") or None,
+        video_dir=ctx.run_dir / "video" if ctx.settings.record_video else None,
+        project_id=ctx.project.get("id", ""), project_name=ctx.project.get("name", ""),
+    )
+    ctx.session = session
+    if ctx.guard is not None:
+        await ctx.guard.install(session.context)
+    if saved:
+        await session.restore_state(saved)
+    return session
+
+
+def _reliable_routes(ctx: RunContext) -> dict[str, str]:
+    """Routes known to exist (read from the framework itself, e.g. ``php artisan route:list``) that need neither
+    sign-in nor parameters: path -> where the route came from. A 403/404 on one of them is a defect, not a guess."""
+    out: dict[str, str] = {}
+    for route in (ctx.project.get("analysis") or {}).get("routes") or []:
+        if not isinstance(route, dict) or not route.get("verified"):
+            continue
+        path = route.get("path")
+        if not isinstance(path, str) or not path.startswith("/") or route.get("auth"):
+            continue
+        if route.get("method", "GET") not in ("GET", "PAGE", "ANY") or re.search(r"[:{\[*<(]", path):
+            continue
+        out[path] = str(route.get("source") or route.get("framework") or "the route list")
+    return out
+
+
+def _static_routes(ctx: RunContext) -> list[str]:
+    """Paths from the code to open even when nothing links to them. Routes with parameters are filled from the
+    project file (routes.params, routes.values, routes.params_file); without values they are listed as untested."""
+    routes = (ctx.project.get("analysis") or {}).get("routes") or []
+    spec = ctx.spec
+    params = _route_params(ctx) if spec is not None else {}
+    values = spec.routes.values if spec is not None else {}
+    first = [*(ctx.options.get("priority_paths") or []), *(spec.routes.include if spec is not None else [])]
+    out: list[str] = []
+    for route in routes:
+        path = route.get("path") if isinstance(route, dict) else route
+        if not isinstance(path, str) or not path.startswith("/"):
+            continue
+        if isinstance(route, dict) and route.get("method", "GET") not in ("GET", "PAGE", "ANY"):
+            continue
+        if not re.search(r"[:{\[*<(]", path):
+            out.append(path)
+            continue
+        filled = _fill_params(path, params.get(path), values)
+        if filled:
+            out += filled
+        else:
+            ctx.mark_untested(path, "needs_params")
+    ordered = list(dict.fromkeys(_expand_start(ctx, first) + out))
+    return [p for p in ordered if not ctx.excluded(ctx.resolve(p))][:60 if spec is not None else 40]
+
+
+def _expand_start(ctx: RunContext, paths: list[Any]) -> list[str]:
+    """Start paths with parameters get the project file's values; without values they are listed as untested."""
+    out: list[str] = []
+    params = _route_params(ctx) if ctx.spec is not None else {}
+    values = ctx.spec.routes.values if ctx.spec is not None else {}
+    for path in paths:
+        if not isinstance(path, str):
+            continue
+        if not PARAM.search(path):
+            out.append(path)
+            continue
+        filled = _fill_params(path, params.get(path), values)
+        if filled:
+            out += filled
+        else:
+            ctx.mark_untested(path, "needs_params")
+    return out
+
+
+def _fill_params(path: str, examples: list[dict[str, Any]] | None, values: dict[str, Any]) -> list[str]:
+    if re.search(r"[{\[*<(]", path):
+        return []
+    names = PARAM.findall(path)
+    filled = []
+    for example in examples or ([{}] if all(n in values for n in names) else []):
+        merged = {**values, **(example or {})}
+        if all(n in merged and str(merged[n]) != "" for n in names):
+            filled.append(PARAM.sub(lambda m, v=merged: str(v[m.group(1)]), path))
+    return filled[:3]
+
+
+def _route_params(ctx: RunContext) -> dict[str, list[dict[str, Any]]]:
+    import json
+
+    params = {k: v for k, v in ctx.spec.routes.params.items()}
+    name = ctx.spec.routes.params_file
+    if name and ctx.project.get("path"):
+        file = Path(ctx.project["path"]) / name
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            ctx.log(f"routes.params_file {name} could not be read ({exc}); routes with parameters stay untested",
+                    "warning")
+            data = {}
+        for key, value in (data or {}).items() if isinstance(data, dict) else []:
+            if isinstance(value, dict):
+                value = [value]
+            if isinstance(value, list):
+                params[key] = [v for v in value if isinstance(v, dict)] + params.get(key, [])
+    return params
+
+
+async def _ask_agent_step(page: Page, ctx: RunContext, value: Any) -> str:
+    """Hand one check LeanQA cannot do itself to the agent: usually a database query after an action.
+
+    ``{ask_agent: {kind: db_query, question: "...", expect: "..."}}``. With ``expect`` the answer must contain it (or
+    match ``re:REGEX``); without, the step only records the answer. ``remember: true`` keeps the answer for later
+    runs, for facts that do not change.
+    """
+    from ..mcp.protocol import REQUEST_KINDS
+
+    options = value if isinstance(value, dict) else {"question": value}
+    question = str(options.get("question") or "").strip()
+    kind = str(options.get("kind") or "question")
+    if not question:
+        raise StepFailed("ask_agent needs a question")
+    if kind not in REQUEST_KINDS:
+        raise StepFailed(f"ask_agent kind must be one of {', '.join(REQUEST_KINDS)}")
+    if ctx.ask_agent is None:
+        raise StepSkipped("no coding agent is connected to this run")
+    key = ""
+    if options.get("remember"):
+        import hashlib
+
+        key = "step:" + hashlib.sha1(f"{kind}|{question}".encode()).hexdigest()[:16]
+    answer = await ctx.ask_agent(kind, question, payload={"step": True, "page": page.url, "scenario": ctx.scenario},
+                                 expects="text", key=key)
+    if answer is None:
+        ctx.notice("agent-step-unanswered", "A check meant for the coding agent was skipped",
+                   f"“{question[:200]}” needs a coding agent with the right capability ({kind}); none answered, so the "
+                   "step was skipped. Start the run from an agent that called `connect` with that capability.")
+        raise StepSkipped("no agent answered")
+    expected = options.get("expect")
+    shown = answer.strip().replace("\n", " ")[:160]
+    if expected is not None and not _matches(answer, str(expected)):
+        raise StepFailed(f"the agent's answer “{shown}” does not contain “{expected}”")
+    return f"agent: {shown}"
+
+
+async def _ask_vision(page: Page, ctx: RunContext, value: Any) -> str:
+    question = value.get("question") if isinstance(value, dict) else value
+    if not question:
+        raise StepFailed("ask_vision needs a question")
+    if ctx.ai is None or not ctx.ai.can_look(ctx.run_id):
+        raise StepSkipped("no vision model is configured")
+    shot = await page.screenshot(type="jpeg", quality=75, style=js.HIDE_OVERLAY)
+    answer = await ctx.ai.ask_vision(
+        "ask_vision",
+        f"Look at this screenshot of a web page and answer the question.\nQuestion: {question}\n"
+        'Answer with JSON only: {"answer": "yes" | "no", "explanation": "one short sentence"}',
+        shot, run_id=ctx.run_id, project_id=ctx.project["id"], json_mode=True, max_tokens=800,
+        accept=lambda text: isinstance(parse_json(text), dict) and "answer" in parse_json(text),
+    )
+    parsed = parse_json(answer)
+    if not isinstance(parsed, dict):
+        raise StepSkipped("the vision model gave no usable answer")
+    explanation = str(parsed.get("explanation", ""))
+    if str(parsed.get("answer", "")).lower().startswith("y"):
+        return f"vision: yes. {explanation}"
+    raise StepFailed(f"vision check failed for “{question}”: {explanation}")

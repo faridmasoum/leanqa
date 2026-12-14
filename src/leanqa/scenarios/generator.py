@@ -1,0 +1,240 @@
+"""Build the scenario list for a project: its own tests, LeanQA's smart packs, and (optionally) AI ideas.
+
+Everything here except :func:`plan_with_ai` is free: no model is involved.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+from urllib.parse import urlsplit
+
+from ..ai.router import AiRouter
+from .model import Scenario, ScenarioError
+from .reference import DSL_REFERENCE
+
+SMART_PACKS: dict[str, dict[str, Any]] = {
+    "explore": {
+        "name": "Explore every page and audit it",
+        "description": "Crawls the site from the home page and known routes. Each page is checked for console "
+                       "errors, failed requests, accessibility, layout, images, links, SEO, security and text "
+                       "problems, and its buttons, tabs, menus and dialogs are clicked one by one (never delete, "
+                       "pay, sign out or send codes); forms inside dialogs are tested too.",
+        "tags": ["smart", "crawl"],
+        "steps": [{"crawl": {"max_pages": 25, "depth": 3, "interact": True}}],
+    },
+    "mobile": {
+        "name": "Phone layout",
+        "description": "Re-visits the site at phone size to catch sideways scrolling, tiny tap targets and layout breaks.",
+        "tags": ["smart", "responsive"], "viewport": "mobile",
+        "steps": [{"crawl": {"max_pages": 12, "depth": 2, "audits": ["layout", "a11y", "images", "visual"]}}],
+    },
+    "tablet": {
+        "name": "Tablet layout",
+        "description": "Re-visits the main pages at tablet size.",
+        "tags": ["smart", "responsive"], "viewport": "tablet",
+        "steps": [{"crawl": {"max_pages": 8, "depth": 1, "audits": ["layout", "visual"]}}],
+    },
+    "forms": {
+        "name": "Forms survive bad input",
+        "description": "Submits every form empty, with invalid values, with hostile and international text, and "
+                       "twice in a row. Finds missing validation, script injection and duplicate submissions.",
+        "tags": ["smart", "forms"],
+        "steps": [{"fuzz_forms": {"max_forms": 8}}],
+    },
+    "keyboard": {
+        "name": "Keyboard-only navigation",
+        "description": "Tabs through the home page as someone without a mouse would.",
+        "tags": ["smart", "a11y"],
+        "steps": [{"goto": "/"}, {"keyboard_nav": None}],
+    },
+    "not_found": {
+        "name": "Unknown address handling",
+        "description": "Opens a page that cannot exist and checks the response is a proper, helpful 404.",
+        "tags": ["smart"],
+        "steps": [{"not_found": None}],
+    },
+    "slow": {
+        "name": "Slow connection",
+        "description": "Loads the home page on a slow mobile connection and checks something is visible quickly.",
+        "tags": ["smart", "perf"],
+        "steps": [{"goto": "/"}, {"slow_network": None}],
+    },
+    "resilience": {
+        "name": "Back, forward and reload",
+        "description": "Uses the browser's own navigation buttons mid-journey, which scripted tests rarely cover.",
+        "tags": ["smart"],
+        "steps": [{"goto": "/"}, {"nav_resilience": None}],
+    },
+}
+
+# Words in a plain-language request -> which packs / audits answer it. Checked before any model is asked.
+GOAL_KEYWORDS: list[tuple[str, list[str], list[str]]] = [
+    (r"accessib|a11y|wcag|screen ?reader|contrast|aria", ["keyboard"], ["a11y"]),
+    (r"perform|speed|slow|fast|load time|lighthouse|web vitals|lcp|cls", ["slow"], ["perf"]),
+    (r"mobile|responsive|phone|tablet|small screen|viewport", ["mobile", "tablet"], []),
+    (r"\bforms?\b|validation|xss|inject|sanitiz|input", ["forms"], []),
+    (r"broken link|dead link|\blinks?\b|404|not found", ["not_found"], ["links", "images"]),
+    (r"\bimages?\b|picture|photo|blurry", [], ["images"]),
+    (r"\bseo\b|meta|search engine", [], ["seo"]),
+    (r"security|header|cookie|https|csp", [], ["security"]),
+    (r"visual|regression|screenshot|pixel|looks? (different|the same)", [], ["visual"]),
+    (r"i18n|rtl|translat|locali[sz]|language|encoding|unicode", [], ["i18n"]),
+    (r"console|javascript error|js error|exception|network error|5\d\d", [], []),
+    (r"keyboard|focus|tab order", ["keyboard"], []),
+    (r"back button|reload|refresh|history", ["resilience"], []),
+]
+EVERYTHING = re.compile(r"everything|full|complete|whole|entire|all (the )?(tests|checks|pages)|smoke|sanity|regression|"
+                        r"end.to.end|e2e|thorough|comprehensive|health", re.I)
+FLOW_HINT = re.compile(
+    r"log ?in|sign ?(in|up)|register|check ?out|add to cart|purchase|\bclick|\bfill|\btype\b|should (see|show|be|go|redirect)"
+    r"|verify that|make sure|\bthen\b|after (i|the user)|user can|can (i|the user)|workflow|\bflow\b|submit(s|ting)? the|creates? an?|"
+    r"search for|upload|delete an?|edit an?", re.I,
+)
+
+
+def localize_goto(step: dict[str, Any]) -> dict[str, Any]:
+    """Imported tests often hard-code http://localhost:3000; keep only the path so the base URL applies."""
+    target = step.get("goto")
+    if isinstance(target, str) and re.match(r"https?://(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(/|$)", target):
+        parts = urlsplit(target)
+        step = {**step, "goto": (parts.path or "/") + (f"?{parts.query}" if parts.query else "")}
+    return step
+
+
+def imported_scenarios(analysis: dict[str, Any]) -> list[dict[str, Any]]:
+    out = []
+    for item in (analysis.get("tests") or {}).get("scenarios", []):
+        data = dict(item["scenario"])
+        data["steps"] = [localize_goto(step) for step in data["steps"]]
+        try:
+            scenario = Scenario.from_dict(data)
+        except ScenarioError:
+            continue
+        out.append({"name": scenario.name, "source": "project-test", "origin": item.get("origin", ""),
+                    "yaml": scenario.to_yaml()})
+    return out
+
+
+def smart_scenarios(analysis: dict[str, Any] | None = None, packs: list[str] | None = None) -> list[dict[str, Any]]:
+    out = []
+    for key in packs or list(SMART_PACKS):
+        scenario = Scenario.from_dict(SMART_PACKS[key])
+        out.append({"name": scenario.name, "source": "smart", "origin": key, "yaml": scenario.to_yaml()})
+    return out
+
+
+def default_scenarios(analysis: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a new project starts with: its own browser tests first, then every smart pack."""
+    return imported_scenarios(analysis) + smart_scenarios(analysis)
+
+
+def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
+    """Map a plain-language request to scenarios without a model.
+
+    Returns ``(scenarios, needs_flow)``. ``needs_flow`` is true when the request also describes a
+    specific user journey that only a model (or the requesting agent) can turn into steps.
+    """
+    goal = (goal or "").strip()
+    needs_flow = bool(FLOW_HINT.search(goal))
+    if not goal or EVERYTHING.search(goal):
+        return [Scenario.from_dict(SMART_PACKS[key]) for key in SMART_PACKS], needs_flow
+    packs: list[str] = []
+    audits: list[str] = []
+    matched = False
+    for pattern, pack_names, audit_names in GOAL_KEYWORDS:
+        if re.search(pattern, goal, re.I):
+            matched = True
+            packs += [p for p in pack_names if p not in packs]
+            audits += [a for a in audit_names if a not in audits]
+    scenarios: list[Scenario] = []
+    if matched and (audits or not packs):
+        crawl: dict[str, Any] = {"max_pages": 25, "depth": 3}
+        if audits:
+            crawl["audits"] = audits
+        label = ", ".join(audits) if audits else "console and network errors"
+        scenarios.append(Scenario.from_dict({"name": f"Explore the site: {label}", "tags": ["smart", "goal"],
+                                             "steps": [{"crawl": crawl}]}))
+    scenarios += [Scenario.from_dict(SMART_PACKS[key]) for key in packs]
+    if not scenarios and not needs_flow:  # nothing recognised: do the broad, safe thing
+        scenarios = [Scenario.from_dict(SMART_PACKS["explore"])]
+    return scenarios, needs_flow
+
+
+def project_brief(project: dict[str, Any], limit: int = 2500) -> str:
+    """A compact description of the project for a model: stack, routes, pages, forms, existing tests."""
+    analysis = project.get("analysis") or {}
+    lines = []
+    notes = ((project.get("settings") or {}).get("agent") or {}).get("context")
+    if notes:  # what the coding agent said about the app in `connect`
+        lines.append("About the app: " + " ".join(str(notes).split())[:600])
+    if analysis.get("frameworks"):
+        lines.append("Stack: " + ", ".join(analysis["frameworks"][:6]))
+    routes = [r["path"] for r in analysis.get("routes", []) if r.get("method") in ("PAGE", "GET")][:40]
+    if routes:
+        lines.append("Routes: " + " ".join(routes))
+    pages = analysis.get("sitemap") or []
+    for page in pages[:25]:
+        path = urlsplit(page["url"]).path or "/"
+        forms = "; ".join(f"form[{', '.join(str(x) for x in f['fields'][:6])} -> {f['submit'] or 'submit'}]"
+                          for f in page.get("forms") or [])
+        lines.append(f"Page {path} “{(page.get('title') or '')[:50]}”" + (f" {forms}" if forms else ""))
+    names = (analysis.get("tests") or {}).get("names") or []
+    if names:
+        lines.append("Existing test names: " + "; ".join(names[:25]))
+    return "\n".join(lines)[:limit]
+
+
+def parse_plan(answer: Any) -> list[Scenario]:
+    """Validate what a model (or an agent) returned; anything malformed is dropped."""
+    if isinstance(answer, str):
+        import yaml
+
+        from ..ai.router import parse_json
+
+        parsed = parse_json(answer)
+        if parsed is None:
+            try:
+                parsed = yaml.safe_load(re.sub(r"^```\w*\n|```\s*$", "", answer.strip(), flags=re.M))
+            except yaml.YAMLError:
+                parsed = None
+        answer = parsed
+    if isinstance(answer, dict) and "scenarios" in answer:
+        answer = answer["scenarios"]
+    elif isinstance(answer, dict):
+        answer = [answer]
+    out: list[Scenario] = []
+    for item in answer if isinstance(answer, list) else []:
+        try:
+            out.append(Scenario.from_dict(item))
+        except ScenarioError:
+            continue
+    return out
+
+
+async def plan_with_ai(router: AiRouter, project: dict[str, Any], goal: str, *, run_id: str = "",
+                       max_scenarios: int = 5) -> list[Scenario]:
+    """Ask the cheapest capable model (then the next, then the requesting agent) for flow scenarios."""
+    prompt = (
+        f"Write up to {max_scenarios} browser test scenarios for this web application.\n"
+        f"Goal: {goal or 'Cover the most valuable user journeys.'}\n\n"
+        f"Application:\n{project_brief(project) or 'No details known; start at / and use visible text.'}\n\n"
+        f"Scenario format:\n{DSL_REFERENCE}\n"
+        "Rules: only user journeys (the crawl and audits already run separately); use targets that exist "
+        "in the application description when possible; 3-10 steps each; end with an assertion.\n"
+        'Answer with JSON only: {"scenarios": [{"name": "...", "steps": [...]}]}'
+    )
+    answer = await router.ask_text(
+        "plan_scenarios", prompt, run_id=run_id, project_id=project.get("id", ""), json_mode=True, max_tokens=1800,
+        accept=lambda text: bool(parse_plan(text)),
+    )
+    scenarios = parse_plan(answer) if answer else []
+    for scenario in scenarios:
+        if "ai" not in scenario.tags:
+            scenario.tags.append("ai")
+    return scenarios[:max_scenarios]
+
+
+def dump(scenarios: list[Scenario]) -> str:
+    return json.dumps([s.to_dict() for s in scenarios], ensure_ascii=False)

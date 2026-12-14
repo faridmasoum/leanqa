@@ -1,0 +1,772 @@
+"""Per-page audits. All of them run locally; a model is consulted only where noted."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import shutil
+from collections.abc import Awaitable, Callable
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from PIL import Image, ImageChops, ImageFilter, ImageStat
+from playwright.async_api import Page
+
+from ...ai.router import parse_json
+from .. import js
+from ..context import RunContext, url_key
+from ..safety import unsafe_url
+
+AXE_PATH = Path(__file__).resolve().parent.parent.parent / "vendor" / "axe.min.js"
+AXE_SEVERITY = {"critical": "high", "serious": "medium", "moderate": "low", "minor": "info"}
+MAX_LINKS_PER_RUN = 300
+MAX_VISION_CALLS = {"minimal": 3, "full": 15}
+BLUR_THRESHOLD = 14.0
+# axe rules that fail because of the shared page template: one finding for the whole site, listing the pages.
+TEMPLATE_RULES = {"meta-viewport", "meta-viewport-large", "landmark-one-main", "page-has-heading-one", "region",
+                  "html-has-lang", "html-lang-valid", "document-title", "bypass", "landmark-no-duplicate-main"}
+HTML_TYPES = ("text/html", "application/xhtml+xml")
+BLANK_JS = ("() => !document.body || ((document.body.innerText || '').trim().length === 0 "
+            "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0)")
+
+
+@lru_cache
+def _axe_source() -> str:
+    return AXE_PATH.read_text(encoding="utf-8")
+
+
+def _local(url: str) -> bool:
+    host = urlsplit(url).hostname or ""
+    return host in ("localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal", "::1") or host.endswith(".local")
+
+
+# --- accessibility ---------------------------------------------------------
+async def audit_a11y(page: Page, ctx: RunContext, scope: str | None = None, where: str = "") -> None:
+    """axe on the page, or only inside ``scope`` (a dialog a click opened; ``where`` names it in fingerprints)."""
+    if not await page.evaluate("() => !!window.axe"):
+        await page.evaluate(_axe_source())
+    result = await page.evaluate(
+        "(scope) => axe.run(scope ? { include: [[scope]], exclude: [['[data-leanqa-hud]']] } "
+        ": { exclude: [['[data-leanqa-hud]']] }, { resultTypes: ['violations'] }).then((r) => r.violations)",
+        scope,
+    )
+    for violation in result or []:
+        nodes = violation.get("nodes", [])
+        selectors = [" ".join(map(str, n["target"])) for n in nodes[:5] if n.get("target")]
+        summary = (nodes[0].get("failureSummary") or "") if nodes else ""
+        await ctx.add_issue(
+            "a11y", AXE_SEVERITY.get(violation.get("impact") or "minor", "low"),
+            f"Accessibility: {violation['help']}",
+            f"{violation['description']}\n\nAffected elements: {len(nodes)}\n{summary}\n\nMore: {violation['helpUrl']}",
+            page=page, highlight=_simple_selector(selectors),
+            details={"rule": violation["id"], "impact": violation.get("impact"), "elements": selectors,
+                     "html": [n.get("html", "")[:300] for n in nodes[:3]], "wcag": violation.get("tags", [])},
+            fingerprint=f"a11y|{violation['id']}|"
+                        + (_site(page.url) if violation["id"] in TEMPLATE_RULES else url_key(page.url)) + where,
+        )
+
+
+def _site(url: str) -> str:
+    return urlsplit(url).netloc
+
+
+def _simple_selector(selectors: list[str]) -> str | None:
+    """axe selectors that cross shadow roots or frames cannot be used with querySelector."""
+    for selector in selectors:
+        if selector and ">>>" not in selector and "iframe" not in selector:
+            return selector
+    return None
+
+
+# --- performance -----------------------------------------------------------
+async def audit_perf(page: Page, ctx: RunContext) -> None:
+    m: dict[str, Any] = await page.evaluate(js.PERF)
+    entry = ctx.sitemap.get(url_key(page.url))
+    if entry is not None:
+        entry["perf"] = m
+    problems: list[tuple[str, str, str]] = []
+    if m["lcp"] > 4000:
+        problems.append(("medium", f"Slow largest contentful paint ({m['lcp'] / 1000:.1f}s)",
+                         "The main content took over 4 seconds to appear. Good is under 2.5s."))
+    elif m["lcp"] > 2500:
+        problems.append(("low", f"Largest contentful paint needs improvement ({m['lcp'] / 1000:.1f}s)",
+                         "The main content took over 2.5 seconds to appear."))
+    if m["cls"] > 0.25:
+        problems.append(("medium", f"Layout jumps while loading (CLS {m['cls']})",
+                         "Content shifts noticeably during load. Good is under 0.1. Reserve space for images, "
+                         "ads and late-loading content."))
+    elif m["cls"] > 0.1:
+        problems.append(("low", f"Some layout shift while loading (CLS {m['cls']})", "Good is under 0.1."))
+    if m["ttfb"] > 1800:
+        problems.append(("medium", f"Slow server response ({m['ttfb']}ms to first byte)", "Good is under 800ms."))
+    elif m["ttfb"] > 800:
+        problems.append(("low", f"Server response could be faster ({m['ttfb']}ms to first byte)", "Good is under 800ms."))
+    if m["transfer_kb"] > 5000:
+        problems.append(("medium", f"Very heavy page ({m['transfer_kb'] / 1024:.1f} MB transferred)", _heavy(m)))
+    elif m["transfer_kb"] > 2500:
+        problems.append(("low", f"Heavy page ({m['transfer_kb'] / 1024:.1f} MB transferred)", _heavy(m)))
+    for severity, title, description in problems:
+        await ctx.add_issue("perf", severity, title, description, page=page, details={"metrics": m},
+                            fingerprint=f"perf|{title.split('(')[0]}|{url_key(page.url)}|{ctx.viewport}")
+
+
+def _heavy(m: dict[str, Any]) -> str:
+    lines = [f"- {item['kb']} KB  {item['url']}" for item in m.get("heavy", [])]
+    return f"{m['requests']} requests. Largest resources:\n" + "\n".join(lines) if lines else f"{m['requests']} requests."
+
+
+# --- layout ----------------------------------------------------------------
+async def audit_layout(page: Page, ctx: RunContext) -> None:
+    data: dict[str, Any] = await page.evaluate(js.LAYOUT)
+    if data["overflow"] > 2:
+        offenders = data["offenders"]
+        listing = "\n".join(f"- {o['selector']} (sticks out {o['over']}px)" for o in offenders)
+        await ctx.add_issue(
+            "layout", "medium", f"Page scrolls sideways on {ctx.viewport} ({data['overflow']}px too wide)",
+            f"Content is wider than the {data['viewport']}px viewport, so users must scroll horizontally."
+            + (f"\n\nElements causing it:\n{listing}" if listing else ""),
+            page=page, highlight=offenders[0]["selector"] if offenders else None, details=data,
+            fingerprint=f"layout|overflow|{url_key(page.url)}|{ctx.viewport}",
+        )
+    if data["small_count"] >= 3:
+        listing = "\n".join(f"- {s['selector']} {s['size']} “{s['text']}”" for s in data["small"])
+        await ctx.add_issue(
+            "layout", "low", f"{data['small_count']} tap targets are smaller than 24×24px on mobile",
+            f"Small controls are hard to hit with a finger.\n\n{listing}",
+            page=page, highlight=data["small"][0]["selector"], details=data,
+            fingerprint=f"layout|tap|{url_key(page.url)}",
+        )
+
+
+# --- images ----------------------------------------------------------------
+def blur_score(data: bytes) -> float | None:
+    """Variance of a Laplacian-style edge filter. Low values mean few sharp edges, i.e. a blurry image."""
+    try:
+        image = Image.open(io.BytesIO(data)).convert("L")
+        if min(image.size) < 64:
+            return None
+        image.thumbnail((512, 512))
+        edges = image.filter(ImageFilter.Kernel((3, 3), (0, 1, 0, 1, -4, 1, 0, 1, 0), scale=1, offset=128))
+        box = (2, 2, edges.width - 2, edges.height - 2)
+        return float(ImageStat.Stat(edges.crop(box)).var[0])
+    except Exception:
+        return None
+
+
+async def audit_images(page: Page, ctx: RunContext) -> None:
+    images: list[dict[str, Any]] = await page.evaluate(js.IMAGES)
+    suspects: list[dict[str, Any]] = []
+    for img in images:
+        if not img["visible"] and not (img["complete"] and img["nw"] == 0):
+            continue
+        name = img["src"].split("?")[0].rsplit("/", 1)[-1][:60] or "image"
+        if img["complete"] and img["nw"] == 0 and not img["src"].startswith("data:"):
+            await ctx.add_issue(
+                "image", "medium", f"Broken image: {name}", f"The image did not load.\n\nSource: {img['src']}",
+                page=page, highlight=img["selector"], details=img, fingerprint=f"image|{img['src']}",
+            )
+            continue
+        if img["svg"] or not img["nw"] or img["w"] < 40:
+            continue
+        if img["w"] > img["nw"] * 1.6 and img["w"] - img["nw"] > 80:
+            await ctx.add_issue(
+                "image", "low", f"Low-resolution image stretched: {name}",
+                f"The file is {img['nw']}×{img['nh']}px but is displayed at {img['w']}×{img['h']}px, so it looks soft.",
+                page=page, highlight=img["selector"], details=img, fingerprint=f"image|upscaled|{img['src']}",
+            )
+        natural, shown = img["nw"] / max(img["nh"], 1), img["w"] / max(img["h"], 1)
+        if img["fit"] == "fill" and abs(natural - shown) / natural > 0.12:
+            await ctx.add_issue(
+                "image", "medium", f"Distorted image: {name}",
+                f"The image is squashed or stretched: its real ratio is {natural:.2f} but it is shown at {shown:.2f}.",
+                page=page, highlight=img["selector"], details=img, fingerprint=f"image|distorted|{img['src']}",
+            )
+        if img["nw"] > 1600 and img["nw"] * img["nh"] > 6 * max(img["w"] * img["h"], 1):
+            await ctx.add_issue(
+                "image", "low", f"Oversized image: {name}",
+                f"A {img['nw']}×{img['nh']}px file is shown at only {img['w']}×{img['h']}px. Serving a smaller "
+                "file would load faster.",
+                page=page, highlight=img["selector"], details=img, fingerprint=f"image|oversized|{img['src']}",
+            )
+        if img["w"] >= 200 and img["h"] >= 120 and img["src"].startswith("http") and ctx.allowed(img["src"]):
+            suspects.append(img)
+
+    for img in suspects[:8]:  # sharpness needs the bytes; keep the number of downloads small
+        cache_key = f"blur|{img['src']}"
+        if cache_key in ctx.checked_links:
+            continue
+        ctx.checked_links[cache_key] = 1
+        try:
+            response = await page.context.request.get(img["src"], timeout=8000)
+            body = await response.body() if response.ok else b""
+        except Exception:
+            continue
+        score = blur_score(body) if body else None
+        if score is None or score >= BLUR_THRESHOLD:
+            continue
+        verdict = await _vision_image_verdict(ctx, body, img)
+        if verdict is False:
+            continue  # the model looked and found it fine
+        name = img["src"].split("?")[0].rsplit("/", 1)[-1][:60]
+        note = "A vision model confirmed it." if verdict else "Detected locally from edge sharpness."
+        await ctx.add_issue(
+            "image", "medium" if verdict else "low", f"Image looks blurry: {name}",
+            f"The image has very little fine detail (sharpness score {score:.1f}, expected above {BLUR_THRESHOLD:.0f}). "
+            f"{note}",
+            page=page, highlight=img["selector"], details={**img, "sharpness": round(score, 1), "confirmed_by_ai": bool(verdict)},
+            fingerprint=f"image|blurry|{img['src']}",
+        )
+
+
+async def _vision_image_verdict(ctx: RunContext, body: bytes, img: dict[str, Any]) -> bool | None:
+    """True = model agrees it is bad, False = model says fine, None = model not consulted."""
+    if ctx.ai is None or not ctx.ai.vision_enabled:
+        return None
+    if ctx.vision_calls >= MAX_VISION_CALLS.get(ctx.ai.mode, 0):
+        return None
+    ctx.vision_calls += 1
+    answer = await ctx.ai.ask_vision(
+        "image_quality",
+        'Is this website image blurry, pixelated or otherwise low quality to a normal visitor? '
+        'Soft backgrounds and intentional gradients are fine. Answer with JSON only: {"bad": true|false, "why": "..."}',
+        body, run_id=ctx.run_id, project_id=ctx.project["id"], json_mode=True, max_tokens=800,
+    )
+    parsed = parse_json(answer) if answer else None
+    if not isinstance(parsed, dict) or "bad" not in parsed:
+        return None
+    return bool(parsed["bad"])
+
+
+# --- links -----------------------------------------------------------------
+def links_spec(ctx: RunContext) -> Any:
+    """The project's ``audits.links`` (enabled, exclude), or the default."""
+    from ...projectfile import LinksAudit
+
+    return ctx.spec.audits.links_spec() if ctx.spec is not None else LinksAudit()
+
+
+async def audit_links(page: Page, ctx: RunContext) -> None:
+    """Probe the page's links. Never with a link that changes state (sign out, delete, a nonce-signed action), and
+    first without the session's cookies: a link checker must not be able to end the session it runs in."""
+    spec = links_spec(ctx)
+    if not spec.enabled:
+        ctx.cover(page.url, "links", "skipped", "turned off in leanqa.yml (audits.links: false)")
+        return
+    links: list[str] = await page.evaluate(js.LINKS)
+    check_external = bool(ctx.project_settings.get("check_external_links"))
+    todo = []
+    for link in links:
+        key = url_key(link)
+        if key in ctx.checked_links or len(ctx.checked_links) >= MAX_LINKS_PER_RUN:
+            continue
+        internal = ctx.same_origin(link)
+        if not internal and (not check_external or not ctx.allowed(link)):
+            continue
+        if unsafe_url(link) or ctx.excluded(link, spec.exclude):
+            ctx.checked_links[key] = 0  # never requested, by any page of this run
+            continue
+        ctx.checked_links[key] = 0
+        todo.append((link, key, internal))
+    if not todo:
+        return
+    # Fewer requests at once when the project asks for a gentle pace or the app has rate-limited the test.
+    gate = asyncio.Semaphore(8 if ctx.page_delay_ms < 1000 else 2)
+    anonymous = await _anonymous_requests(page, ctx)
+
+    async def fetch(link: str, method: str, *, signed: bool = False, **kwargs: Any) -> Any:
+        client = page.context.request if signed or anonymous is None else anonymous
+        return await getattr(client, method)(link, timeout=8000, **kwargs)
+
+    async def probe(link: str, key: str, internal: bool) -> tuple[str, int, bool]:
+        async with gate:
+            status = -1
+            try:
+                response = await fetch(link, "head", max_redirects=5)
+                status = response.status
+            except Exception:
+                pass  # some servers mishandle HEAD; GET decides
+            if status in (-1, 403, 404, 405, 501) or status >= 500:
+                try:
+                    response = await fetch(link, "get", max_redirects=5)
+                    status = response.status
+                    if status >= 500 and internal:
+                        from ..crawler import _body_excerpt
+
+                        bodies[link] = _body_excerpt(await response.text())
+                except Exception:
+                    status = -1
+            if internal and ctx.signed_in and status in (401, 403, 404) and anonymous is not None:
+                # Refused without the session: some apps hide pages from visitors with a 404. Ask again as the
+                # signed-in account; the link is known to be safe to open (checked above).
+                try:
+                    status = (await fetch(link, "get", signed=True, max_redirects=5)).status
+                except Exception:
+                    pass
+            ctx.checked_links[key] = status
+            if status == -1 and internal:  # did the app's own address redirect to somewhere dead?
+                try:
+                    first = await fetch(link, "get", max_redirects=0)
+                    if 300 <= first.status < 400 and first.headers.get("location"):
+                        moved[link] = urljoin(link, first.headers["location"])
+                except Exception:
+                    pass
+            return link, status, internal
+
+    moved: dict[str, str] = {}
+    bodies: dict[str, str] = {}  # the start of a crashing internal page's answer
+    try:
+        results = await asyncio.gather(*(probe(*item) for item in todo))
+    finally:
+        if anonymous is not None:
+            try:
+                await anonymous.dispose()
+            except Exception:
+                pass
+    for link, status, internal in results:
+        if 0 < status < 400 or status in (401, 403, 429):
+            continue
+        where = "internal" if internal else "external"
+        if status == -1 and link in moved:
+            await ctx.add_issue(
+                "link", "medium", f"A redirect leads to an address that does not answer: {link[:100]}",
+                f"{link} redirects to {moved[link]}, where nothing answers. The redirect probably uses the wrong "
+                "host or drops the port (for nginx: `absolute_redirect off;`, or `port_in_redirect` behind a "
+                f"proxy).\n\nFound on: {page.url}",
+                page=page, highlight=f'a[href="{_attr(link, page.url)}"]',
+                details={"link": link, "redirect_to": moved[link], "status": status},
+                fingerprint=f"badredirect|{link.split('?')[0]}",
+            )
+            continue
+        if status >= 500 and internal:
+            # The same defect the crawler reports when it opens the page: one issue, whoever finds it first.
+            path = urlsplit(link).path or "/"
+            excerpt = bodies.get(link, "")
+            await ctx.add_issue(
+                "network", "high", f"Page crashes with HTTP {status}: {path}",
+                f"Opening {link} answers HTTP {status}: the server failed while building the page. It is linked "
+                f"from {page.url}." + (f"\n\nFirst lines of the answer:\n{excerpt}" if excerpt else ""),
+                url=link, page=page, highlight=f'a[href="{_attr(link, page.url)}"]',
+                details={"link": link, "status": status, "body": excerpt, "found_on": page.url},
+                fingerprint=f"server-error|{url_key(link)}",
+            )
+            continue
+        if status == -1:
+            severity, what = ("medium" if internal else "low"), "could not be reached"
+        elif status >= 500:
+            severity, what = ("high" if internal else "low"), f"returns a server error ({status})"
+        else:
+            severity, what = ("medium" if internal else "low"), f"is broken ({status})"
+        await ctx.add_issue(
+            "link", severity, f"Link {what}: {link[:110]}",
+            f"An {where} link on this page {what}.\n\nLink: {link}\nFound on: {page.url}",
+            page=page, highlight=f'a[href="{_attr(link, page.url)}"]', details={"link": link, "status": status},
+            fingerprint=f"link|{url_key(link)}",
+        )
+
+
+async def _anonymous_requests(page: Page, ctx: RunContext) -> Any:
+    """A request client that shares nothing with the browser (no cookies, no storage); None if none can be made,
+    and then the context's own client is used for links that passed the safety rule."""
+    manager = getattr(ctx.session, "manager", None)
+    try:
+        playwright = await manager._pw() if manager is not None else None
+    except Exception:
+        playwright = None
+    if playwright is None:
+        return None
+    try:
+        user_agent = await page.evaluate("() => navigator.userAgent")
+    except Exception:
+        user_agent = None
+    try:
+        return await playwright.request.new_context(ignore_https_errors=True, user_agent=user_agent)
+    except Exception:
+        return None
+
+
+def _attr(link: str, page_url: str) -> str:
+    """Best effort at the raw href so the element can be highlighted."""
+    parts, here = urlsplit(link), urlsplit(page_url)
+    raw = link
+    if parts.netloc == here.netloc:
+        raw = parts.path + (f"?{parts.query}" if parts.query else "")
+    return raw.replace('"', '\\"')
+
+
+# --- SEO / document basics --------------------------------------------------
+async def audit_seo(page: Page, ctx: RunContext) -> None:
+    data: dict[str, Any] = await page.evaluate(js.SEO)
+    data["viewport_meta"] = data.pop("viewport")  # "viewport" in issue details means the screen size tested
+    entry = ctx.sitemap.get(url_key(page.url))
+    if entry is not None:
+        entry["title"] = data["title"]
+    findings: list[tuple[str, str, str]] = []
+    if not data["title"].strip():
+        findings.append(("medium", "Page has no title", "The <title> is empty, so browser tabs, bookmarks and "
+                         "search results show the raw address."))
+    if not data["description"].strip():
+        findings.append(("low", "Page has no meta description", "Search engines will invent a snippet for this page."))
+    axe_ran = any(m[0] == url_key(page.url) and m[2] == "a11y" for m in ctx.audited)
+    if not data["viewport_meta"]:
+        findings.append(("medium", "No viewport meta tag", "Without <meta name=\"viewport\"> phones render the page "
+                         "zoomed out like a desktop site."))
+    if data["h1"] == 0 and not axe_ran:  # axe reports it as “Page should contain a level-one heading”
+        findings.append(("low", "Page has no main heading (h1)", "Headings help screen readers and search engines."))
+    elif data["h1"] > 1:
+        findings.append(("info", f"Page has {data['h1']} h1 headings", "One main heading per page is the convention."))
+    for severity, title, description in findings:
+        # Missing title, description, viewport or h1 is usually the shared template: report it once, list pages.
+        scope = _site(page.url)
+        await ctx.add_issue("seo", severity, title, description, page=page, details=data,
+                            fingerprint=f"seo|{title.split('(')[0][:30]}|{scope}")
+
+
+# --- security ---------------------------------------------------------------
+async def audit_security(page: Page, ctx: RunContext) -> None:
+    url = page.url
+    parts = urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    local = _local(url)
+    headers = ctx.main_headers.get(url) or next(
+        (h for u, h in ctx.main_headers.items() if url_key(u) == url_key(url)), None
+    )
+    if headers is None:
+        ctx.cover(url, "security-headers", "skipped", "no server response for this page (it was opened by a "
+                  "client-side route change); response headers are checked on pages loaded from the server")
+    else:
+        ctx.cover(url, "security-headers")
+    if headers is not None:
+        missing = []
+        csp = headers.get("content-security-policy", "")
+        if not csp:
+            missing.append("Content-Security-Policy (limits what injected scripts can do)")
+        if "x-frame-options" not in headers and "frame-ancestors" not in csp:
+            missing.append("X-Frame-Options or CSP frame-ancestors (prevents clickjacking)")
+        if headers.get("x-content-type-options", "").lower() != "nosniff":
+            missing.append("X-Content-Type-Options: nosniff")
+        if parts.scheme == "https" and "strict-transport-security" not in headers:
+            missing.append("Strict-Transport-Security (forces HTTPS)")
+        if missing:
+            await ctx.add_issue(
+                "security", "info" if local else "low", f"{len(missing)} security headers are missing",
+                "The server response does not set:\n" + "\n".join(f"- {m}" for m in missing)
+                + ("\n\nThis is a local address; make sure the production server sets them." if local else ""),
+                page=page, details={"missing": missing}, fingerprint=f"security|headers|{origin}",
+            )
+        exposed = [f"{k}: {headers[k]}" for k in ("x-powered-by", "server") if any(c.isdigit() for c in headers.get(k, ""))]
+        if exposed and not local:
+            await ctx.add_issue(
+                "security", "info", "Server software version is exposed",
+                "Response headers reveal exact versions, which helps attackers pick exploits:\n" + "\n".join(exposed),
+                page=page, details={"headers": exposed}, fingerprint=f"security|version|{origin}",
+            )
+    dom: dict[str, Any] = await page.evaluate(js.SECURITY_DOM)
+    if dom["mixed"]:
+        await ctx.add_issue(
+            "security", "medium", "Insecure (http) resources on a secure page",
+            "Browsers block or warn about these:\n" + "\n".join(f"- {m}" for m in dom["mixed"]),
+            page=page, details=dom, fingerprint=f"security|mixed|{url_key(url)}",
+        )
+    if dom["password_fields"] and parts.scheme == "http" and not local:
+        await ctx.add_issue(
+            "security", "high", "Password field on a page without HTTPS",
+            "Passwords typed here travel over the network unencrypted.", page=page,
+            highlight="input[type=password]", fingerprint=f"security|http-password|{url_key(url)}",
+        )
+    if parts.scheme == "https":
+        weak = []
+        for cookie in await page.context.cookies(url):
+            name = cookie.get("name", "")
+            if any(tag in name.lower() for tag in ("sess", "token", "auth", "sid", "jwt")):
+                flags = [f for f, ok in (("Secure", cookie.get("secure")), ("HttpOnly", cookie.get("httpOnly"))) if not ok]
+                if flags:
+                    weak.append(f"{name}: missing {', '.join(flags)}")
+        if weak:
+            await ctx.add_issue(
+                "security", "medium", "Session cookies are missing protection flags",
+                "\n".join(f"- {w}" for w in weak), page=page, details={"cookies": weak},
+                fingerprint=f"security|cookies|{origin}",
+            )
+
+    try:
+        debug = await page.evaluate(js.DEBUG_CONTROLS)
+    except Exception:
+        debug = []
+    debug = [d if isinstance(d, dict) else {"text": str(d), "match": "", "element": ""} for d in debug or []]
+    if debug:
+        def describe(d: dict[str, Any]) -> str:
+            where = d.get("element") or ""
+            if d.get("href"):
+                where += f" → {d['href'][:80]}"
+            if d.get("section"):
+                where += f" in “{d['section']}”"
+            why = f"its text contains “{d['match']}”" if d.get("match") else "its text reads like a developer control"
+            return f"- «{d['text']}» {where} ({why})".replace("  ", " ")
+
+        listing = "\n".join(describe(d) for d in debug[:6])
+        first = debug[0]
+        await ctx.add_issue(
+            "security", "low" if local else "medium",
+            f"Development or debug control visible: «{first['text'][:60]}»"
+            + (f" and {len(debug) - 1} more" if len(debug) > 1 else ""),
+            "These controls are shown to everyone on this page, and their labels read like developer tools "
+            "(the matched words are named below). If this build is deployed they let any visitor skip steps "
+            "(sign-in, waiting, payment) or reach states real users cannot. Show them only in development builds; "
+            f"if a control is meant for users, its label is what triggered this.\n\n{listing}",
+            page=page, highlight=first.get("selector") or None,
+            details={"controls": [d["text"] for d in debug], "elements": debug[:6]},
+            fingerprint=f"security|debug-controls|{origin}|{first['text'][:40]}",
+        )
+
+# --- language / text quality -------------------------------------------------
+async def audit_i18n(page: Page, ctx: RunContext) -> None:
+    data: dict[str, Any] = await page.evaluate(js.I18N)
+    letters = data["rtl"] + data["ltr"]
+    if letters > 40 and data["rtl"] / letters > 0.6 and data["dir"] != "rtl":
+        await ctx.add_issue(
+            "i18n", "medium", "Right-to-left text is laid out left-to-right",
+            "Most of the text on this page is in a right-to-left script, but the page direction is LTR. "
+            "Set dir=\"rtl\" on <html> so alignment, punctuation and layout mirror correctly.",
+            page=page, details=data, fingerprint=f"i18n|dir|{url_key(page.url)}",
+        )
+    if data["mojibake"]:
+        await ctx.add_issue(
+            "i18n", "medium", "Garbled characters (encoding problem)",
+            "Text that was saved or served with the wrong character encoding is visible:\n"
+            + "\n".join(f"- {m}" for m in data["mojibake"]) + "\n\nServe and store everything as UTF-8.",
+            page=page, details=data, fingerprint=f"i18n|mojibake|{url_key(page.url)}",
+        )
+    raw = data["placeholders"] + data["literals"]
+    if raw:
+        await ctx.add_issue(
+            "i18n", "medium", f"Unrendered placeholder visible to users: {raw[0][:40]}",
+            "The page shows text that looks like a template variable or a missing value:\n"
+            + "\n".join(f"- {m}" for m in raw),
+            page=page, details=data, fingerprint=f"i18n|placeholder|{url_key(page.url)}",
+        )
+
+
+# --- visual regression --------------------------------------------------------
+def image_diff_ratio(before: Image.Image, after: Image.Image) -> tuple[float, Image.Image]:
+    """Share of pixels that changed noticeably, plus a picture with the changes marked in red."""
+    before, after = before.convert("RGB"), after.convert("RGB")
+    if before.size != after.size:
+        after = after.resize(before.size)
+    mask = ImageChops.difference(before, after).convert("L").point(lambda v: 255 if v > 32 else 0)
+    changed = sum(mask.histogram()[255:])
+    ratio = changed / float(before.width * before.height)
+    marked = Image.composite(Image.new("RGB", before.size, (239, 68, 68)), after, mask)
+    return ratio, Image.blend(after, marked, 0.65)
+
+
+def accepted_marker(reference: Path) -> Path:
+    """Next to a page's reference screenshot: present once a person accepted that look."""
+    return reference.with_suffix(".accepted")
+
+
+def accept_looks(folder: Path, files: list[Path] | None = None) -> int:
+    """Mark reference screenshots as accepted (all of a project's, or the given ones)."""
+    count = 0
+    for reference in files if files is not None else sorted(folder.glob("*.png")):
+        if reference.is_file():
+            accepted_marker(reference).touch()
+            count += 1
+    return count
+
+
+async def audit_visual(page: Page, ctx: RunContext) -> None:
+    threshold = float(ctx.project_settings.get("visual_threshold", 0.03))
+    from .. import overlays
+
+    if await overlays.probe(page):
+        return  # a dialog covers the page: neither a fair baseline nor a fair comparison
+    # Signed in and signed out are different pages: never compare one with the other.
+    state = "in" if ctx.signed_in else "out"
+    digest = hashlib.sha1(f"{url_key(page.url)}|{ctx.viewport}|{state}".encode()).hexdigest()[:20]
+    base_dir = ctx.settings.home / "baselines" / ctx.project["id"]
+    base_dir.mkdir(parents=True, exist_ok=True)
+    baseline = base_dir / f"{digest}.png"
+    try:
+        current = await page.screenshot(type="png", animations="disabled", caret="hide", timeout=10000,
+                                        style=js.HIDE_OVERLAY)
+    except Exception:
+        return
+    if not baseline.exists():
+        baseline.write_bytes(current)
+        return
+    # Accepted: a person accepted this look (or the run it came from). Until then the reference is simply the
+    # previous run's screenshot, and a change is information, not a regression.
+    accepted = accepted_marker(baseline).exists()
+    ratio, marked = image_diff_ratio(Image.open(baseline), Image.open(io.BytesIO(current)))
+    if ratio <= threshold:
+        if not accepted:
+            baseline.write_bytes(current)
+        return
+    names = {}
+    for label, source in (("baseline", baseline), ("current", current), ("diff", marked)):
+        target = ctx.run_dir / f"visual-{digest}-{label}.png"
+        if isinstance(source, Path):
+            shutil.copyfile(source, target)
+        elif isinstance(source, bytes):
+            target.write_bytes(source)
+        else:
+            source.save(target)
+        names[label] = f"{ctx.run_id}/{target.name}"
+    if not accepted:
+        baseline.write_bytes(current)  # the next run compares with this one
+        await ctx.add_issue(
+            "visual", "info", f"Page differs from the previous run ({ratio:.0%} changed)",
+            "No look of this page has been accepted yet, so its screenshot is compared with the previous run's. "
+            "Accept this run (accept_baseline, or “Accept new look” in the panel) to make it the reference; later "
+            "changes are then reported as regressions.",
+            page=page, screenshot=names["diff"],
+            details={"ratio": round(ratio, 4), "baseline": names["baseline"], "current": names["current"],
+                     "diff": names["diff"], "baseline_file": str(baseline)},
+            fingerprint=f"visual|{digest}",
+        )
+        return
+    await ctx.add_issue(
+        "visual", "medium" if ratio > 0.25 else "low", f"Page looks different from the last accepted version ({ratio:.0%} changed)",
+        "The screenshot differs from the accepted reference. If the change is intended, accept the new look "
+        "in the panel to make it the reference.",
+        page=page, screenshot=names["diff"],
+        details={"ratio": round(ratio, 4), "baseline": names["baseline"], "current": names["current"],
+                 "diff": names["diff"], "baseline_file": str(baseline)},
+        fingerprint=f"visual|{digest}",
+    )
+
+
+async def vision_review(page: Page, ctx: RunContext) -> None:
+    """Full AI mode only: one cheap look at the rendered page for problems code cannot measure."""
+    if ctx.ai is None or ctx.ai.mode != "full" or not ctx.ai.vision_enabled:
+        return
+    if ctx.vision_calls >= MAX_VISION_CALLS["full"]:
+        return
+    ctx.vision_calls += 1
+    try:
+        shot = await page.screenshot(type="jpeg", quality=70, timeout=10000, style=js.HIDE_OVERLAY)
+    except Exception:
+        return
+    answer = await ctx.ai.ask_vision(
+        "page_review",
+        "You are reviewing a screenshot of a web page for visible defects only: overlapping or cut-off text, "
+        "broken layout, unreadable contrast, placeholder or lorem-ipsum content, obviously wrong images. "
+        'Ignore design taste. Answer with JSON only: {"problems": [{"title": "...", "detail": "...", '
+        '"severity": "low|medium|high"}]}. Use an empty list when the page looks fine.',
+        shot, run_id=ctx.run_id, project_id=ctx.project["id"], json_mode=True, max_tokens=1200,
+    )
+    parsed = parse_json(answer) if answer else None
+    for problem in (parsed or {}).get("problems", [])[:4] if isinstance(parsed, dict) else []:
+        if not isinstance(problem, dict) or not problem.get("title"):
+            continue
+        severity = problem.get("severity") if problem.get("severity") in ("low", "medium", "high") else "low"
+        await ctx.add_issue(
+            "visual", severity, f"Visual review: {str(problem['title'])[:120]}",
+            str(problem.get("detail", "")) + "\n\nReported by the vision model from a screenshot; verify by eye.",
+            page=page, details={"source": "vision"},
+            fingerprint=f"vision|{problem['title']}|{url_key(page.url)}|{ctx.viewport}",
+        )
+
+
+def _not_measurable(ctx: RunContext, url: str, name: str) -> str:
+    """Why ``name`` cannot be measured on this page ("" when it can). A page reached by a client-side route change
+    (a link click in a single-page app) has no load of its own: load timings would be those of the first page."""
+    if name == "perf" and ctx.nav_kind.get(url_key(url)) == "click (client-side)":
+        return ("load timings need a full page load; this page was opened by a client-side route change, so its "
+                "timings would be the first page's (they are measured where the app loads)")
+    return ""
+
+
+async def _blank(page: Page) -> bool:
+    try:
+        await page.wait_for_function(f"() => !({BLANK_JS})()", timeout=1500)
+        return False
+    except Exception:
+        try:
+            return bool(await page.evaluate(BLANK_JS))
+        except Exception:
+            return False
+
+
+Audit = Callable[[Page, RunContext], Awaitable[None]]
+AUDIT_FUNCS: dict[str, Audit] = {
+    "a11y": audit_a11y, "perf": audit_perf, "layout": audit_layout, "images": audit_images,
+    "links": audit_links, "seo": audit_seo, "security": audit_security, "i18n": audit_i18n,
+    "visual": audit_visual,
+}
+# Audits whose result depends on the viewport are repeated per viewport; the rest run once per URL.
+PER_VIEWPORT = {"a11y", "layout", "visual", "images"}
+
+
+async def audit_page(page: Page, ctx: RunContext, audits: list[str] | None = None) -> None:
+    """Run the requested audits on the current page, each at most once per URL (and viewport)."""
+    if not page.url.startswith("http"):
+        return
+    # ``[]`` means "no audits" (just visit); ``None`` means "the project's default set".
+    names = audits if audits is not None else (ctx.project_settings.get("audits") or list(AUDIT_FUNCS))
+    names = [n for n in names if ctx.wants(n)]  # an agent that asked for some checks gets exactly those
+    if not ctx.in_scope(page.url):
+        return
+    names = sorted(names, key=lambda n: n != "a11y")  # SEO skips what axe already reported
+    key = url_key(page.url)
+    if not names:
+        return
+    try:
+        content_type = await page.evaluate("() => document.contentType")
+    except Exception:
+        content_type = "text/html"
+    if not str(content_type).startswith(HTML_TYPES):
+        ctx.log(f"not auditing {page.url}: it is {content_type}, not a web page")
+        for name in names:
+            ctx.cover(page.url, name, "skipped", f"not a web page ({content_type})")
+        return
+    if await _blank(page):
+        for name in names:
+            ctx.cover(page.url, name, "skipped", "the page renders nothing (reported as an issue)")
+        # Heading, landmark or contrast findings on an empty page are noise: report the real problem once.
+        if (key, "*", "blank") not in ctx.audited:
+            ctx.audited.add((key, "*", "blank"))
+            await ctx.add_issue(
+                "layout", "high", "Page renders nothing",
+                "The page loaded but shows no content, so it was not audited. Usually its scripts failed to "
+                "load (see the network issues of this run) or threw an error while starting.",
+                page=page, fingerprint=f"blank|{_site(page.url)}",
+            )
+        return
+    for name in names:
+        func = AUDIT_FUNCS.get(name)
+        if func is None:
+            continue
+        marker = (key, ctx.viewport if name in PER_VIEWPORT else "*", name)
+        if marker in ctx.audited:
+            continue
+        ctx.audited.add(marker)
+        await ctx.checkpoint()
+        label = f"{name}@{ctx.viewport}" if name in PER_VIEWPORT else name
+        why_not = _not_measurable(ctx, page.url, name)
+        if why_not:
+            ctx.cover(page.url, label, "skipped", why_not)
+            continue
+        try:
+            selector = ctx.scope.get("selector")
+            if name == "a11y" and selector:
+                await audit_a11y(page, ctx, scope=selector, where=selector)
+            else:
+                await func(page, ctx)
+            ctx.cover(page.url, label if not selector or name == "a11y" else f"{label} (whole page)")
+        except Exception as exc:  # one failing audit must not stop the others
+            if "RunCancelled" in type(exc).__name__:
+                raise
+            reason = str(exc).splitlines()[0][:160]
+            ctx.cover(page.url, label, "skipped", f"the check failed: {reason}")
+            ctx.log(f"audit {name} skipped on {page.url}: {reason}", "warning")
+    marker = (key, ctx.viewport, "vision")
+    if names and marker not in ctx.audited:
+        ctx.audited.add(marker)
+        try:
+            await vision_review(page, ctx)
+        except Exception:
+            pass

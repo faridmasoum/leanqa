@@ -1,0 +1,470 @@
+"""Passive checks: console errors, uncaught exceptions and failing network requests.
+
+Browser events arrive synchronously, so findings are buffered and turned into issues by ``flush``,
+which the runner awaits after every step.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit
+
+from playwright.async_api import ConsoleMessage, Page, Request, Response
+
+from ..context import RunContext, url_key
+
+NOISE = ("favicon.ico",)
+UNREACHABLE = ("ERR_CONNECTION_REFUSED", "ERR_NAME_NOT_RESOLVED", "ERR_ADDRESS_UNREACHABLE", "ERR_CONNECTION_RESET",
+               "NS_ERROR_CONNECTION_REFUSED", "Could not connect")
+SIGNED_OUT = re.compile(r"unauthenticated|unauthori[sz]ed|not authenticated|\b401\b|token (is )?(missing|expired)", re.I)
+DOC_TYPES = {"document", "script", "stylesheet", "xhr", "fetch"}
+
+
+@dataclass
+class Finding:
+    kind: str
+    severity: str
+    title: str
+    description: str
+    url: str
+    details: dict[str, Any] = field(default_factory=dict)
+    fingerprint: str | None = None
+    rule: str | None = None
+
+
+class PageMonitor:
+    def __init__(self, page: Page, ctx: RunContext):
+        self.page = page
+        self.ctx = ctx
+        self.pending: list[Finding] = []
+        self.muted = False
+        self.requests: list[tuple[str, str]] = []  # (method, url) of non-GET requests, for form checks
+        self.page_errors = 0
+        self.app_errors: list[str] = []  # uncaught exceptions from the code under test (not third-party scripts)
+        self.server_errors = 0
+        self.client_errors = 0  # non-GET requests the server refused (4xx), e.g. a form it rejected
+        self.denied: dict[str, list[str]] = {}  # origin -> API endpoints refused while signed in
+        self.quiet_origins: set[str] = set()  # redirect targets already reported by the crawler
+        # What became of each submission (a non-GET request, followed through its redirects): the form checks judge
+        # "accepted" from this, not from the page alone.
+        self.submissions: list[dict[str, Any]] = []
+        self.rate_limits: dict[str, dict[str, float]] = {}  # "POST /path" -> {"limit", "remaining", "at"}
+        self._tasks: set[asyncio.Future[Any]] = set()
+        self._handlers = {
+            "console": self._on_console, "pageerror": self._on_page_error, "response": self._on_response,
+            "requestfailed": self._on_request_failed, "request": self._on_request, "crash": self._on_crash,
+        }
+        for event, handler in self._handlers.items():
+            page.on(event, handler)  # type: ignore[call-overload]
+
+    def detach(self) -> None:
+        """Stop listening: the tab is reused by the next scenario, which brings its own monitor."""
+        for event, handler in self._handlers.items():
+            try:
+                self.page.remove_listener(event, handler)
+            except Exception:
+                pass
+
+    def _add(self, finding: Finding) -> None:
+        source = str(finding.details.get("source") or finding.details.get("resource") or "")
+        if source and self.ctx.third_party(source):
+            # Another plugin's, a tracker's or a CDN's problem: grouped per source, kept out of the default report
+            # and of the pass/fail decision.
+            root = source_root(source)
+            finding.details["third_party"] = True
+            finding.details["source_root"] = root
+            finding.rule = f"third-party:{finding.kind}:{root}"
+        if self.ctx.action:
+            finding.details.setdefault("after_action", self.ctx.action)
+            if not finding.description.endswith(self.ctx.action):
+                finding.description += f"\n\nIt happened after clicking {self.ctx.action}."
+        self.pending.append(finding)
+
+    # --- event handlers ---------------------------------------------------
+    def _on_request(self, request: Request) -> None:
+        if request.resource_type in ("document", "xhr", "fetch"):
+            self.ctx.recent_requests.append(f"{request.method} {request.url}")
+        if request.method != "GET":
+            self.requests.append((request.method, request.url))
+
+    def _on_console(self, message: ConsoleMessage) -> None:
+        if self.muted or message.type != "error":
+            return
+        text = message.text.strip()
+        if not text or text.startswith("Failed to load resource"):  # reported through the network check
+            return
+        location = message.location or {}
+        if not self.ctx.signed_in and SIGNED_OUT.search(text):
+            # The app logs that the visitor is not signed in: the same as an API answering 401 before signing in.
+            origin = _origin(self.page.url)
+            self._add(Finding(
+                "console", "info", f"The app logs errors for visitors who are not signed in ({origin})",
+                "Before signing in, the page wrote an error to the console because the visitor is not "
+                f"authenticated. Expected for protected data; consider handling it quietly.\n\nFirst: {text[:400]}",
+                self.page.url, {"source": location.get("url", "")}, fingerprint=f"console-signed-out|{origin}",
+            ))
+            return
+        self._add(Finding(
+            "console", "medium", f"Console error: {text[:140]}", text, self.page.url,
+            {"source": location.get("url", ""), "line": location.get("lineNumber")},
+            fingerprint=f"console|{text[:200]}",
+        ))
+
+    def _on_page_error(self, error: Exception) -> None:
+        self.page_errors += 1
+        if self.muted:
+            return
+        text = str(error)
+        stack = str(getattr(error, "stack", "") or "")
+        first = text.splitlines()[0] if text else "Unknown error"
+        source = script_of(stack)
+        if not self.ctx.third_party(source):
+            self.app_errors.append(first[:300])
+        self._add(Finding(
+            "console", "high", f"Uncaught JavaScript exception: {first[:140]}",
+            f"The page threw an exception that nothing caught.\n\n{(stack or text)[:2500]}", self.page.url,
+            {"source": source} if source else {}, fingerprint=f"pageerror|{first[:200]}",
+        ))
+
+    def _on_response(self, response: Response) -> None:
+        request = response.request
+        status = response.status
+        if request.resource_type == "document" and request.frame == self.page.main_frame:
+            try:
+                self.ctx.main_headers[response.url] = {k.lower(): v for k, v in response.headers.items()}
+            except Exception:
+                pass
+        if status >= 500:
+            self.server_errors += 1
+        elif status >= 400 and request.method != "GET":
+            self.client_errors += 1
+        self._track_submission(request, response, status)
+        try:
+            from .api import ApiChecks
+
+            task = ApiChecks.of(self.ctx).observe(self, request, response)
+        except Exception:
+            task = None
+        if task is not None:
+            self._tasks.add(task)
+            task.add_done_callback(lambda t: (self._tasks.discard(t), t.exception() if not t.cancelled() else None))
+        if status < 400 and self.ctx.signed_in and request.resource_type in ("xhr", "fetch"):
+            self.ctx.api_ok_sections.add(_section(self.page.url))
+            if "authorization" in request.headers:
+                self.ctx.api_bearer = True  # the app sends its session as a token header
+        if status < 400 or any(noise in response.url for noise in NOISE):
+            return
+        rtype = request.resource_type
+        retry_after = None
+        try:
+            retry_after = response.headers.get("retry-after")
+        except Exception:
+            pass
+        if status == 429 or (status == 503 and retry_after):
+            # Too many requests: the test is going too fast. Not a defect of the page; slow down instead.
+            try:
+                answered = dict(response.headers)
+            except Exception:
+                answered = {}
+            self.ctx.throttled(response.url, status, retry_after, answered)
+            if retry_after:
+                self._long_wait(retry_after, response.url)
+            elif rtype in ("xhr", "fetch"):
+                task = asyncio.ensure_future(self._retry_from_body(response))
+                task.add_done_callback(lambda t: t.exception())
+            return
+        if self.muted:
+            return
+        if self.ctx.testing_form and status in (400, 409, 422) and request.method != "GET":
+            return  # the app rejected values LeanQA submitted on purpose: the form checks judge the answer
+        if status >= 500:
+            severity = "high"
+            title = f"Server error {status} on {request.method} {_short(response.url)}"
+        elif rtype == "image":
+            self._add(Finding(
+                "image", "medium", f"Broken image ({status}): {_short(response.url)}",
+                f"The image request returned HTTP {status}.", self.page.url,
+                {"resource": response.url, "status": status}, fingerprint=f"image|{response.url}",
+            ))
+            return
+        elif status in (401, 403) and rtype in ("xhr", "fetch") and not self.ctx.signed_in:
+            # Expected for a visitor who is not signed in: one finding for the whole API, not one per endpoint.
+            origin = _origin(response.url)
+            self._add(Finding(
+                "network", "info", f"API requests are refused without signing in ({origin})",
+                f"Pages call the API before anyone has signed in and get HTTP {status}. This is expected for "
+                "protected data; if these pages should not call it at all for visitors, check them.\n\n"
+                f"First refused request: {request.method} {response.url}",
+                self.page.url, {"resource": response.url, "status": status, "method": request.method},
+                fingerprint=f"denied|{origin}",
+            ))
+            return
+        elif (status in (401, 403) and rtype in ("xhr", "fetch") and self.ctx.api_ok_sections
+              and (_section(self.page.url) not in self.ctx.api_ok_sections
+                   or (self.ctx.api_bearer and "authorization" not in request.headers))):
+            # The session works elsewhere (another part of the site), but this section never accepted it, or does not
+            # even send it: a separate area with its own sign-in or role (an admin or partner panel), not a session
+            # that failed.
+            section = _section(self.page.url)
+            self._add(Finding(
+                "network", "info", f"The signed-in account cannot use /{section}",
+                f"API calls made from the other parts of the site work with the session, but /{section} answers "
+                f"HTTP {status} (first: {request.method} {response.url.split('?')[0]}). It is probably a separate "
+                "area with its own sign-in or role; its pages were tested without their data. To test it, add an "
+                "account for it in the project's settings.",
+                self.page.url, {"resource": response.url, "status": status, "method": request.method},
+                fingerprint=f"denied-section|{_origin(response.url)}|{section}",
+            ))
+            return
+        elif status in (401, 403) and rtype in ("xhr", "fetch") and not (
+                status == 403 and _section(self.page.url) in self.ctx.api_ok_sections):
+            # (A 403 where the session already works is one resource this account may not use: reported below,
+            # per endpoint, not as a refused session.)
+            # Signed in, yet the API refuses: almost always one cause (the session is not sent or not accepted),
+            # so one finding for the API with the endpoints listed, not one issue per endpoint.
+            origin = _origin(response.url)
+            endpoint = f"{request.method} {response.url.split('?')[0]}"
+            self.denied.setdefault(origin, [])
+            if endpoint not in self.denied[origin]:
+                self.denied[origin].append(endpoint)
+            listing = "\n".join(f"- {e}" for e in self.denied[origin][:40])
+            self._add(Finding(
+                "network", "medium", f"The API refuses the signed-in session ({origin})",
+                f"LeanQA signed in, but requests to the API still get HTTP {status}. Usually the session token is "
+                "not sent, has expired, or belongs to an account without access. Pages that depend on this data "
+                f"were tested without it.\n\nRefused endpoints:\n{listing}",
+                self.page.url, {"resource": response.url, "status": status, "endpoints": self.denied[origin]},
+                fingerprint=f"denied-signed|{origin}",
+            ))
+            self.ctx.notice(
+                "api-refuses-session", "Signed in, but the API still refuses the requests",
+                f"After signing in, {origin} answers HTTP {status} (first: {endpoint}). Either the sign-in did not "
+                "really succeed or the session is not accepted, so pages were tested without their data. Check "
+                "the sign-in details in the project's settings, or add sign-in steps.",
+                url=self.page.url,
+            )
+            return
+        elif status in (401, 403):
+            severity, title = "low", f"Request denied ({status}): {request.method} {_short(response.url)}"
+        elif rtype in DOC_TYPES or rtype in ("font", "media"):
+            severity, title = "medium", f"Request failed ({status}): {request.method} {_short(response.url)}"
+        else:
+            severity, title = "low", f"Request failed ({status}): {request.method} {_short(response.url)}"
+        main_document = rtype == "document" and request.frame == self.page.main_frame
+        fingerprint = f"network|{request.method}|{status}|{response.url.split('?')[0]}"
+        if main_document and status < 500:
+            fingerprint = f"link|{url_key(response.url)}"  # same finding as the broken-link check
+        self._add(Finding(
+            "network", severity, title,
+            f"{request.method} {response.url} returned HTTP {status} ({rtype}).",
+            response.url if main_document else self.page.url,
+            {"resource": response.url, "status": status, "method": request.method, "resource_type": rtype},
+            fingerprint=fingerprint,
+        ))
+
+    async def _retry_from_body(self, response: Response) -> None:
+        """Many APIs say how long to wait in the JSON body (``retry_after``) rather than in a header."""
+        try:
+            data = await response.json()
+        except Exception:
+            return
+        found = _find_retry(data)
+        if found is not None:
+            self._long_wait(str(found), response.url)
+
+    def _long_wait(self, value: str, url: str) -> None:
+        try:
+            seconds = float(value)
+        except ValueError:
+            return
+        if seconds > self.ctx.throttle_wait_s:
+            self.ctx.throttle_wait_s = seconds
+            self.ctx.throttle_url = url
+
+    def _on_request_failed(self, request: Request) -> None:
+        if self.muted:
+            return
+        reason = request.failure or ""
+        if "ERR_ABORTED" in reason or "NS_BINDING_ABORTED" in reason:  # navigation cancelled the request
+            return
+        if self.ctx.guard is not None and self.ctx.guard.is_blocked_failure(request.url, reason):
+            return  # stopped on purpose (outside the machine): listed in the report, not a defect
+        if any(noise in request.url for noise in NOISE) or request.url.startswith(("data:", "blob:", "chrome-extension:")):
+            return
+        rtype = request.resource_type
+        first = request
+        while first.redirected_from is not None:
+            first = first.redirected_from
+        if any(code in reason for code in UNREACHABLE) and first is not request \
+                and _origin(first.url) != _origin(request.url) and self.ctx.same_origin(first.url):
+            # The app's own address redirected somewhere that does not answer (often a web server that drops the
+            # port, e.g. nginx adding a trailing slash): the redirect is the defect, not a server that is down.
+            self._add(Finding(
+                "network", "medium", f"A redirect leads to an address that does not answer: {_short(first.url)}",
+                f"{first.url} redirects to {request.url}, where nothing answers ({reason}). The redirect probably "
+                "uses the wrong host or drops the port (for nginx: `absolute_redirect off;` or "
+                "`port_in_redirect on;` behind a proxy). Visitors who open the first address get an error page.",
+                first.url, {"resource": first.url, "redirect_to": request.url, "reason": reason, "resource_type": rtype},
+                fingerprint=f"badredirect|{first.url.split('?')[0]}",
+            ))
+            return
+        if any(code in reason for code in UNREACHABLE) and _origin(request.url) in self.quiet_origins:
+            return  # already reported as a redirect of the app's own address
+        if any(code in reason for code in UNREACHABLE):
+            # A whole server is down (e.g. Vite's dev server): one finding for the server, not one per file.
+            origin = _origin(request.url)
+            critical = rtype in ("script", "stylesheet")
+            self._add(Finding(
+                "network", "high" if critical else "medium", f"Server not reachable: {origin}",
+                f"Requests to {origin} fail with {reason}. Nothing answers there"
+                + (", so the page's scripts or styles never load and it cannot render." if critical else ".")
+                + f"\n\nFirst failed request: {request.method} {request.url}",
+                self.page.url, {"resource": request.url, "reason": reason, "resource_type": rtype, "origin": origin},
+                fingerprint=f"netdown|{origin}",
+            ))
+            return
+        self._add(Finding(
+            "network", "medium", f"Request could not complete: {_short(request.url)}",
+            f"{request.method} {request.url} failed: {reason or 'unknown reason'}.", self.page.url,
+            {"resource": request.url, "reason": reason, "resource_type": rtype},
+            fingerprint=f"netfail|{request.url.split('?')[0]}",
+        ))
+
+    def _on_crash(self, _page: Page) -> None:
+        self._add(Finding("console", "critical", "The page crashed", "The browser tab crashed.", self.page.url))
+
+    # --- API --------------------------------------------------------------
+    def mark(self) -> tuple[int, int, int, int, int]:
+        """A snapshot used to see what happened during a block of actions."""
+        return len(self.requests), self.page_errors, self.server_errors, self.client_errors, len(self.submissions)
+
+    def since(self, mark: tuple[int, ...]) -> dict[str, Any]:
+        submissions = self.submissions[mark[4]:] if len(mark) > 4 else []
+        return {
+            "requests": self.requests[mark[0]:],
+            "page_errors": self.page_errors - mark[1],
+            "server_errors": self.server_errors - mark[2],
+            "client_errors": self.client_errors - (mark[3] if len(mark) > 3 else 0),
+            "submissions": submissions,
+            # The app said "too many requests": nothing can be concluded about the values sent.
+            "throttled": any(s["status"] == 429 or (s["status"] == 503 and s.get("retry_after")) for s in submissions),
+            # The server refused what was sent: an error status, or validation errors in an Inertia answer.
+            "refused": any(400 <= s["status"] != 429 or s.get("errors") for s in submissions),
+        }
+
+    async def settle(self, timeout: float = 3.0) -> None:
+        """Wait for answers still being read (an Inertia response's validation errors)."""
+        pending = [t for t in self._tasks if not t.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
+
+    def _track_submission(self, request: Request, response: Response, status: int) -> None:
+        first = request
+        while first.redirected_from is not None:
+            first = first.redirected_from
+        if first.method == "GET" or request.resource_type not in ("document", "xhr", "fetch"):
+            return
+        try:
+            headers = {k.lower(): v for k, v in response.headers.items()}
+        except Exception:
+            headers = {}
+        endpoint = f"{first.method} {first.url.split('?')[0]}"
+        entry: dict[str, Any] = {"endpoint": endpoint, "status": status, "url": response.url}
+        if headers.get("retry-after"):
+            entry["retry_after"] = headers["retry-after"]
+        if 300 <= status < 400:
+            entry["location"] = headers.get("location", "")
+        if "x-ratelimit-remaining" in headers or "x-ratelimit-limit" in headers:
+            import time
+
+            try:
+                self.rate_limits[endpoint] = {"limit": float(headers.get("x-ratelimit-limit") or 0),
+                                              "remaining": float(headers.get("x-ratelimit-remaining") or 0),
+                                              "at": time.time()}
+            except ValueError:
+                pass
+        self.submissions.append(entry)
+        if status < 300 and (headers.get("x-inertia") or "json" in headers.get("content-type", "")):
+            task = asyncio.ensure_future(self._validation_errors(response, entry))
+            self._tasks.add(task)
+            task.add_done_callback(lambda t: (self._tasks.discard(t), t.exception() if not t.cancelled() else None))
+
+    async def _validation_errors(self, response: Response, entry: dict[str, Any]) -> None:
+        """Server-side validation errors in the answer: Inertia's ``props.errors`` or a 2xx JSON ``errors``."""
+        try:
+            data = await response.json()
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        props = data.get("props") if isinstance(data.get("props"), dict) else {}
+        errors = props.get("errors") if props else data.get("errors")
+        if isinstance(errors, dict):
+            bags = [v for v in errors.values() if isinstance(v, dict)]  # named error bags
+            flat = {k: v for k, v in errors.items() if not isinstance(v, dict)}
+            for bag in bags:
+                flat.update(bag)
+            if flat:
+                entry["errors"] = {str(k): str(v)[:200] for k, v in list(flat.items())[:10]}
+
+    async def flush(self) -> int:
+        await self.settle()  # API answers still being read add their findings first
+        findings, self.pending = self.pending, []
+        added = 0
+        for finding in findings:
+            issue = await self.ctx.add_issue(
+                finding.kind, finding.severity, finding.title, finding.description,
+                url=finding.url, page=self.page, details=finding.details, fingerprint=finding.fingerprint,
+                rule=finding.rule,
+            )
+            added += issue is not None
+        return added
+
+
+STACK_URL = re.compile(r"(https?://[^\s)\"']+?)(?::\d+){0,2}(?=[\s)\"']|$)")
+
+
+def script_of(stack: str) -> str:
+    """The address of the first script in a JavaScript stack trace (where the error was thrown)."""
+    match = STACK_URL.search(stack or "")
+    return match.group(1) if match else ""
+
+
+def source_root(url: str) -> str:
+    """What a third-party finding is grouped by: a WordPress plugin or theme folder, else the host."""
+    parts = urlsplit(url)
+    match = re.match(r"(/wp-content/(?:plugins|themes|mu-plugins)/[^/]+)", parts.path)
+    return f"{parts.netloc}{match.group(1)}" if match else parts.netloc
+
+
+def _find_retry(data: Any, depth: int = 0) -> Any:
+    """``retry_after`` (or ``retryAfter``) anywhere in a small JSON answer."""
+    if depth > 3:
+        return None
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key.lower().replace("_", "") in ("retryafter", "retryafterseconds") and isinstance(value, (int, float, str)):
+                return value
+        for value in data.values():
+            found = _find_retry(value, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _section(url: str) -> str:
+    """The part of the site a page belongs to: the first segment of its path (``pwa``, ``admin``...)."""
+    parts = [p for p in urlsplit(url).path.split("/") if p]
+    return parts[0] if len(parts) > 1 else ""
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _short(url: str, limit: int = 90) -> str:
+    return url if len(url) <= limit else url[: limit - 1] + "…"

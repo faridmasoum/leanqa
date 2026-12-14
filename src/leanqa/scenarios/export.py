@@ -1,0 +1,114 @@
+"""Export a scenario as a plain pytest + Playwright test, so teams are never locked in to LeanQA."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from .model import VIEWPORTS, Scenario, Step, Target
+
+SMART = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "not_found", "slow_network", "nav_resilience", "ask_vision",
+         "ask_agent"}
+
+
+def _locator(target: Target) -> str:
+    exact = ", exact=True" if target.exact else ""
+    if target.testid:
+        code = f"page.get_by_test_id({target.testid!r})"
+    elif target.role:
+        name = f", name={target.name!r}{exact}" if target.name else ""
+        code = f"page.get_by_role({target.role!r}{name})"
+    elif target.label or target.name:
+        code = f"page.get_by_label({(target.label or target.name)!r}{exact})"
+    elif target.placeholder:
+        code = f"page.get_by_placeholder({target.placeholder!r}{exact})"
+    elif target.text:
+        code = f"page.get_by_text({target.text!r}{exact})"
+    elif target.alt:
+        code = f"page.get_by_alt_text({target.alt!r}{exact})"
+    elif target.title:
+        code = f"page.get_by_title({target.title!r}{exact})"
+    elif target.css:
+        code = f"page.locator({target.css!r})"
+    else:
+        code = f"page.locator({'xpath=' + (target.xpath or '')!r})"
+    return f"{code}.nth({target.nth})" if target.nth is not None else f"{code}.first"
+
+
+def _pattern(value: Any) -> str:
+    text = str(value)
+    if text.startswith("re:"):
+        return f"re.compile({text[3:]!r})"
+    return f"re.compile({re.escape(text)!r}, re.I)"
+
+
+def _line(step: Step) -> str:
+    action, value = step.action, step.value
+    loc = _locator(step.target) if step.target else ""
+    match action:
+        case "goto":
+            return f"page.goto(BASE_URL + {('/' + str(value or '/').lstrip('/'))!r})"
+        case "click" | "dblclick" | "hover" | "check" | "uncheck":
+            return f"{loc}.{action}()"
+        case "fill":
+            return f"{loc}.fill({str('' if value is None else value)!r})"
+        case "select":
+            return f"{loc}.select_option(label={str(value)!r})"
+        case "upload":
+            return f"{loc}.set_input_files({str(value)!r})"
+        case "press":
+            return f"page.keyboard.press({str(value)!r})"
+        case "wait":
+            return f"page.wait_for_timeout({int(float(value or 500))})"
+        case "wait_for" | "expect_visible":
+            return f"expect({loc}).to_be_visible()"
+        case "expect_hidden":
+            return f"expect({loc}).to_be_hidden()"
+        case "back":
+            return "page.go_back()"
+        case "forward":
+            return "page.go_forward()"
+        case "reload":
+            return "page.reload()"
+        case "viewport":
+            size = VIEWPORTS.get(str(value), VIEWPORTS["desktop"])
+            return f"page.set_viewport_size({size!r})"
+        case "screenshot":
+            return f"page.screenshot(path={str(value or 'screenshot') + '.png'!r})"
+        case "expect_text":
+            return f"expect(page.get_by_text({str(value)!r}).first).to_be_visible()"
+        case "expect_no_text":
+            return f"expect(page.get_by_text({str(value)!r})).to_have_count(0)"
+        case "expect_url":
+            return f"expect(page).to_have_url({_pattern(value)})"
+        case "expect_title":
+            return f"expect(page).to_have_title({_pattern(value)})"
+        case "expect_value":
+            return f"expect({loc}).to_have_value({str(value)!r})"
+        case "expect_count":
+            return f"expect({loc.removesuffix('.first')}).to_have_count({int(value)})"
+    return f"# LeanQA smart step with no Playwright equivalent: {step.label()}"
+
+
+def to_pytest(scenarios: list[Scenario], base_url: str) -> str:
+    """One test function per scenario. Smart steps (crawl, audits, ...) are kept as comments."""
+    lines = [
+        '"""Exported from LeanQA. Run with: pip install pytest-playwright && pytest"""',
+        "import re", "", "from playwright.sync_api import Page, expect", "",
+        f"BASE_URL = {base_url.rstrip('/')!r}", "",
+    ]
+    used: set[str] = set()
+    for scenario in scenarios:
+        name = re.sub(r"\W+", "_", scenario.name, flags=re.ASCII).strip("_").lower() or "scenario"
+        name = name if name[0].isalpha() else f"s_{name}"
+        while name in used:
+            name += "_2"
+        used.add(name)
+        lines += ["", f"def test_{name}(page: Page) -> None:", f"    # {scenario.name}"]
+        if scenario.viewport != "desktop":
+            lines.append(f"    page.set_viewport_size({VIEWPORTS[scenario.viewport]!r})")
+        body = [_line(step) for step in scenario.steps]
+        if all(line.startswith("#") for line in body):
+            body.append("pass")
+        lines += [f"    {line}" for line in body]
+    return "\n".join(lines) + "\n"

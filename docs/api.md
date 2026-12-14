@@ -1,0 +1,155 @@
+# LeanQA HTTP API
+
+Everything the web panel does goes through this API, served on the panel port (default `http://127.0.0.1:7878`).
+Interactive reference: `/api/docs`. All bodies are JSON. Errors are `{"detail": "message"}` with status 400/403/404.
+
+The server only accepts requests whose `Host` is local (or listed in `LEANQA_ALLOWED_HOSTS`) and refuses
+state-changing requests from other websites, because it is able to start processes on your machine.
+
+## Objects
+
+**Project** `{id, name, path, base_url, start_command, settings, analysis, created_at}`
+- `settings` (all optional): `audits: string[]`, `auto_audit: bool` (default true), `locale`, `timezone`,
+  `setup_steps` (YAML list of steps run before every scenario, e.g. a login), `allow_destructive: bool`,
+  `check_external_links: bool`, `visual_threshold: number` (default 0.03), `keep_app_running: bool`,
+  `start_timeout_s: number` (default 120).
+- `analysis`: `{languages: {name: fileCount}, frameworks: string[], test_frameworks: string[],
+  start: [{command, port, base_url, source}], files, routes: [{path, method, file, framework}],
+  tests: {e2e_files: string[], other_files: number, names: string[], scenarios: [...]},
+  outline: {available, files, symbols: [{name, kind, file}]}, sitemap: [{url, title, status, forms, depth}]}`.
+- In `GET /api/projects` (list) `analysis` is slimmed to `{languages, frameworks, test_frameworks, routes: number,
+  pages: number}` and each project also has `last_run: {id, status, summary, created_at} | null` and `scenario_count`.
+- `GET /api/projects/{id}` adds `reachable: bool` (does anything answer at `base_url` right now).
+
+**Scenario** `{id, project_id, name, source, enabled, yaml, origin, created_at}`;
+`source` is `project-test | smart | ai | agent | manual`.
+
+**Run** `{id, project_id, status, options, summary, error, created_at, started_at, finished_at}`
+- `status`: `queued | starting | running | waiting_permission | waiting_agent | passed | failed | cancelled | error`.
+- `summary` (when finished): `{status, scenarios: {total, passed, failed}, issues: {total, by_severity, by_kind},
+  pages, duration_ms, ai: {calls, cached, cost_usd, tokens_in, tokens_out}}`.
+- `options.scenarios`: names of the scenarios in the run.
+- `GET /api/runs/{id}` adds `results`, `issues`, `questions` (pending), `permissions` (pending), `project: {id, name, base_url}`,
+  `progress: {percent, phase, scenario, scenario_index, scenario_total, step_index, step_total, elapsed_s, eta_s}`.
+- `GET /api/runs` rows add `project_name`.
+
+**Result** `{id, run_id, scenario_id, name, source, status, duration_ms, steps, error}`;
+`steps[]`: `{index, label, status, duration_ms, error, note, screenshot?}`, status `passed | healed | failed | skipped`.
+
+**Issue** `{id, run_id, project_id, scenario, severity, kind, title, description, url, screenshot, details,
+fingerprint, rule, stable, status, created_at}`. `rule` groups issues of the same kind (one report
+line per rule); `stable` is the key the baseline compares across runs. `details.roles` lists the roles
+that found it.
+- `severity`: `critical | high | medium | low | info`.
+- `kind`: `console | network | a11y | layout | image | link | form | security | seo | perf | i18n | visual |
+  assertion | locator`.
+- `screenshot` is a path relative to `/artifacts/` (may be empty). Show it with `<img src="/artifacts/{screenshot}">`.
+- `details.viewport` is always present; `details.occurrences` counts repeats. Visual issues have
+  `details.baseline`, `details.current`, `details.diff` (artifact paths) and `details.ratio`.
+- `status`: `open | ignored | fixed`.
+
+**Permission** `{id, project_id, run_id, kind, detail, status, remember, created_at}`;
+`kind`: `run_command | submit_forms`; `status`: `pending | allowed | denied`. The list adds `project_name`.
+
+**Question** `{id, run_id, project_id, purpose, question, status, answer, created_at}`; `status`: `pending | answered | expired`.
+
+**Model** `{id, name, kind, base_url, api_key (masked), model, price_in, price_out, enabled, source}`;
+`kind`: `text | vision | both`; prices are USD per 1M tokens; `source`: `env | panel` (env models are read-only).
+
+## Endpoints
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/health` | | `{ok, version}` |
+| GET | `/api/meta` | | `{version, panel_url, mcp_url, actions, audits, viewports, dsl_reference, agent_guide, text_ai, vision_ai, in_docker}` |
+| GET | `/api/settings` | | all settings (keys masked) |
+| PUT | `/api/settings` | any of `ai_mode, ai_budget_usd, headless, extension, max_parallel, agent_help, step_timeout_ms, trace, record_video` | settings |
+| GET | `/api/models` | | Model[] cheapest first |
+| POST | `/api/models` | `{name, kind, base_url, api_key, model, price_in, price_out, enabled}` | Model |
+| PATCH | `/api/models/{id}` | partial model (empty `api_key` keeps the stored key) | Model[] |
+| DELETE | `/api/models/{id}` | | `{ok}` |
+| POST | `/api/models/{id}/test` | | `{ok, reply?}` or `{ok: false, error}` |
+| GET | `/api/fs?path=` | | `{path, parent, folders: [{name, path}], looks_like_project}` |
+| GET | `/api/projects` | | Project[] |
+| POST | `/api/projects` | `{path?, base_url?, name?, start_command?, settings?}` (path or base_url required) | Project |
+| GET | `/api/projects/{id}` | | Project |
+| PATCH | `/api/projects/{id}` | `{name?, base_url?, start_command?, settings?}` | Project |
+| DELETE | `/api/projects/{id}` | | `{ok}` |
+| POST | `/api/projects/{id}/analyze` | | Project (re-reads the folder, keeps custom scenarios) |
+| GET | `/api/projects/{id}/scenarios` | | Scenario[] |
+| POST | `/api/projects/{id}/scenarios` | `{yaml, enabled?}` | Scenario |
+| POST | `/api/projects/{id}/scenarios/suggest` | `{goal?}` | Scenario[] (needs a text model; 400 otherwise) |
+| GET | `/api/projects/{id}/export.py` | | plain text: the scenarios as a pytest + Playwright file |
+| POST | `/api/scenarios/validate` | `{yaml}` | `{ok, name, steps: string[]}` or `{ok: false, error}` |
+| PATCH | `/api/scenarios/{id}` | `{yaml?, enabled?}` | Scenario |
+| DELETE | `/api/scenarios/{id}` | | `{ok}` |
+| POST | `/api/projects/{id}/runs` | `{scenario_ids?, ai_mode?, headless?, auto_approve?}` | Run |
+| GET | `/api/runs?project_id=&limit=` | | Run[] newest first |
+| GET | `/api/runs/{id}` | | Run with results and issues |
+| GET | `/api/runs/{id}/events` | | Event[] (history, for reconnecting) |
+| POST | `/api/runs/{id}/cancel` | `{by?}` (`bar`, `panel`, `agent`) | `{ok}` |
+| POST | `/api/runs/{id}/pause` | `{by?, reason?}` | `{ok, pause}`: the run holds at its next checkpoint (status `paused`) |
+| POST | `/api/runs/{id}/resume` | `{by?}` | `{ok}` |
+| POST | `/api/runs/{id}/hide-bar` | `{by?}` | `{ok}`: the person hid the test bar; turns `show_bar` off and is reported to the agent |
+| DELETE | `/api/runs/{id}` | | `{ok}` |
+| GET | `/api/runs/{id}/report.html` \| `.xml` \| `.json` | | file |
+| POST | `/api/runs/{id}/baseline` | `{issue_ids?}` | `{accepted}` (later runs report only new issues) |
+| POST | `/api/runs/{id}/setup` | `{start_app?, submit_forms?, signin?}` | answers the run's `run_setup` permission |
+| GET | `/api/issues?project_id=&run_id=&severity=&kind=&status=` | | Issue[] (without `run_id`: each project's latest finished run) |
+| PATCH | `/api/issues/{id}` | `{status: open\|ignored\|fixed}` | Issue |
+| POST | `/api/issues/{id}/accept-baseline` | | `{ok}` (visual issues: accept the new look) |
+| GET | `/api/permissions?status=pending` | | Permission[] |
+| POST | `/api/permissions/{id}` | `{allow, remember}` | Permission |
+| DELETE | `/api/permissions/{id}` | | `{ok}` (forget a remembered decision) |
+| GET | `/api/questions?status=pending` | | Question[] |
+| POST | `/api/questions/{id}` | `{answer}` | Question |
+| GET | `/api/analytics?project_id=` | | see below |
+| POST | `/api/agent/test` | `{url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?}` | plain text report |
+| GET | `/api/agent/runs/{id}?wait_seconds=` | | plain text report |
+| POST | `/api/agent/connect` | `{project_path?, url?, capabilities?, context?, agent_name?}` | plain text |
+| POST | `/api/agent/projects/{id}/context` | `{base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?}` | plain text |
+| POST | `/api/agent/requests/{id}` | `{answer?, decline?}` | plain text |
+| GET | `/api/runs/{id}/progress` | | `{status, state, percent, eta_s, ...}` |
+| GET | `/llms.txt` | | plain text guide for agents |
+| POST | `/mcp` | MCP streamable HTTP | |
+| GET | `/artifacts/{path}` | | screenshot / trace file |
+
+**Analytics** `{runs: {total, passed, failed, pass_rate}, trend: [{run_id, at, status, issues, by_severity,
+duration_ms, ai_cost_usd}] (oldest first), open_issues: {total, by_severity, by_kind, worst_pages: [[path, count]]},
+flaky: [{name, runs, failed}], ai: {by_model: [{tier, model, calls, cached, cost, tokens_in, tokens_out}],
+total_cost_usd, calls, cached}}`. `tier` is `text | vision | agent`.
+
+## Live events: `WS /ws`
+
+One JSON object per message, for all runs. Every event has `type`, `run_id` and `ts`.
+
+| type | fields |
+|---|---|
+| `run.status` | `project_id, status, summary?, error?` |
+| `log` | `level (info\|warning\|error), message` |
+| `scenario.start` | `name, index, total, source, steps: string[]` |
+| `step` | `scenario, index, total, label, status (running\|passed\|healed\|failed\|skipped), duration_ms, error, note, screenshot?` |
+| `scenario.end` | `name, status, index, total, duration_ms, error, trace` |
+| `issue` | `issue: Issue` |
+| `page` | `url, index, queued` (crawl progress) |
+| `screen` | `action: "attach"` (a new page is being tested) |
+| `artifact` | `kind, path, name` |
+| `permission.request` | `project_id, permission: Permission` |
+| `permission.answered` | `permission_id, allowed` |
+| `question` | `project_id, question: Question` |
+| `question.answered` | `question_id, status (answered\|expired)` |
+
+## Live browser view: `WS /ws/runs/{run_id}/screen`
+
+Binary messages, each one a JPEG frame of the page under test (max 1280x900). Frames arrive only when the
+picture changes. The socket closes when the run ends. Works headless and inside Docker.
+
+## Messages from the engine to the browser extension
+
+The page under test receives `window.postMessage({source: "leanqa", type: "hud", run, api, project, scenario,
+step, index, total, status, percent, phase, scenario_index, scenario_total, eta_s, paused, hidden})` before and after
+every step, on every page a crawl opens, and when the run pauses, resumes or ends (`status`: `running | passed |
+healed | failed | skipped | waiting | paused | finished`). The companion extension draws the testing bar from it;
+`hidden` is `true` when the `show_bar` setting is off. The bar's buttons call `pause`, `resume` and `cancel` above
+with `{by: "bar"}`, and Hide calls `POST /api/runs/{id}/hide-bar` (which sets `show_bar` to `false`), only on
+`127.0.0.1` / `localhost`.

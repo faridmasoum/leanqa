@@ -1,0 +1,205 @@
+"""WordPress plugins and themes: what they add to a site, read from their PHP. No WordPress is run.
+
+* A plugin is a folder with a PHP file whose header says ``Plugin Name:``; a theme has ``Theme Name:`` in
+  ``style.css``. Either one is served by a WordPress site, never by ``npm start``: a ``package.json`` in a plugin
+  only builds its scripts.
+* ``add_menu_page`` / ``add_submenu_page`` (and the ``add_options_page`` family) are the admin pages the plugin adds:
+  ``/wp-admin/admin.php?page=<slug>``, opened signed in with the capability they name.
+* ``register_rest_route`` adds REST endpoints under ``/wp-json/``: listed as API routes, never opened as pages.
+* ``add_shortcode`` names the shortcodes it renders on public pages.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from .detect import read
+
+PLUGIN_HEADER = re.compile(r"^[ \t/*#@]*Plugin Name:\s*(.+?)\s*$", re.M | re.I)
+THEME_HEADER = re.compile(r"^[ \t/*#@]*Theme Name:\s*(.+?)\s*$", re.M | re.I)
+# The admin page helpers: function -> (index of the capability, index of the slug, parent screen or None)
+MENU_FUNCS = {
+    "add_menu_page": (2, 3, None), "add_submenu_page": (3, 4, "parent"),
+    "add_options_page": (2, 3, "options-general.php"), "add_management_page": (2, 3, "tools.php"),
+    "add_theme_page": (2, 3, "themes.php"), "add_plugins_page": (2, 3, "plugins.php"),
+    "add_users_page": (2, 3, "users.php"), "add_dashboard_page": (2, 3, "index.php"),
+    "add_posts_page": (2, 3, "edit.php"), "add_media_page": (2, 3, "upload.php"),
+    "add_pages_page": (2, 3, "edit.php?post_type=page"), "add_comments_page": (2, 3, "edit-comments.php"),
+}
+CALL = re.compile(r"\b(" + "|".join(MENU_FUNCS) + r"|register_rest_route|add_shortcode)\s*\(")
+CONSTANT = re.compile(r"""(?:define\(\s*['"](\w+)['"]\s*,|const\s+(\w+)\s*=)\s*['"]([^'"]+)['"]""")
+PROPERTY = re.compile(r"""(?:private|protected|public|var)\s+(?:static\s+)?(?:string\s+)?\$(\w+)\s*=\s*['"]([^'"]+)['"]""")
+SIGNIN = {"login_url": "/wp-login.php", "identifier": "#user_login", "password": "#user_pass", "submit": "#wp-submit",
+          "success": "#wpadminbar", "check_url": "/wp-admin/profile.php"}
+
+
+def detect(root: Path, files: list[Path]) -> dict[str, Any] | None:
+    """``{"kind": "plugin"|"theme"|"site", "name", "slug", "main"}`` when the folder is WordPress code."""
+    for path in sorted((p for p in files if p.suffix.lower() == ".php" and len(p.relative_to(root).parts) <= 2),
+                       key=lambda p: (len(p.parts), p.name)):
+        match = PLUGIN_HEADER.search(read(path)[:8192])
+        if match:
+            slug = root.name if len(path.relative_to(root).parts) == 1 else path.parent.name
+            return {"kind": "plugin", "name": match.group(1)[:120], "slug": slug,
+                    "main": path.relative_to(root).as_posix()}
+    style = root / "style.css"
+    if style.is_file():
+        match = THEME_HEADER.search(read(style)[:8192])
+        if match:
+            return {"kind": "theme", "name": match.group(1)[:120], "slug": root.name, "main": "style.css"}
+    if (root / "wp-config.php").is_file() or (root / "wp-includes").is_dir():
+        return {"kind": "site", "name": root.name, "slug": "", "main": ""}
+    return None
+
+
+def assets_prefix(info: dict[str, Any]) -> str:
+    """Where the plugin's or theme's own scripts are served from: what ``scope.scripts`` names."""
+    if info.get("kind") == "plugin" and info.get("slug"):
+        return f"/wp-content/plugins/{info['slug']}/"
+    if info.get("kind") == "theme" and info.get("slug"):
+        return f"/wp-content/themes/{info['slug']}/"
+    return ""
+
+
+def routes(root: Path, files: list[Path], info: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """The admin pages and REST routes the code registers, and its shortcodes."""
+    php = [p for p in files if p.suffix.lower() == ".php" and not re.search(r"(^|/)(tests?|vendor)/",
+                                                                              p.relative_to(root).as_posix())]
+    names: dict[str, str] = {}
+    texts = {}
+    for path in php:
+        text = read(path)
+        texts[path] = text
+        for match in CONSTANT.finditer(text):
+            names[match.group(1) or match.group(2)] = match.group(3)
+        for match in PROPERTY.finditer(text):
+            names.setdefault("$" + match.group(1), match.group(2))
+    out: list[dict[str, Any]] = []
+    shortcodes: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for path, text in texts.items():
+        rel = path.relative_to(root).as_posix()
+        for match in CALL.finditer(text):
+            func = match.group(1)
+            args = split_args(text, match.end())
+            if func == "add_shortcode":
+                tag = _value(args[0], names) if args else None
+                if tag and tag not in shortcodes:
+                    shortcodes.append(tag)
+                continue
+            if func == "register_rest_route":
+                namespace = _value(args[0], names) if args else None
+                route = _value(args[1], names) if len(args) > 1 else None
+                if namespace is None or route is None:
+                    continue
+                path_ = "/wp-json/" + "/".join(p.strip("/") for p in (namespace, route) if p.strip("/"))
+                path_ = re.sub(r"\(\?P<(\w+)>[^)]*\)", r":\1", path_)
+                key = ("REST", path_)
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"path": path_, "method": "REST", "file": rel, "framework": "WordPress REST",
+                                "methods": _rest_methods(args[2] if len(args) > 2 else "")})
+                continue
+            cap_at, slug_at, parent = MENU_FUNCS[func]
+            if len(args) <= slug_at:
+                continue
+            slug = _value(args[slug_at], names)
+            if not slug:
+                continue
+            capability = _value(args[cap_at], names) or ""
+            screen = "admin.php"
+            if parent == "parent":
+                parent_slug = _value(args[0], names) or ""
+                if parent_slug.endswith(".php") or ".php?" in parent_slug:
+                    screen = parent_slug
+            elif parent:
+                screen = parent
+            if slug.endswith(".php"):
+                path_ = f"/wp-admin/{slug}"  # a submenu entry that links to a core screen
+            else:
+                joiner = "&" if "?" in screen else "?"
+                path_ = f"/wp-admin/{screen}{joiner}page={slug}"
+            key = ("PAGE", path_)
+            if key not in seen:
+                seen.add(key)
+                out.append({"path": path_, "method": "PAGE", "file": rel, "framework": "WordPress admin",
+                            "auth": True, "capability": capability, "slug": slug})
+    out.sort(key=lambda r: (r["method"] != "PAGE", r["path"]))
+    return out, shortcodes
+
+
+def split_args(text: str, start: int, limit: int = 4000) -> list[str]:
+    """The top-level arguments of a PHP call whose ``(`` ends just before ``start``, as source text."""
+    args, depth, current, quote, i = [], 0, [], "", start
+    end = min(len(text), start + limit)
+    while i < end:
+        char = text[i]
+        if quote:
+            current.append(char)
+            if char == "\\" and i + 1 < end:
+                current.append(text[i + 1])
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+            current.append(char)
+        elif char in "([{":
+            depth += 1
+            current.append(char)
+        elif char in ")]}":
+            if depth == 0:
+                if "".join(current).strip():
+                    args.append("".join(current).strip())
+                return args
+            depth -= 1
+            current.append(char)
+        elif char == "," and depth == 0:
+            args.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    return args
+
+
+def _value(arg: str, names: dict[str, str]) -> str | None:
+    """A string argument's value: a literal, a translated literal (``__('x', 'domain')``), a constant or a
+    property whose value the code sets once; ``None`` when it is computed."""
+    arg = arg.strip()
+    match = re.fullmatch(r"""(['"])(.*)\1""", arg, re.S)
+    if match:
+        return match.group(2)
+    match = re.match(r"""(?:__|_x|esc_html__|esc_attr__|esc_html_x)\s*\(\s*(['"])(.*?)\1""", arg)
+    if match:
+        return match.group(2)
+    match = re.fullmatch(r"(?:self::|static::|\w+::)?(\w+)", arg)
+    if match and match.group(1) in names:
+        return names[match.group(1)]
+    match = re.fullmatch(r"\$this->(\w+)|self::\$(\w+)|static::\$(\w+)", arg)
+    if match:
+        return names.get("$" + next(g for g in match.groups() if g))
+    match = re.fullmatch(r"""(['"])([^'"]*)\1\s*\.\s*(['"])([^'"]*)\3""", arg)
+    if match:
+        return match.group(2) + match.group(4)
+    return None
+
+
+def _rest_methods(args: str) -> list[str]:
+    found = re.findall(r"""['"]methods['"]\s*=>\s*(?:WP_REST_Server::(\w+)|['"]([^'"]+)['"])""", args)
+    out = []
+    for constant, literal in found:
+        value = {"READABLE": "GET", "CREATABLE": "POST", "EDITABLE": "POST, PUT, PATCH", "DELETABLE": "DELETE",
+                 "ALLMETHODS": "ANY"}.get(constant, constant) if constant else literal
+        out += [m.strip().upper() for m in value.split(",") if m.strip()]
+    return out or ["GET"]
+
+
+def is_rest_call(path: str, namespaces: set[str]) -> bool:
+    """A path a client-side ``apiFetch({path: ...})`` sends to the REST API, not a page."""
+    clean = path.strip("/")
+    return any(clean == ns or clean.startswith(ns + "/") for ns in namespaces) or bool(
+        re.match(r"^(wp/v2|[\w-]+/v\d+)(/|$)", clean))

@@ -1,0 +1,766 @@
+"""Form robustness checks: empty, invalid, hostile, repeated and valid submissions, field by field.
+
+These submit data to the application under test, so the runner asks for permission first and
+forms that look destructive (delete, pay, send a code, ...) are skipped unless the project allows them.
+
+A form can be a ``<form>`` element or a group of fields with a button (single-page apps often have no form element),
+on the page or inside a dialog that a click opened; a dialog's form is reached again by repeating those clicks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import Any
+from urllib.parse import urljoin
+
+from playwright.async_api import Page
+
+from .. import human, js, overlays, testdata
+from ..context import RunContext, url_key
+from ..testdata import TestData
+from .monitor import PageMonitor
+
+XSS_PAYLOAD = '"><img src="data:image/x-leanqa," onerror="window.__leanqa&&window.__leanqa.xss++">'
+UNICODE_TEXT = "Zoë 测试 سلام مرحبا שלום 😀 ｆｕｌｌ"
+LONG_TEXT = "A" * 5000
+SETTLE_MS = 1200
+MAX_FIELD_CHECKS = 12  # submissions per form for the field-by-field validation checks (at most)
+MAX_STEPS = 4  # a form that turns into the next step after a valid submission is followed this far
+FORM_WAIT_BUDGET_S = 150  # the longest one form may wait for the app's rate limit before it is left half-tested
+RATE_WINDOW_S = 60  # an exhausted limit (X-RateLimit-Remaining: 0) is assumed to reset after this (Laravel: a minute)
+
+
+# --- values ------------------------------------------------------------------------------------------------------
+# Kept for callers that have no run: English values within the field's own rules. Runs use engine.testdata with the
+# app's language and the validation rules read from the project's code.
+_DEFAULT = TestData("en_US")
+
+
+def _valid_value(field: dict[str, Any]) -> str | None:
+    return _DEFAULT.valid(field)
+
+
+def _invalid_value(field: dict[str, Any]) -> str | None:
+    return _DEFAULT.invalid(field)
+
+
+def _hostile(gen: TestData):
+    def choose(field: dict[str, Any]) -> str | None:
+        if field["type"] in ("text", "search", "textarea"):
+            return XSS_PAYLOAD + " " + UNICODE_TEXT
+        return gen.valid(field)
+    return choose
+
+
+def violations(field: dict[str, Any]) -> list[tuple[str, str]]:
+    """Values that break one rule the field states (or obviously implies): ``(what, value)``."""
+    return _DEFAULT.violations(field)
+
+
+async def _generator(page: Page, ctx: RunContext) -> TestData:
+    return testdata.for_run(ctx, await testdata.page_locale(page, ctx))
+
+
+def _project_value(ctx: RunContext, field: dict[str, Any]) -> str | None:
+    """Test data from the project's settings: ``form_values`` maps a word of a field's name or label to a value."""
+    values = ctx.project_settings.get("form_values") or {}
+    if not isinstance(values, dict):
+        return None
+    hint = TestData.words(field).lower()
+    for word, value in values.items():
+        if word and str(word).lower() in hint:
+            return str(value)
+    return None
+
+
+# --- filling and submitting ----------------------------------------------------------------------------------------
+# The first real choice of a <select>: enabled, with a value, and not a "Select…" / "-- choose --" placeholder.
+FIRST_CHOICE = r"""(s) => {
+  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir|انتخاب|اختر)/i;
+  const options = [...s.options];
+  let i = options.findIndex((o) => !o.disabled && o.value !== "" && !placeholder.test(o.text));
+  if (i < 0) i = options.findIndex((o) => !o.disabled && o.value !== "");
+  return i;
+}"""
+
+
+async def _choose(locator: Any, field: dict[str, Any]) -> bool:
+    """Pick the first real option of a <select> (no model needed). ``True`` when one was selected."""
+    try:
+        index = await locator.evaluate(FIRST_CHOICE, timeout=2000)
+    except Exception:
+        index = 1 if field.get("options", 0) > 1 else -1
+    if not isinstance(index, int) or index < 0:
+        return False
+    await locator.select_option(index=index, timeout=2000)
+    return True
+
+
+async def _fill(page: Page, form: dict[str, Any], chooser, override: dict[str, str] | None = None) -> None:
+    radio_groups: set[str] = set()
+    for field in form["fields"]:
+        locator = page.locator(field["selector"]).first
+        try:
+            if override is not None and field["selector"] in override:
+                await locator.fill(override[field["selector"]], timeout=2000)
+            elif field["type"] == "radio":
+                group = field.get("name") or field["selector"]
+                if group not in radio_groups:  # the first choice of each group, not every radio in turn
+                    radio_groups.add(group)
+                    await locator.check(timeout=2000)
+            elif field["type"] == "checkbox":
+                await locator.check(timeout=2000)
+            elif field["tag"] == "select":
+                await _choose(locator, field)
+            else:
+                value = chooser(field)
+                if value is not None:
+                    await locator.fill(value, timeout=2000)
+        except Exception:
+            continue  # e.g. a number input refusing letters: the browser already validates it
+
+
+async def _submit(page: Page, form: dict[str, Any], *, double: bool = False) -> bool:
+    """Submit; ``False`` when the form's own button is disabled (it refuses the input, a correct reaction)."""
+    if form["submit"]:
+        button = page.locator(form["submit"]).first
+        try:
+            if await button.is_disabled(timeout=1000):
+                return False
+        except Exception:
+            pass
+        if double:
+            await human.dblclick(page, button, None, timeout=3000, no_wait_after=True)
+        else:
+            await human.click(page, button, None, timeout=3000, no_wait_after=True)
+    else:
+        await page.locator(form["fields"][0]["selector"]).first.press("Enter")
+    await page.wait_for_timeout(SETTLE_MS)
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=5000)
+    except Exception:
+        pass
+    return True
+
+
+async def _dialog_root(page: Page) -> str | None:
+    """The selector of the open dialog that holds fields."""
+    for overlay in await overlays.probe(page):
+        if overlay.get("inputs"):
+            return overlay.get("selector")
+    return None
+
+
+async def _forms(page: Page, root: str | None = None) -> list[dict[str, Any]]:
+    try:
+        return await page.evaluate(js.FORMS, {"root": root} if root else {})
+    except Exception:
+        return []
+
+
+async def _open(page: Page, url: str, index: int, ctx: RunContext,
+                opener: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    await ctx.pause()  # each attempt submits to the app: one at a time, at the run's pace
+    if opener:
+        from .. import interact
+
+        if not await interact.open_by(page, ctx, url, opener):
+            return None
+        root = await _dialog_root(page)
+        if root is None:
+            return None
+        forms = await _forms(page, root)
+    else:
+        forms = await _load_forms(page, ctx, url)
+    return next((form for form in forms if form["index"] == index), None)
+
+
+async def forms_allowed(ctx: RunContext) -> bool:
+    if ctx.forms_allowed is None:
+        ctx.forms_allowed = await ctx.ask_permission(
+            "submit_forms", f"Submit test data (empty, invalid and unusual values) into forms on {ctx.base_url}"
+        )
+    return bool(ctx.forms_allowed)
+
+
+def _signature(url: str, form: dict[str, Any]) -> str:
+    return f"{form['action'] or url_key(url)}|{form['method']}|{','.join(f['name'] or f['type'] for f in form['fields'])}"
+
+
+def _skip_reason(ctx: RunContext, form: dict[str, Any]) -> str:
+    action = str(form.get("action") or "")
+    if action.startswith(("http://", "https://")) and not ctx.same_origin(action):
+        from urllib.parse import urlsplit
+
+        from ...projectfile import host_allowed
+
+        host = urlsplit(action).hostname or ""
+        if not host_allowed(host, ctx.spec.forms.hosts if ctx.spec is not None else []):
+            return f"it sends its data to another host ({host}), and test data stays on this machine"
+    if form["danger"] and not ctx.project_settings.get("allow_destructive"):
+        return "it looks destructive (or sends a code by SMS or email)"
+    if _is_signin(form):
+        return "it is a sign-in form, and repeated wrong passwords can lock the account"
+    return ""
+
+
+# --- entry points ------------------------------------------------------------------------------------------------
+async def fuzz_forms(page: Page, ctx: RunContext, monitor: PageMonitor, urls: list[str], max_forms: int = 8) -> int:
+    """Exercise the forms found on ``urls``. Returns how many forms were tested."""
+    tested = 0
+    for url in urls:
+        if tested >= max_forms:
+            ctx.cover(url, "forms", "skipped", f"the limit of {max_forms} forms per step was reached")
+            continue
+        try:
+            forms = await _load_forms(page, ctx, url)
+        except Exception as exc:
+            if "RunCancelled" in type(exc).__name__:
+                raise
+            reason = str(exc).splitlines()[0][:160]
+            ctx.log(f"forms on {url} could not be read: {reason}", "warning")
+            ctx.cover(url, "forms", "skipped", f"the page could not be opened: {reason}")
+            continue
+        if not forms:
+            ctx.log(f"no form appeared on {url} this time (it had one when the page was mapped)")
+            ctx.cover(url, "forms", "skipped", "no form appeared on the page this time")
+        for form in forms:
+            if tested >= max_forms:
+                label = form["submit_text"] or form["action"] or f"form {form['index'] + 1}"
+                ctx.cover(url, f"form “{label[:50]}”", "skipped", f"the limit of {max_forms} forms per step was "
+                          "reached")
+                continue
+            signature = _signature(url, form)
+            if signature in ctx.forms_tested:  # the same form repeated in a shared header/footer
+                continue
+            ctx.forms_tested.add(signature)
+            label = form["submit_text"] or form["action"] or f"form {form['index'] + 1}"
+            reason = _skip_reason(ctx, form)
+            if reason:
+                ctx.log(f"skipped form “{label}” on {url}: {reason}")
+                ctx.cover(url, f"form “{label[:50]}”", "skipped", reason)
+                continue
+            await ctx.checkpoint()
+            ctx.log(f"testing form “{label}” on {url}")
+            await ctx.bar(page, step=f"testing form “{label[:60]}”")
+            tested += 1
+            await _guarded(page, ctx, monitor, url, form, label, None)
+            ctx.cover(url, f"form “{label[:50]}”")
+            await monitor.flush()
+    return tested
+
+
+async def _load_forms(page: Page, ctx: RunContext, url: str) -> list[dict[str, Any]]:
+    """Open ``url`` and read its forms, giving a single-page app time to draw them (it may load data first)."""
+    from ..crawler import settle
+
+    if url_key(page.url) != url_key(url):
+        await human.open_page(page, ctx, url)
+    else:
+        await page.goto(url, wait_until="domcontentloaded")  # a fresh form, not one left half filled
+    await settle(page)
+    await overlays.handle(page, ctx)
+    root = ctx.scope.get("selector") or None  # the agent asked for one component: only its forms
+    forms = await _forms(page, root)
+    for _ in range(6):  # still on a loading screen: wait up to ~3 seconds more for the fields
+        if forms:
+            break
+        await page.wait_for_timeout(500)
+        forms = await _forms(page, root)
+    return forms
+
+
+async def test_dialog_forms(page: Page, ctx: RunContext, monitor: PageMonitor, url: str,
+                            opener: list[dict[str, Any]]) -> int:
+    """Test the form in a dialog that ``opener`` (the clicks from ``url``) opens. Returns how many were tested."""
+    from .. import interact
+
+    if not ctx.wants("forms"):
+        return 0
+    if not await forms_allowed(ctx):
+        ctx.cover(url, "forms", "skipped", "permission to submit test data into forms was not given")
+        return 0
+    if not await interact.open_by(page, ctx, url, opener):
+        return 0
+    root = await _dialog_root(page)
+    if root is None:
+        return 0
+    tested = 0
+    where = " → ".join(interact.describe(c) for c in opener)
+    for form in await _forms(page, root):
+        signature = _signature(url, form) + "|" + where
+        if signature in ctx.forms_tested or form["search"]:
+            continue
+        ctx.forms_tested.add(signature)
+        label = form["submit_text"] or f"form in the dialog of {where}"
+        reason = _skip_reason(ctx, form)
+        if reason:
+            ctx.log(f"skipped form “{label}” in the dialog of {where}: {reason}")
+            continue
+        ctx.log(f"testing form “{label}” in the dialog opened by {where} on {url}")
+        tested += 1
+        await _guarded(page, ctx, monitor, url, form, label, opener)
+        await monitor.flush()
+    return tested
+
+
+async def _guarded(page: Page, ctx: RunContext, monitor: PageMonitor, url: str, form: dict[str, Any], label: str,
+                   opener: list[dict[str, Any]] | None) -> None:
+    ctx.testing_form = True  # the app refusing LeanQA's bad values (400, 422) is validation working, not a failure
+    try:
+        await _test_form(page, ctx, monitor, url, form, label, opener)
+    except Exception as exc:  # one awkward form must not stop the others
+        if "RunCancelled" in type(exc).__name__:
+            raise
+        ctx.log(f"form “{label}” on {url} could not be tested: {str(exc).splitlines()[0][:200]}", "warning")
+    finally:
+        ctx.testing_form = False
+
+
+class Limits:
+    """A form's share of the app's rate limit: where it submits, how long it waited, what it had to leave out."""
+
+    def __init__(self) -> None:
+        self.endpoint = ""
+        self.waited = 0.0
+        self.skipped = 0
+        self.stopped = False
+        self.throttled = 0  # submissions the app answered 429
+
+    def learn(self, seen: dict[str, Any]) -> None:
+        for submission in seen.get("submissions") or []:
+            self.endpoint = self.endpoint or submission["endpoint"]
+        if seen.get("throttled"):
+            self.throttled += 1
+
+
+async def _make_room(ctx: RunContext, monitor: PageMonitor, limits: Limits, label: str) -> bool:
+    """Before a submission: wait until the app's rate limit lets it through, within the form's waiting budget.
+    ``False`` when the form must be left (its remaining checks would only collect 429 answers)."""
+    if limits.stopped:
+        limits.skipped += 1
+        return False
+    now = time.time()
+    wait = ctx.throttled_until - now if ctx.throttled_until > ctx.form_started else 0.0
+    known = monitor.rate_limits.get(limits.endpoint) if limits.endpoint else None
+    if known and known["remaining"] <= 0:
+        wait = max(wait, known["at"] + RATE_WINDOW_S - now)  # the next one would be refused: wait for the window
+    if wait <= 0:
+        return True
+    if limits.waited + wait > FORM_WAIT_BUDGET_S:
+        limits.stopped = True
+        limits.skipped += 1
+        return False
+    ctx.log(f"form “{label}”: the app limits how often it may be sent; waiting {wait:.0f}s before the next check")
+    limits.waited += wait
+    while wait > 0:
+        await ctx.checkpoint()
+        step = min(wait, 0.5)
+        await asyncio.sleep(step)
+        wait -= step
+    if known:
+        known["remaining"], known["at"] = known["limit"] or 1, time.time()
+    ctx.form_started = max(ctx.throttled_until, time.time())
+    return True
+
+
+async def _seen(monitor: PageMonitor, mark: tuple[int, ...], limits: Limits | None = None) -> dict[str, Any]:
+    await monitor.settle()
+    seen = monitor.since(mark)
+    if limits is not None:
+        limits.learn(seen)
+    return seen
+
+
+def _not_accepted(seen: dict[str, Any], url_before: str, success: str = "") -> str:
+    """Why a submission cannot count as accepted ('' when it was): the app refused it, rate-limited it, or sent the
+    browser back to the form without saying it worked (how Laravel answers validation errors)."""
+    if seen.get("throttled"):
+        return "rate limited"
+    if seen.get("refused") or seen.get("server_errors") or seen.get("client_errors"):
+        return "refused"
+    back = [s for s in seen.get("submissions") or [] if 300 <= s["status"] < 400 and s.get("location")
+            and url_key(urljoin(s["url"], s["location"])) == url_key(url_before)]
+    if back and not success:
+        return "sent back to the form"
+    return ""
+
+
+async def _test_form(page: Page, ctx: RunContext, monitor: PageMonitor, url: str, form: dict[str, Any], label: str,
+                     opener: list[dict[str, Any]] | None = None) -> None:
+    index = form["index"]
+    where = f"{url_key(url)}|{form['path']}" + ("|" + "/".join(c["sig"] for c in opener) if opener else "")
+    ctx.form_started = max(ctx.throttled_until, time.time())
+    needs_input = [f for f in form["fields"] if f["type"] not in ("checkbox", "radio", "select", "search")]
+    gen = await _generator(page, ctx)
+    limits = Limits()
+
+    async def reopen() -> dict[str, Any] | None:
+        if not await _make_room(ctx, monitor, limits, label):
+            return None
+        return await _open(page, url, index, ctx, opener)
+
+    try:
+        await _run_checks(page, ctx, monitor, url, form, label, opener, where, needs_input, gen, reopen, limits)
+    finally:
+        _report_limits(ctx, label, where, limits, url)
+
+
+def _report_limits(ctx: RunContext, label: str, where: str, limits: Limits, url: str) -> None:
+    if limits.stopped:
+        ctx.notice(
+            f"form-throttled|{where}", f"Form “{label}” was only partly tested: the app rate-limits it",
+            f"{limits.endpoint or url} kept answering HTTP 429 (too many requests). LeanQA waited "
+            f"{limits.waited:.0f}s in all, then left {limits.skipped} check(s) of this form untested; their result is "
+            "inconclusive, not a defect. Raise the limit in the test environment (for Laravel: the route's "
+            "throttle middleware, or RateLimiter::for in a service provider) to test it fully.", url=url,
+        )
+    elif limits.throttled or limits.waited:
+        ctx.log(f"form “{label}”: slowed down by the app's rate limit (waited {limits.waited:.0f}s, "
+                f"{limits.throttled} answer(s) were HTTP 429 and judged inconclusive)")
+
+
+async def _run_checks(page: Page, ctx: RunContext, monitor: PageMonitor, url: str, form: dict[str, Any], label: str,
+                      opener: list[dict[str, Any]] | None, where: str, needs_input: list[dict[str, Any]],
+                      gen: TestData, reopen, limits: Limits) -> None:
+
+    # 1. Empty submission
+    if needs_input and not form["search"]:
+        current = await reopen()
+        if current:
+            url_before = page.url
+            mark = monitor.mark()
+            ctx.forget_shot(page)  # evidence must show the page after this submission
+            await _submit(page, current)
+            seen = await _seen(monitor, mark, limits)
+            feedback = await _feedback(page)
+            sent = [r for r in seen["requests"] if r[0] in ("POST", "PUT", "PATCH")]
+            optional = [gen.code_rules(f) for f in needs_input]
+            if sent and optional and all(r and not r.get("required") for r in optional):
+                ctx.log(f"form “{label}” accepts an empty submission, as its validation rules in the code allow "
+                        "(every field is optional)")
+            elif sent and not feedback["invalid"] and not feedback["messages"] \
+                    and not _not_accepted(seen, url_before, await _success_text(page)):
+                await ctx.add_issue(
+                    "form", "low", f"Form “{label}” accepts an empty submission",
+                    "Submitting the form with every field empty sent a request and showed no validation message. "
+                    "Mark required fields and validate them before sending.",
+                    page=page, details={"form": form["path"], "requests": sent[:3]},
+                    fingerprint=f"form|empty|{where}",
+                )
+
+    # 2. Invalid values
+    if needs_input and not form["search"]:
+        current = await reopen()
+        if current:
+            await _fill(page, current, gen.invalid)
+            url_before = page.url
+            mark = monitor.mark()
+            ctx.forget_shot(page)  # evidence must show the page after this submission
+            await _submit(page, current)
+            seen = await _seen(monitor, mark, limits)
+            feedback = await _feedback(page)
+            sent = [r for r in seen["requests"] if r[0] in ("POST", "PUT", "PATCH")]
+            emailish = [f for f in current["fields"] if gen.semantic(f) == "email"]
+            if sent and emailish and not feedback["invalid"] and not feedback["messages"] \
+                    and not _not_accepted(seen, url_before, await _success_text(page)):
+                await ctx.add_issue(
+                    "form", "medium", f"Form “{label}” accepts an invalid email address",
+                    "“not-an-email” was submitted and no error was shown. If the server also accepts it, bad "
+                    "addresses end up in your data.",
+                    page=page, details={"form": form["path"], "field": emailish[0]["selector"]},
+                    fingerprint=f"form|email|{where}",
+                )
+
+    # 3. Field by field: valid values everywhere except one field that breaks its own rule
+    if needs_input and not form["search"]:
+        await _check_fields(page, ctx, monitor, form, label, where, reopen, gen, limits)
+
+    # 4. Hostile and international input
+    current = await reopen()
+    if current:
+        await _fill(page, current, _hostile(gen))
+        ctx.forget_shot(page)  # evidence must show the page after this submission
+        await _submit(page, current)
+        feedback = await _feedback(page)
+        if feedback["xss"]:
+            await ctx.add_issue(
+                "security", "critical", f"Form “{label}” executes injected markup (XSS)",
+                "Text typed into the form was inserted into the page as HTML and its script ran. Anyone can use "
+                "this to run code in other users' browsers. Escape user input wherever it is displayed.\n\n"
+                f"Payload: {XSS_PAYLOAD}",
+                page=page, details={"form": form["path"], "payload": XSS_PAYLOAD},
+                fingerprint=f"security|xss|{where}",
+            )
+
+    # 5. Double submission
+    if needs_input and not form["search"]:
+        current = await reopen()
+        if current and current["submit"]:
+            await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f))
+            mark = monitor.mark()
+            try:
+                ctx.forget_shot(page)  # evidence must show the page after this submission
+                await _submit(page, current, double=True)
+            except Exception:
+                current = None
+            seen = await _seen(monitor, mark, limits) if current is not None else {}
+            if current is not None and not seen.get("throttled"):
+                sent = [r for r in seen["requests"] if r[0] in ("POST", "PUT", "PATCH")]
+                repeated = {r for r in sent if sent.count(r) >= 2}
+                if repeated:
+                    method, target = next(iter(repeated))
+                    await ctx.add_issue(
+                        "form", "low", f"Form “{label}” can be submitted twice by double-clicking",
+                        f"A double click sent {sent.count((method, target))} identical {method} requests to {target}. "
+                        "Disable the button while the request is in flight to avoid duplicate records or charges.",
+                        page=page, details={"form": form["path"], "request": f"{method} {target}"},
+                        fingerprint=f"form|double|{where}",
+                    )
+
+    # 6. Valid values go through (and the next steps of a multi-step form)
+    if needs_input and not form["search"]:
+        await _check_valid(page, ctx, monitor, form, label, where, reopen, opener is not None, gen, limits)
+
+
+async def _check_fields(page: Page, ctx: RunContext, monitor: PageMonitor, form: dict[str, Any], label: str,
+                        where: str, reopen, gen: TestData, limits: Limits) -> None:
+    checks = [(field, what, value) for field in form["fields"][:8] for what, value in gen.violations(field)]
+    if not checks:
+        return
+    # First, valid values only: if even they are not sent, LeanQA has not found how this form is submitted (its
+    # button is elsewhere, it saves on a step LeanQA did not take), and "refused without a message" would be wrong.
+    current = await reopen()
+    if not current:
+        return
+    url_before = page.url
+    await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f))
+    mark = monitor.mark()
+    submitted = await _submit(page, current)
+    seen = await _seen(monitor, mark, limits)
+    if submitted and not [r for r in seen["requests"] if r[0] in ("POST", "PUT", "PATCH")] \
+            and url_key(page.url) == url_key(url_before) and await _field_feedback(page, current["fields"][0]["selector"]):
+        ctx.log(f"form “{label}”: valid values were not sent either, so its field rules were not tested (LeanQA did "
+                "not find how this form is submitted)")
+        return
+    ctx.log(f"form “{label}”: {len(checks[:MAX_FIELD_CHECKS])} invalid values to try, one rule at a time")
+    queue = list(checks[:MAX_FIELD_CHECKS])
+    retried: set[tuple[str, str]] = set()
+    while queue:
+        field, what, value = queue.pop(0)
+        current = await reopen()
+        if not current:
+            limits.skipped += len(queue)
+            return
+        target = next((f for f in current["fields"] if f["selector"] == field["selector"]), None)
+        if target is None:
+            continue
+        name = target["label"] or target["placeholder"] or target["name"] or target["type"]
+        await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), {target["selector"]: value})
+        before = await _field_feedback(page, target["selector"])
+        url_before = page.url
+        mark = monitor.mark()
+        ctx.forget_shot(page)
+        if not await _submit(page, current):
+            continue  # the button stays disabled: the form refuses it, which is visible enough
+        seen = await _seen(monitor, mark, limits)
+        if seen["throttled"]:
+            # Rate-limited: this answer says nothing about the value. Try the same check once more after the wait.
+            if (field["selector"], what) not in retried:
+                retried.add((field["selector"], what))
+                queue.insert(0, (field, what, value))
+            else:
+                limits.skipped += 1
+            continue
+        after = await _field_feedback(page, target["selector"])
+        if after is None:
+            continue  # the form went away (it was sent and replaced): judged by the requests below
+        sent = [r for r in seen["requests"] if r[0] in ("POST", "PUT", "PATCH")]
+        new_message = after["message"] and after["message"] != (before or {}).get("message")
+        browser_says = _browser_validates(current) and after["constraint"]
+        shown = after["invalid"] or browser_says or new_message
+        page_level = await _feedback(page)
+        rule = re.sub(r"\W+", "-", what)[:40]
+        refused = _not_accepted(seen, url_before, await _success_text(page) if sent and not shown else "")
+        if refused and sent and not shown and not page_level["messages"]:
+            ctx.log(f"form “{label}”: “{name}” {what} was not accepted ({refused}), though no message is shown")
+        elif sent and not shown and not page_level["messages"]:
+            await ctx.add_issue(
+                "form", "medium", f"Form “{label}” accepts an invalid “{name}”",
+                f"“{name}” was {what} (value: “{value[:40]}”), every other field was valid, and the form sent it "
+                "without any error. Validate this field before sending, and on the server.",
+                page=page, highlight=target["selector"],
+                details={"form": form["path"], "field": target["selector"], "value": value, "rule": what,
+                         "requests": sent[:3]},
+                fingerprint=f"form|field|{where}|{target['selector']}|{rule}",
+            )
+        elif not sent and not shown and not page_level["messages"] and not page_level["invalid"]:
+            await ctx.add_issue(
+                "form", "low", f"Form “{label}” refuses an invalid “{name}” without saying why",
+                f"“{name}” was {what}. Nothing was sent, but no message explains what is wrong, so people do not "
+                "know how to fix it.", page=page, highlight=target["selector"],
+                details={"form": form["path"], "field": target["selector"], "rule": what},
+                fingerprint=f"form|silent|{where}|{target['selector']}|{rule}",
+            )
+        elif new_message and not after["linked"] and not browser_says:
+            await ctx.add_issue(
+                "a11y", "low", f"The error message of “{name}” is not tied to the field",
+                f"Form “{label}” shows “{after['message'][:100]}” next to “{name}”, but the field does not point to "
+                "it (aria-describedby or aria-errormessage) and it is not announced (role=alert), so screen-reader "
+                "users do not hear it.", page=page, highlight=target["selector"],
+                fingerprint=f"a11y|field-error|{where}",
+            )
+
+
+async def _check_valid(page: Page, ctx: RunContext, monitor: PageMonitor, form: dict[str, Any], label: str,
+                       where: str, reopen, in_dialog: bool, gen: TestData, limits: Limits) -> None:
+    current = await reopen()
+    if not current:
+        return
+    override: dict[str, str] = {}
+    asked = False
+    fixed_choices = False
+    for step in range(MAX_STEPS):
+        await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), override)
+        url_before = page.url
+        mark = monitor.mark()
+        ctx.forget_shot(page)
+        if not await _submit(page, current):
+            from .. import unlock
+
+            gate = {"selector": current["submit"], "label": current["submit_text"] or label}
+            if unlock.DANGER.search(gate["label"]) and not ctx.project_settings.get("allow_destructive"):
+                ctx.log(f"form “{label}”: the button stays disabled (left alone: it looks destructive or sends a code)")
+                return
+            outcome = await unlock.satisfy(page, ctx, gate, current.get("selector"))
+            if not outcome.ok or not await _submit(page, current):
+                ctx.log(f"form “{label}”: the button stays disabled with valid-looking values")
+                if not outcome.ok:
+                    await unlock.report_stuck(page, ctx, outcome, f"form “{label}”", url_key(page.url))
+                return
+        seen = await _seen(monitor, mark, limits)
+        if seen["throttled"]:
+            current = await reopen()  # waits for the limit (within the form's budget), then tries again
+            if current is None:
+                return
+            continue
+        sent = [r for r in seen["requests"] if r[0] in ("POST", "PUT", "PATCH")]
+        root = await _dialog_root(page) if in_dialog else None
+        if in_dialog and root is None:
+            ctx.log(f"form “{label}” accepted valid values (its dialog closed)")
+            return
+        remaining = await _forms(page, root)
+        same = next((f for f in remaining if [x["selector"] for x in f["fields"]]
+                     == [x["selector"] for x in current["fields"]]), None)
+        if same is not None and sent:
+            # Sent, and the page says it worked: the form shown again is a fresh, empty one (a Laravel flash
+            # message above the same form), not the old one with errors.
+            success = await _success_text(page)
+            if success and not _not_accepted(seen, url_before, success):
+                ctx.log(f"form “{label}” accepted valid values ({success})")
+                return
+        errors = []
+        if same is not None:
+            for field in same["fields"]:
+                feedback = await _field_feedback(page, field["selector"])
+                if feedback and (feedback["invalid"] or (_browser_validates(same) and feedback["constraint"])):
+                    errors.append((field, feedback))
+        if not errors:
+            success = await _success_text(page)
+            moved = url_key(page.url) != url_key(url_before)
+            if sent or success or moved or same is None:
+                ctx.log(f"form “{label}” accepted valid values" + (f" ({success})" if success else ""))
+                nxt = next((f for f in remaining if f is not same and f["fields"]), None) if same is None else None
+                if nxt is None or step + 1 >= MAX_STEPS:
+                    return
+                current, override = nxt, {}  # the next step of a multi-step form
+                continue
+            return
+        choices = [(f, fb) for f, fb in errors if f["tag"] == "select" or f["type"] in ("checkbox", "radio")]
+        if choices and not fixed_choices:
+            # A required choice the filling missed: pick it directly, without a model.
+            fixed_choices = True
+            for field, _fb in choices:
+                locator = page.locator(field["selector"]).first
+                try:
+                    if field["tag"] == "select":
+                        await _choose(locator, field)
+                    else:
+                        await locator.check(timeout=2000)
+                except Exception:
+                    continue
+            if len(choices) == len(errors):
+                current = same
+                continue
+        if not asked:
+            asked = True
+            override = await _ask_values(ctx, label, errors)
+            if override:
+                current = same
+                continue
+        listing = "; ".join(f"“{f['label'] or f['name'] or f['type']}”: {fb['message'] or fb['native'] or 'invalid'}"
+                            for f, fb in errors[:4])
+        ctx.notice(
+            f"form-no-valid-value|{where}", f"No valid test values were found for form “{label}”",
+            f"LeanQA filled it with ordinary test data, but it still says: {listing}. Its success path was not "
+            "tested. Add values in the project's settings (form_values: a word of the field's name or label → the "
+            "value to type), or add a text model so LeanQA can work them out.",
+            needs_model="text", url=page.url,
+        )
+        return
+
+
+async def _ask_values(ctx: RunContext, label: str, errors: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, str]:
+    ai = ctx.ai
+    if ai is None or ctx.settings.ai_mode == "off" or not ai.can_ask_text(ctx.run_id):
+        return {}
+    lines = "\n".join(
+        f"- id {i}: type {f['type']}, label “{f['label'] or f['placeholder'] or f['name']}”, pattern "
+        f"{f.get('pattern') or '-'}, message “{fb['message'] or fb['native']}”, typed “{fb['value'][:40]}”"
+        for i, (f, fb) in enumerate(errors[:6])
+    )
+    prompt = (f"A web form “{label}” rejected these test values:\n{lines}\n"
+              "Give one realistic valid value for each field id. Answer with JSON only: {\"0\": \"value\", ...}")
+    answer = await ai.ask_json("form_values", prompt, run_id=ctx.run_id, project_id=ctx.project["id"],
+                               max_tokens=200, accept=lambda v: isinstance(v, dict))
+    if not isinstance(answer, dict):
+        return {}
+    out = {}
+    for i, (field, _fb) in enumerate(errors[:6]):
+        value = answer.get(str(i))
+        if isinstance(value, (str, int, float)):
+            out[field["selector"]] = str(value)
+    return out
+
+
+def _browser_validates(form: dict[str, Any]) -> bool:
+    """Only a real ``<form>`` without ``novalidate`` gets the browser's own checks and messages on submit."""
+    return bool(form.get("real", True)) and not form.get("novalidate")
+
+
+def _is_signin(form: dict[str, Any]) -> bool:
+    passwords = [f for f in form["fields"] if f["type"] == "password"]
+    return len(passwords) == 1 and len(form["fields"]) <= 3
+
+
+async def _feedback(page: Page) -> dict[str, int]:
+    try:
+        return await page.evaluate(js.FORM_FEEDBACK)
+    except Exception:
+        return {"invalid": 0, "messages": 0, "xss": 0}
+
+
+async def _field_feedback(page: Page, selector: str) -> dict[str, Any] | None:
+    try:
+        return await page.evaluate(js.FIELD_FEEDBACK, selector)
+    except Exception:
+        return None
+
+
+async def _success_text(page: Page) -> str:
+    try:
+        return await page.evaluate(js.SUCCESS_TEXT) or ""
+    except Exception:
+        return ""

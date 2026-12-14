@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>LeanQA recorder</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>LeanQA recorder</h1>
+    <span id="state" class="badge">Idle</span>
+  </header>
+
+  <section class="row">
+    <button id="start" type="button" class="primary">Start recording</button>
+    <button id="stop" type="button" hidden>Stop</button>
+    <button id="clear" type="button">Clear</button>
+  </section>
+
+  <label for="name">Scenario name</label>
+  <input id="name" type="text" maxlength="200" dir="auto" autocomplete="off">
+
+  <section class="row">
+    <button id="check-text" type="button">Add check: text is visible</button>
+    <button id="check-url" type="button">Add check: URL</button>
+  </section>
+  <p id="hint" class="hint" hidden></p>
+
+  <h2>Steps <span id="count" class="muted"></span></h2>
+  <ol id="steps" class="steps"></ol>
+  <p id="password-note" class="note" hidden>
+    A password was recorded as the placeholder "&lt;password&gt;". Replace it in the YAML before running the scenario.
+  </p>
+
+  <h2>Scenario YAML</h2>
+  <textarea id="yaml" rows="9" spellcheck="false" dir="ltr" aria-label="Scenario YAML"></textarea>
+  <section class="row">
+    <button id="copy" type="button">Copy YAML</button>
+    <button id="regenerate" type="button" hidden>Discard edits</button>
+  </section>
+
+  <h2>Save to LeanQA</h2>
+  <label for="panel">Panel URL</label>
+  <input id="panel" type="url" autocomplete="off" spellcheck="false">
+  <label for="project">Project</label>
+  <div class="row">
+    <select id="project"></select>
+    <button id="reload-projects" type="button" title="Reload projects">Reload</button>
+  </div>
+  <button id="save" type="button" class="primary">Save to LeanQA</button>
+  <p id="message" class="message" role="status" aria-live="polite"></p>
+
+  <script src="yaml.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

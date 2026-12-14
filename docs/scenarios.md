@@ -1,0 +1,284 @@
+# Scenarios
+
+A scenario is a small YAML file that describes one user journey. LeanQA runs it in a real Chromium,
+and every page the journey reaches is audited automatically (console errors, failed requests,
+accessibility, layout, images, links, SEO, security headers, text problems), so a scenario only
+has to describe the flow and what should be true at the end.
+
+```yaml
+name: Sign in
+steps:
+  - goto: /login
+  - fill: {target: {label: Username}, value: demo}
+  - fill: {target: {label: Password}, value: demo123}
+  - click: {role: button, name: Sign in}
+  - expect_url: /dashboard
+  - expect_text: Welcome back
+```
+
+Where scenarios come from:
+
+| Source | How |
+|---|---|
+| `project-test` | Translated from your existing Playwright, Cypress, Selenium or WebdriverIO tests when you add a folder. |
+| `smart` | LeanQA's built-in checks (crawl, forms, keyboard, ...). |
+| `manual` | Written or edited by you in the panel, or recorded with the companion extension. |
+| `agent` | Sent by a coding agent (MCP `add_scenario` or `test_website`). |
+| `ai` | Suggested by a text model from a goal in words (only if you configured one). |
+
+You can check a scenario without running it: `POST /api/scenarios/validate` with `{"yaml": "..."}`
+returns the parsed steps or a readable error such as `step 1: unknown action 'jump'`.
+
+## Document structure
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | Shown in the panel and reports. |
+| `steps` | yes | A non-empty list. Each step is a mapping with a single action key. |
+| `viewport` | no | `desktop` (1366×800, default), `tablet` (820×1180) or `mobile` (390×844). |
+| `tags` | no | A list of words, for your own grouping. |
+| `description` | no | Free text. |
+
+A step can also carry a `note:` key (free text), and can be written in a long form:
+`{action: click, target: {text: Save}}`.
+
+## Targets
+
+Most actions need a TARGET: how to find the element. Prefer the semantic keys; they survive
+redesigns better than CSS.
+
+| Key | Finds | Example |
+|---|---|---|
+| `role` + `name` | An element by its accessible role and name | `{role: button, name: Sign in}` |
+| `label` | A form field by its label | `{label: Email}` |
+| `placeholder` | A field by its placeholder | `{placeholder: Search}` |
+| `text` | An element by its visible text | `{text: Add to cart}` |
+| `testid` | `data-testid` | `{testid: checkout}` |
+| `alt` | An image by its alt text | `{alt: Company logo}` |
+| `title` | An element by its `title` attribute | `{title: Close}` |
+| `css` | A CSS selector | `{css: "#submit"}` |
+| `xpath` | An XPath expression | `{xpath: "//button[1]"}` |
+
+Modifiers: `exact: true` (whole-string match instead of "contains", case-insensitive by default) and
+`nth: 2` (the third match, counting from 0). A plain string also works as a target: `click: Save`
+means visible text "Save"; strings that look like CSS (`#id`, `.class`, `[attr]`) are treated as CSS,
+`//...` or `xpath=...` as XPath, and `css=`/`text=` prefixes are honoured.
+
+When several elements match, the first visible one is used.
+
+## Actions
+
+Paths are relative to the project URL. Every action below comes from the scenario model in
+`src/leanqa/scenarios/model.py`.
+
+### Navigation
+
+| Step | Meaning |
+|---|---|
+| `goto: /path` | Open a page. Fails if the page answers with HTTP 400 or higher. A full URL also works. |
+| `back` / `forward` / `reload` | Browser history buttons. |
+| `viewport: mobile` | Switch to `desktop`, `tablet` or `mobile` in the middle of a journey (the page is audited again at the new size). |
+
+### Actions on elements
+
+| Step | Meaning |
+|---|---|
+| `click: TARGET` | Click. |
+| `dblclick: TARGET` | Double-click. |
+| `hover: TARGET` | Move the mouse over it. |
+| `check: TARGET` / `uncheck: TARGET` | Tick or untick a checkbox or radio. |
+| `fill: {target: TARGET, value: "text"}` | Replace the field's content. |
+| `select: {target: TARGET, value: "Option"}` | Pick an option by its label (falls back to its value). |
+| `upload: {target: TARGET, value: path/to/file}` | Set a file input. Relative paths are relative to the project folder. |
+| `press: Enter` | Press a key (Playwright key names: `Enter`, `Tab`, `Escape`, `Control+A`, ...). |
+| `wait: 500` | Wait this many milliseconds (at most 15000). |
+| `wait_for: TARGET` | Wait until the element is visible. |
+| `screenshot: name` | Save a screenshot as an artifact of the run. |
+
+### Assertions
+
+| Step | Passes when |
+|---|---|
+| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). |
+| `expect_no_text: "words"` | The text is not on the page. |
+| `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. |
+| `expect_title: "words"` | The page title contains the words (`re:` works here too). |
+| `expect_visible: TARGET` | The element is visible. |
+| `expect_hidden: TARGET` | The element is hidden or absent. |
+| `expect_value: {target: TARGET, value: "x"}` | The field contains exactly `x`. |
+| `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
+
+Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms).
+
+### Smart steps (no AI)
+
+| Step | What it does |
+|---|---|
+| `crawl: {max_pages: 25, depth: 3}` | Visit every reachable page of the same origin (breadth first, starting from the current page and the project's known routes) and audit each one. Optional: `audits: [...]` to limit the audits, `start: [/a, /b]` extra start pages, `use_routes: false`. Logout, delete and download links are not followed; at most 3 pages per URL pattern (`/product/1`, `/product/2`, ...). |
+| `audit: [a11y, perf, layout, images, links, seo, security, i18n, visual]` | Audit the current page now (all audits if no list is given). |
+| `fuzz_forms: {max_forms: 8}` | Submit every form empty, with invalid values, with hostile and international text, and with a double click. Asks permission first. |
+| `keyboard_nav` | Press Tab through the page like a keyboard-only user. |
+| `not_found` | Open an address that cannot exist and check the answer. |
+| `slow_network` | Load the page on an emulated slow connection (about 400 kbit/s, 400 ms latency). |
+| `nav_resilience` | Back, forward and reload in the middle of a journey. |
+| `ask_agent: {kind: db_query, question: "..."}` | Hand one check to the coding agent that started the run (a database query after an order, a seeder, a command), within the capabilities it declared. See [protocol.md](protocol.md). |
+
+What each of these reports: [checks.md](checks.md).
+
+`goto`, `click`, `dblclick` and `hover` are done like a person: the mouse moves there and the page scrolls
+with the wheel, and `goto` clicks a visible link to that address when the page has one (settings
+`real_input` and `click_links` turn this off).
+
+### Vision (optional, needs a vision model)
+
+| Step | Meaning |
+|---|---|
+| `ask_vision: "Is the product photo fully visible?"` | Takes a screenshot and asks the vision model a yes/no question. "No" fails the step. Without a vision model the step is skipped (not failed). |
+
+## Healing: what happens when the page changes
+
+When a target is not found as written (after waiting for the step timeout), LeanQA tries, in order:
+
+1. **A heal remembered from an earlier run** of this project.
+2. **Fuzzy matching, locally.** The words of the target (name, label, text, placeholder, alt, title,
+   test id) are compared with the visible interactive elements of the page (their text, ARIA label,
+   label, placeholder, name, id, test id, title, alt). The best candidate is used only if it scores at
+   least 84% and beats the runner-up by at least 4 points; a matching role adds a little, a different
+   role costs a lot.
+3. **A text model**, only if AI is enabled and step 2 was not confident: the model gets a list of the
+   page's interactive elements (id, role, text, at most 40) and picks one or none. See [ai.md](ai.md).
+
+A heal is stored with a durable description of the element (test id, id, role + name, label,
+placeholder or text) and reused next time. The step is shown as **healed** (`~` in the terminal) and
+an `info` issue "Test target changed" tells you to update the scenario if the change is permanent.
+Targets with no words (pure CSS or XPath) cannot be healed.
+
+## Signing in
+
+LeanQA signs in by itself. When a page the run opens sends the browser to a sign-in screen, the screen
+is recognised from the page alone (a password field; or a phone, email or code field together with a
+sign-in address, a redirect, or a "Log in" / "ورود" heading or button), filled in and submitted. Flows
+in several steps (email, then password; phone number, then a code sent by SMS, including one box per
+digit) are followed step by step. The pages that only showed the sign-in screen are then opened again,
+signed in, and every later scenario starts with the same session.
+
+Where the details come from, first match wins:
+
+1. `LEANQA_SIGNIN_USER`, `LEANQA_SIGNIN_PASSWORD`, `LEANQA_SIGNIN_OTP` in the environment;
+2. the project's settings, *Sign in* section (`{"settings": {"signin": {"identifier": "...", "password":
+   "...", "otp": "..."}}}` through the API; the API never returns the password);
+3. the project's own code, when the app runs on your machine (`localhost`, `127.0.0.1`, `*.test`,
+   `*.local`): accounts written in seeders and fixtures (`database/seeders`, `db/seeds.rb`,
+   `prisma/seed.*`, ...), a fixed development code in config or `.env` (`fixed_code`, `OTP_TEST_CODE`,
+   ...) or in the tests, and an invite or referral code from a seeder. The log says which file each
+   value came from. At most 4 such values are tried per run, so an account is never locked; a refused
+   one moves on to the next or to asking. Turn off with `"signin_from_code": false`;
+4. asking: the run pauses (status `waiting_signin`) and the panel, the terminal (`leanqa run`) or the
+   requesting agent (`answer_signin`) is asked for exactly the fields the screen shows. The panel opens
+   the prompt on whatever page is showing with the cursor in its first field, its tab title blinks, and a
+   desktop notification appears (`LEANQA_NOTIFY`); in the test browser the awaited field is outlined
+   and a card says what the run is waiting for. Answers are
+   kept in memory for this run only unless *Remember* is ticked. *Continue without signing in* goes on
+   and reports the pages that could not be tested. When nobody is watching the run, it does not wait.
+
+To protect real accounts, a refused sign-in is tried twice at most, sign-in forms are left out of form
+testing, and the values are never shown in steps, errors or logs. A sign-in page reached through a
+plain link (no redirect) is only used when the details are already known, so a "Log in" link on a
+public page never triggers a question. A fixed verification code is only useful in test environments;
+otherwise the code is asked for each time.
+
+A screen that is unclear (only a phone or email field and one other hint) is shown to the cheapest
+configured text model as a short list of field labels, never values. Without a text model, such a
+screen is treated as an ordinary page and the run log says which model to add. Turn the whole feature
+off with `"auto_signin": false`.
+
+### Sign-in steps
+
+For screens the automatic sign-in cannot handle (captchas, single sign-on on another site), write the
+steps yourself in the project's settings (*Sign in → Advanced*). They run once at the start of a run,
+instead of the automatic sign-in.
+
+## Setup steps: run before every scenario
+
+Cookies and storage are cleared between scenarios, so each scenario starts logged out. To log in
+first, give the project **setup steps** in the project settings (panel) or through the API
+(`PATCH /api/projects/{id}` with `{"settings": {"setup_steps": "..."}}`). They are a YAML list of
+steps, run before every scenario and not shown as steps of their own:
+
+```yaml
+- goto: /login
+- fill: {target: {label: Email}, value: qa@example.com}
+- fill: {target: {label: Password}, value: test-password}
+- click: {role: button, name: Sign in}
+- expect_url: /dashboard
+```
+
+Use a dedicated test account. The values are stored in plain text in LeanQA's local database.
+
+## Viewports
+
+A scenario runs at the size given by `viewport:`. To check the same journey on a phone, copy it with
+`viewport: mobile`, or switch in the middle with a `viewport:` step. Layout, accessibility, image and
+visual checks are repeated per viewport; the other audits run once per page.
+
+## A non-English, right-to-left example
+
+Targets match the text people see, so scenarios work in any language:
+
+```yaml
+name: جستجوی محصول (موبایل)
+viewport: mobile
+tags: [fa, rtl]
+steps:
+  - goto: /fa
+  - expect_text: فروشگاه نمونه
+  - fill: {target: {placeholder: جستجو}, value: کتاب}
+  - press: Enter
+  - expect_url: re:q=
+  - click: {role: link, name: ورود}
+  - expect_visible: {role: button, name: ورود به حساب}
+```
+
+To make dates, numbers and `Accept-Language` match your audience, set the project's `locale` (for
+example `fa-IR`) and `timezone` (for example `Asia/Tehran`) settings.
+
+## Recording instead of writing
+
+The companion extension (loaded automatically into the test browser, or by hand from
+`src/leanqa/extension`) has a recorder: press *Start recording*, use the site, press *Stop*. Clicks,
+typing, selects, checkboxes, Enter and typed-in addresses become steps with semantic targets.
+Passwords are recorded as `"<password>"`. *Save to LeanQA* stores the result in a project. Details
+and limits: [`src/leanqa/extension/README.md`](../src/leanqa/extension/README.md).
+
+## Exporting to plain pytest + Playwright
+
+No lock-in: `GET /api/projects/{id}/export.py` returns every scenario of a project as a pytest file
+that uses only Playwright. Smart steps have no Playwright equivalent and become comments.
+
+```python
+"""Exported from LeanQA. Run with: pip install pytest-playwright && pytest"""
+import re
+
+from playwright.sync_api import Page, expect
+
+BASE_URL = 'http://127.0.0.1:8765'
+
+def test_sign_in(page: Page) -> None:
+    # Sign in
+    page.goto(BASE_URL + '/login')
+    page.get_by_label('Username').first.fill('demo')
+    page.get_by_label('Password').first.fill('demo123')
+    page.get_by_role('button', name='Sign in').first.click()
+    expect(page).to_have_url(re.compile('/dashboard', re.I))
+    expect(page.get_by_text('Welcome back').first).to_be_visible()
+```
+
+## Translating existing tests
+
+When you add a project folder, files that look like browser tests are translated line by line:
+Playwright (JS/TS and Python), Cypress, Selenium (Python, Java, JS) and WebdriverIO. Navigation,
+clicks, typing, checks, selects, key presses and common assertions are understood; `beforeEach`
+blocks become the first steps. The translation is deliberately conservative: a statement it does not
+understand is skipped, not guessed. Unit and API tests are not translated; their names are kept as
+hints for the planner. Re-analysing a project updates translated scenarios and keeps the ones you
+wrote.

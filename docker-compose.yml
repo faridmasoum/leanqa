@@ -1,0 +1,37 @@
+# LeanQA with Docker Compose.
+#
+#   docker compose up -d        start (the first run builds the image)
+#   open http://localhost:7878  the panel
+#   docker compose down         stop (your data stays in the "leanqa-data" volume)
+#
+# More: docs/docker.md
+
+name: leanqa                                  # project name: keeps container and volume names stable
+
+services:
+  leanqa:
+    build: .                                  # build the image from the Dockerfile in this folder
+    image: leanqa:local                       # name given to the image that is built
+    container_name: leanqa
+    ports:
+      # Only reachable from this computer. The panel has no login and can start processes,
+      # so do not change 127.0.0.1 to 0.0.0.0 unless you know who can reach the port.
+      - "127.0.0.1:${LEANQA_HOST_PORT:-7878}:7878"
+    volumes:
+      - leanqa-data:/data                     # database, screenshots, visual baselines
+      # The folder the panel's folder picker may open, read-only. Defaults to this folder;
+      # set LEANQA_PROJECTS_DIR=/path/to/your/code to point it elsewhere.
+      - "${LEANQA_PROJECTS_DIR:-.}:/projects:ro"
+    env_file:
+      - path: .env                            # optional: model keys and other settings (see .env.example)
+        required: false                       # no error when the file does not exist
+    extra_hosts:
+      # Apps running on your computer are reachable from the container at
+      # http://host.docker.internal:PORT (built in on Docker Desktop, added here for Linux).
+      - "host.docker.internal:host-gateway"
+    shm_size: "1gb"                           # Chromium needs more shared memory than the 64 MB default
+    init: true                                # reap the browser processes LeanQA starts
+    restart: unless-stopped                   # come back after a reboot unless you stopped it
+
+volumes:
+  leanqa-data:

@@ -1,0 +1,6 @@
+{
+  "name": "demo-shop",
+  "private": true,
+  "scripts": { "start": "python3 server.py 8765", "test:e2e": "playwright test" },
+  "devDependencies": { "@playwright/test": "^1.49.0" }
+}

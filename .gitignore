@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Node (the panel sources live in web/)
+node_modules/
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+npm-debug.log*
+
+# The built panel in src/leanqa/web_dist/ IS committed on purpose:
+# installing from git then works without Node.
+
+# Local configuration and data
+.env
+.env.*
+!.env.example
+.leanqa/
+leanqa-report.*
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+

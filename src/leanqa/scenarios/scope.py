@@ -1,0 +1,117 @@
+"""Testing one part of a project, and only that part: some pages, some checks, one component.
+
+An agent asks for it with ``paths`` (pages, ``/admin`` also covers what is under it, ``/orders/:id`` one level),
+``checks`` (which kinds of test), ``selector`` (one component on those pages) and ``follow_links`` (also the pages
+those pages link to, inside the same paths). The run then opens nothing outside the paths, runs exactly the checks
+asked for, and reports for each page and check whether it ran or why not (get_coverage).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .model import Scenario
+
+PAGE_AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
+# check name -> what it covers. Console errors and failed requests are always watched on every opened page.
+CHECKS: dict[str, str] = {
+    "a11y": "accessibility (axe-core): contrast, labels, roles, headings, landmarks",
+    "perf": "load timings: LCP, CLS, TTFB, page weight",
+    "layout": "sideways overflow, tiny tap targets, broken layout",
+    "images": "broken, stretched, oversized and blurry images",
+    "links": "broken links and redirects that lead nowhere",
+    "seo": "title, description, viewport, headings",
+    "security": "security headers, cookies, mixed content, password over http",
+    "i18n": "right-to-left text, garbled encoding, unrendered placeholders",
+    "visual": "pixel difference from the accepted baseline",
+    "clicks": "every button, tab, menu and dialog is clicked and its effect checked (dialog accessibility too)",
+    "forms": "empty, invalid, hostile (XSS) and double submissions; field rules; a valid submission. Needs consent",
+    "keyboard": "Tab order, focus traps, visible focus",
+    "slow_network": "the page on a slow mobile connection",
+    "nav_resilience": "back, forward and reload in the middle of the journey",
+    "not_found": "how the site answers an address that does not exist",
+    "api": "the app's own API calls: errors, leaked stack traces or secrets, answers without sign-in",
+    "mobile": "the same pages and checks again at phone size",
+    "tablet": "the same pages and checks again at tablet size",
+}
+DEFAULT_CHECKS = (*PAGE_AUDITS, "clicks", "forms", "keyboard", "api")
+
+
+class ScopeError(ValueError):
+    pass
+
+
+def clean_checks(checks: Any) -> list[str]:
+    if checks in (None, "", []):
+        return list(DEFAULT_CHECKS)
+    if isinstance(checks, str):
+        checks = [c.strip() for c in checks.replace(";", ",").split(",")]
+    names = [str(c).strip().lower() for c in checks if str(c).strip()]
+    unknown = [n for n in names if n not in CHECKS]
+    if unknown:
+        raise ScopeError(f"unknown checks {unknown}; known: {', '.join(CHECKS)}")
+    return list(dict.fromkeys(names))
+
+
+def clean_paths(paths: Any) -> list[str]:
+    if isinstance(paths, str):
+        paths = [p.strip() for p in paths.replace(";", ",").split(",")]
+    out = []
+    for raw in paths or []:
+        path = str(raw).strip()
+        if not path:
+            continue
+        if path.startswith(("http://", "https://")):
+            from urllib.parse import urlsplit
+
+            parts = urlsplit(path)
+            path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        if not path.startswith("/"):
+            path = "/" + path
+        out.append(path)
+    return list(dict.fromkeys(out))
+
+
+def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bool = False,
+                        selector: str = "") -> list[Scenario]:
+    """The scenarios that test exactly ``paths`` with exactly ``checks``. No paths: the whole site, only those
+    checks."""
+    whole = not paths
+    openable = [p for p in paths if ":" not in p and "*" not in p] or ["/"]
+    audits = [c for c in checks if c in PAGE_AUDITS]
+    crawl: dict[str, Any] = {
+        "start": openable, "depth": 3 if whole else (2 if follow_links else 0), "use_routes": whole,
+        "max_pages": 25 if whole or follow_links else len(openable), "audits": audits, "interact": "clicks" in checks,
+    }
+    steps: list[dict[str, Any]] = [{"crawl": crawl}]
+    if "forms" in checks:
+        steps.append({"fuzz_forms": {"max_forms": 8 if follow_links else max(4, 2 * len(openable))}})
+    for path in openable:
+        if "keyboard" in checks:
+            steps += [{"goto": path}, {"keyboard_nav": None}]
+        if "slow_network" in checks:
+            steps += [{"goto": path}, {"slow_network": None}]
+    if "nav_resilience" in checks:
+        steps += [{"goto": openable[0]}, {"nav_resilience": None}]
+    if "not_found" in checks:
+        steps.append({"not_found": None})
+    label = "the whole site" if whole else \
+        ", ".join(openable[:3]) + (f" and {len(openable) - 3} more" if len(openable) > 3 else "")
+    where = f" ({selector})" if selector else ""
+    scenarios = [Scenario.from_dict({"name": f"Requested: {label}{where}", "tags": ["scope"], "steps": steps})]
+    for viewport in ("mobile", "tablet"):
+        if viewport in checks:
+            small = {**crawl, "interact": False,
+                     "audits": [a for a in audits if a in ("a11y", "layout", "images", "visual")] or ["layout"]}
+            scenarios.append(Scenario.from_dict({"name": f"Requested: {label}{where} on a {viewport}",
+                                                 "viewport": viewport, "tags": ["scope"],
+                                                 "steps": [{"crawl": small}]}))
+    return scenarios
+
+
+def describe(scope: dict[str, Any]) -> str:
+    paths = ", ".join(scope.get("paths") or [])
+    line = ("the whole site" if not paths else f"only {paths}") + (" and the pages they link to inside those paths" if scope.get("follow_links") else "")
+    if scope.get("selector"):
+        line += f", inside {scope['selector']}"
+    return line + f"; checks: {', '.join(scope.get('checks') or DEFAULT_CHECKS)}"

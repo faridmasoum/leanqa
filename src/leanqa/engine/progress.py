@@ -1,0 +1,192 @@
+"""How far a run is, and how long it will still take. Pure Python, no AI: an agent reads it instead of guessing.
+
+The unit of work is a step. Smart steps (crawl, fuzz_forms, ...) weigh more, and a crawl reports progress inside
+itself page by page. Starting the app and signing in take a small fixed share at the start, so the percentage begins
+at zero and only ever goes up.
+
+The time left is built step by step: a step of a kind already finished in this run (a crawl, a goto) is expected to
+take as long as those did on average; a scenario none of whose kinds were measured yet takes as long as it did in
+earlier runs of the project; anything else uses this run's pace per unit of weight. So the estimate shrinks as work
+finishes, instead of growing whenever one long crawl skews the average. Time spent waiting for a person or the agent
+is left out.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+STEP_WEIGHT = {
+    "crawl": 8, "fuzz_forms": 6, "audit": 2, "keyboard_nav": 2, "slow_network": 2, "nav_resilience": 2,
+    "not_found": 1, "ask_vision": 2, "ask_agent": 1,
+}
+SETUP_SHARE = 5.0  # percent for starting the app and signing in
+PHASES = {"queued": 0.0, "starting": 1.0, "signing in": 3.0, "scenarios": SETUP_SHARE}
+DEFAULT_UNIT_S = 3.0  # a step's duration before anything has been measured
+
+
+def step_weight(action: str) -> float:
+    return float(STEP_WEIGHT.get(action, 1))
+
+
+class Progress:
+    def __init__(self, scenarios: list[tuple[str, list[str]]] | None = None,
+                 history: dict[str, float] | None = None, clock: Any = time.monotonic):
+        """``scenarios``: (name, [step actions]) in run order. ``history``: name -> seconds it took before."""
+        self.clock = clock
+        self.names = [name for name, _ in scenarios or []]
+        self.weights = [[step_weight(action) for action in actions] or [1.0] for _, actions in scenarios or []]
+        self.actions = [list(actions) or ["step"] for _, actions in scenarios or []]
+        self.measured: dict[str, list[float]] = {}  # step kind -> seconds each finished one took in this run
+        self.units = [sum(w) for w in self.weights]
+        self.total_units = sum(self.units) or 1.0
+        self.history = history or {}
+        self.started = clock()
+        self.phase = "queued"
+        self.index = 0  # 1-based scenario in progress; 0 before the first
+        self.step = 0  # steps finished in the current scenario
+        self.sub = 0.0  # fraction of the current step done (a crawl reports it)
+        self.ended = 0  # scenarios finished, counted from the start
+        self.done_units = 0.0  # units of finished scenarios
+        self.finished = False
+        self._waited = 0.0
+        self._wait_since: float | None = None
+        self._work_started: float | None = None  # active clock when the scenarios began
+        self._best = 0.0
+        self._step_started: float | None = None
+
+    # --- updates from the runner --------------------------------------------
+    def set_phase(self, phase: str) -> None:
+        self.phase = phase
+        if phase == "scenarios" and self._work_started is None:
+            self._work_started = self.active()
+
+    def scenario_started(self, index: int) -> None:
+        self.set_phase("scenarios")
+        self.index, self.step, self.sub = index, 0, 0.0
+        self._step_started = self.active()
+
+    def step_done(self) -> None:
+        self.step += 1
+        self.sub = 0.0
+        self._step_started = self.active()
+
+    def step_measured(self, action: str, seconds: float) -> None:
+        """A step of this kind finished and took ``seconds`` (waiting for someone excluded by the caller)."""
+        self.measured.setdefault(action, []).append(max(0.0, seconds))
+
+    def step_part(self, fraction: float) -> None:
+        self.sub = min(max(fraction, 0.0), 0.99)
+
+    def scenario_ended(self, index: int) -> None:
+        self.ended = max(self.ended, min(index, len(self.units)))
+        self.done_units = sum(self.units[: self.ended])
+        self.step, self.sub = 0, 0.0
+
+    def finish(self) -> None:
+        self.finished = True
+        self.resume()
+
+    # --- waiting for someone does not count --------------------------------------
+    def pause(self) -> None:
+        if self._wait_since is None:
+            self._wait_since = self.clock()
+
+    def resume(self) -> None:
+        if self._wait_since is not None:
+            self._waited += self.clock() - self._wait_since
+            self._wait_since = None
+
+    def active(self) -> float:
+        """Seconds of work so far, without the time spent waiting for a person or the agent."""
+        now = self.clock()
+        waiting = self._waited + (now - self._wait_since if self._wait_since is not None else 0.0)
+        return max(0.0, now - self.started - waiting)
+
+    # --- reading -----------------------------------------------------------------
+    def _current_units(self) -> float:
+        """Units done inside the scenario in progress (0 once it has ended)."""
+        if not (1 <= self.index <= len(self.weights)) or self.index <= self.ended:
+            return 0.0
+        weights = self.weights[self.index - 1]
+        done = sum(weights[: self.step])
+        if self.step < len(weights):
+            done += weights[self.step] * self.sub
+        return min(done, self.units[self.index - 1])
+
+    def units_done(self) -> float:
+        return min(self.done_units + self._current_units(), self.total_units)
+
+    def percent(self) -> int:
+        if self.finished:
+            return 100
+        if self.phase != "scenarios":
+            value = PHASES.get(self.phase, 0.0)
+        else:
+            value = SETUP_SHARE + (100.0 - SETUP_SHARE) * self.units_done() / self.total_units
+        self._best = max(self._best, min(value, 99.0))
+        return int(self._best)
+
+    def eta(self) -> float | None:
+        """Seconds of work left, or ``None`` before there is anything to base it on."""
+        if self.finished:
+            return 0.0
+        if not self.names:
+            return None
+        remaining = list(enumerate(zip(self.names, self.units, strict=False), 1))[self.ended:]
+        if self.phase != "scenarios" and not all(name in self.history for _, (name, _u) in remaining):
+            return None  # still starting, and no earlier run says how long the scenarios take
+        rate = self._unit_rate()
+        left = 0.0
+        for number, (name, units) in remaining:
+            actions = self.actions[number - 1] if number - 1 < len(self.actions) else ["step"]
+            weights = self.weights[number - 1] if number - 1 < len(self.weights) else [units]
+            current = number == self.index and self.index > self.ended
+            first = self.step if current else 0
+            if name in self.history and not any(a in self.measured for a in actions):
+                # Nothing of its kinds measured in this run yet: as long as it took before.
+                share = 1 - self._current_units() / units if current and units else 1.0
+                left += self.history[name] * share
+                continue
+            for i in range(first, len(actions)):
+                expected = self._step_seconds(actions[i], weights[i], rate)
+                if current and i == self.step:
+                    spent = self.active() - (self._step_started if self._step_started is not None
+                                             else (self._work_started or 0.0))
+                    by_part = expected * (1 - self.sub)
+                    expected = max(min(by_part, expected - spent), expected * 0.05)
+                left += expected
+        return max(left, 1.0)
+
+    def _step_seconds(self, action: str, weight: float, rate: float) -> float:
+        seen = self.measured.get(action)
+        if seen:
+            return sum(seen) / len(seen)
+        return weight * rate
+
+    def _unit_rate(self) -> float:
+        """Seconds per unit of weight, from the steps finished in this run (DEFAULT_UNIT_S before any)."""
+        seconds = sum(sum(v) for v in self.measured.values())
+        units = sum(step_weight(a) * len(v) for a, v in self.measured.items())
+        if units > 0 and seconds > 0:
+            return seconds / units
+        done = self.units_done()
+        if self._work_started is not None and done > 0:
+            return (self.active() - self._work_started) / done
+        return DEFAULT_UNIT_S
+
+    def snapshot(self) -> dict[str, Any]:
+        index = self.index
+        steps = len(self.weights[index - 1]) if 1 <= index <= len(self.weights) else 0
+        eta = self.eta()
+        return {
+            "percent": self.percent(),
+            "phase": "done" if self.finished else self.phase,
+            "scenario": self.names[index - 1] if 1 <= index <= len(self.names) else "",
+            "scenario_index": index,
+            "scenario_total": len(self.names),
+            "step_index": min(self.step + 1, steps) if steps and not self.finished else 0,
+            "step_total": steps if not self.finished else 0,
+            "elapsed_s": round(self.active(), 1),
+            "eta_s": None if eta is None else round(eta, 1),
+        }

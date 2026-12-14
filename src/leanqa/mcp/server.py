@@ -1,0 +1,1495 @@
+"""MCP server: lets coding agents hand their browser testing to LeanQA.
+
+Design goal: an agent should spend as few tokens as possible. Tool results are short plain text,
+details are fetched on demand, and anything LeanQA can decide locally it decides without asking.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from mcp.server.mcpserver import Context, MCPServer
+
+from .. import projectfile
+from ..core import ACTIVE, LeanQA, NotFound
+from ..scenarios import generator
+from ..scenarios.model import Scenario, ScenarioError
+from ..scenarios.reference import DSL_REFERENCE
+from . import protocol
+
+INSTRUCTIONS = f"""\
+LeanQA tests web applications in a real Chromium browser and reports defects with screenshots.
+Hand it your browser testing instead of driving a browser yourself: it costs you a few hundred tokens.
+LeanQA does the work in plain Python; you are only asked for what it cannot find by itself.
+
+Protocol {protocol.PROTOCOL_VERSION}, when the user says "connect to LeanQA":
+1. connect(project_path, url, capabilities, context). capabilities = what you can do for LeanQA:
+   read_code, db_query (read-only queries on the dev database), run_command, seed. context = 3-5 lines on
+   what the app is for and its main user journeys. Fill what the reply lists as missing with
+   set_project_context. Everything is remembered for later runs.
+2. Start a run with test_website or run_project. Every report ends with three lines:
+   STATE: running | needs_agent | needs_user | paused | done
+   PROGRESS: percent, scenario and step, issues so far, time left
+   NEXT: the exact call to make now.
+3. While STATE is running, call wait_run(run_id, wait_seconds) with the number NEXT suggests. The call
+   returns only when the run finishes, needs you, or the time is up: waiting costs no tokens. With a shell
+   you can instead run `leanqa wait RUN_ID` in the background (exit 0 passed, 1 problems, 2 needs input).
+4. STATE needs_agent: answer each REQUEST #id with answer_request (several at once: answer_requests), or
+   decline=true when you cannot. Kinds: question, plan, project_info, test_account, db_query, seed, command.
+   Never invent data: a declined request is better than a wrong answer.
+5. STATE needs_user: ask the user, then relay with answer_permission or answer_signin
+   (sign-in details only from the user, never invented; send every detail in one answer_signin call;
+   answer_signin skip=true continues without).
+6. STATE paused: a person paused the run (the bar in the tested page, the panel, or by closing the test window).
+   You are told once, with who and where the run stopped. Do nothing unless the user asks: they resume it
+   themselves; on their word use resume_run or cancel_run. A run a person cancelled ends with CANCELLED BY.
+   Every report lists USER ACTIONS: what a person did (paused, resumed, stopped, closed the window, hid the bar,
+   answered or refused something in the panel, changed settings), where the run was, and the effect on the
+   results. wait_run returns as soon as a person acts. Tell your user each NEW one; never undo it or restart the
+   run on your own.
+7. STATE done: read issues with list_issues / get_issue (grouped by rule; min_severity to narrow), fix the
+   code, run again to verify. Read the COVERAGE and SCOPE lines before you say something was tested: SCOPE
+   INCOMPLETE means some checks did not run on some pages; get_coverage(run_id) says which and why. Never
+   report a part as tested when the coverage says it was not.
+
+Testing one part: when the user asks to test a page, a feature or a component, pass paths=[...] (and
+checks=[...], selector="...", follow_links) to test_website or run_project. Exactly that part is opened and
+exactly those checks run; get_capabilities lists every check and what LeanQA does not test.
+Settings per project: get_settings(project_id) and update_project_settings(project_id, {...}) (AI mode, budget,
+pace, which checks, real mouse input, opening pages by clicking links, timeouts...). Other projects keep theirs.
+Pages are used like a person would: the mouse moves to what it clicks, pages scroll with the wheel, links are
+clicked rather than their address opened (settings real_input and click_links turn this off).
+No model configured in LeanQA (connect and get_ai_status say so): tell the user once that adding a cheap or local
+model in the panel (Settings > Models) saves your tokens, and meanwhile answer LeanQA's REQUESTs yourself.
+
+Each project gets one Chrome window, kept open between runs; a bar in the page shows the progress.
+
+Unattended runs (no person in the loop): the project declares its answers in leanqa.yml in its root
+(get_project_file_format): how LeanQA starts the app on a throwaway database (env, setup, start, ready_url,
+teardown; teardown also runs after a failure or a cancel), test accounts per role (their values come from
+`secrets` passed to run_project / test_website for that run only, from the file signin.env_file names, or from
+LeanQA's environment; scenarios write them as ${{NAME}}; none is ever stored), whether forms may be submitted, which outside hosts the browser may reach,
+values for route parameters, the minimum severity to report. For Laravel, routes come from
+`php artisan route:list` when PHP and vendor/ are there (full URIs and middleware), else from the route files. With `unattended: true` a run never waits: one run_project call returns the finished report.
+The same keys can be passed as `settings` to run_project / test_website.
+After a change, pass changed_files (output of `git diff --name-only`) to test the affected pages first, or only
+them with only_changed=true. Reports list only issues that are new since the baseline: accept_baseline(run_id)
+once accepts what is there now (and how the pages look). list_untested(run_id) says why each route was not
+tested. In scripts: `leanqa run --project ID --fail-on high` exits 1 on new issues at that severity or worse
+(install the command once with `uv tool install leanqa` or `pipx install leanqa`; connect prints how to call it).
+Side effects, one rule for all: what leanqa.yml declares wins (also a "no"); approve_side_effects=true allows what
+the file leaves open; an unattended run takes "no" for the rest; otherwise the run asks once before it starts.
+
+Pass or fail: a scenario fails when its page crashes (an uncaught exception from the app's own scripts while a step
+runs, or an empty main area after loading), even if its own checks passed. A signed-in page that suddenly shows the
+sign-in form is reported as "the session ended during the run", with the request just before it. LeanQA never
+opens links that change state (sign out, delete, a nonce or CSRF token in the address) and checks links without the
+session's cookies; routes.exclude and audits.links (false, or {{exclude: [...]}}) narrow it further.
+Third-party: with scope.scripts in leanqa.yml (e.g. ["/wp-content/plugins/my-plugin/"]), errors from any other
+script (other plugins, trackers, CDNs) are grouped as third-party, kept out of the report and of pass/fail;
+list_issues(run_id, third_party=true) shows them.
+WordPress: connect on a plugin or theme folder reads add_menu_page / add_submenu_page (admin screens, signed in),
+register_rest_route (REST routes under /wp-json/, listed, never opened as pages) and add_shortcode. LeanQA does not
+start WordPress: run one (`npx @wordpress/env start`, or Docker) and give its URL. leanqa.yml `signin.preset:
+wordpress` signs in at /wp-login.php; get_project_file_format(project_path) suggests the whole file.
+A crawl step inside a scenario starts at the page the scenario is on, keeps its session, and with max_pages: 1 only
+clicks that page's controls; stay_under: "/wp-admin/admin.php?page=my-plugin" (or "here") keeps it in one area.
+
+Load and stress tests (get_load_test_format): start_load_test(project_id, kind=smoke|load|stress|spike|soak|burst,
+users, duration_s, paths or targets, thresholds) runs simulated visitors as a run of its own: wait_run,
+pause_run, resume_run and cancel_run control it like any run. get_load_stats(run_id) gives live numbers (visitors,
+requests/s, p50/p95/p99, failures, stage); adjust_load(run_id, users=, rps=, extend_s=, next_stage=) changes it
+while it runs. The report gives the breaking point (stress), where rate limiting starts and who sent the 429,
+recovery after a spike, slowdown over time (soak), and races (burst: identical writes at the same instant). Load is
+sent only to this machine and private networks unless the user agrees (load.allow_hosts or user_confirmed=true);
+writes (POST...) need the user's consent too.
+
+Testing tips: test_website(url, goal) takes plain goals ("everything", "forms", "accessibility on mobile").
+For a user journey, write it yourself as `scenarios` (get_scenario_format): exact, and free. A scenario
+step `ask_agent` hands you a check LeanQA cannot do, such as a database query after a purchase.
+
+What LeanQA does without any AI: crawls and audits every page (console errors, failed requests,
+accessibility, layout on desktop/tablet/phone, images, links, SEO, security headers, encoding, visual
+regression); attacks every form (empty, invalid, hostile, repeated); keyboard navigation, unknown
+addresses, slow network, back/forward/reload; reads a project folder in any language (stack, routes,
+how to start it, seeded test accounts) and converts Playwright / Cypress / Selenium tests.
+"""
+
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def _path(url: str) -> str:
+    parts = urlsplit(url)
+    return (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+
+def _issue_line(issue: dict[str, Any]) -> str:
+    return f"[{issue['severity']}] {issue['kind']}: {issue['title'][:150]} ({_path(issue['url'])}) #{issue['id']}"
+
+
+def _group_lines(issues: list[dict[str, Any]], limit: int) -> list[str]:
+    """One line per rule: the same finding on several pages is one line with its pages, not one line per page."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for issue in issues:
+        groups.setdefault(issue.get("rule") or issue["fingerprint"], []).append(issue)
+    lines = []
+    for members in list(groups.values())[:limit]:
+        first = members[0]
+        pages: list[str] = []
+        for issue in members:
+            for url in [issue["url"], *((issue.get("details") or {}).get("pages") or [])]:
+                path = _path(url) if url else ""
+                if path and path not in pages:
+                    pages.append(path)
+        title = (first["title"][:120] if len(members) == 1 else
+                 (first.get("rule") or "").split(":", 1)[-1][:120] or first["title"][:120])
+        where = pages[0] if len(pages) == 1 else (f"{len(pages)} pages: {', '.join(pages[:3])}"
+                                                 + ("…" if len(pages) > 3 else "")) if pages else ""
+        lines.append(f"[{first['severity']}] {first['kind']}: {title}" + (f" ({where})" if where else "")
+                     + f" #{first['id']}")
+    return lines
+
+
+def _ai_line(ai: dict[str, Any], tokens: int) -> str:
+    """Model calls with their tokens, kept apart from cached answers and questions to the agent (which spend none)."""
+    cached, agent = int(ai.get("cached") or 0), int(ai.get("agent") or 0)
+    model = max(0, int(ai.get("calls") or 0) - cached - agent)
+    parts = [f"{model} model call{'s' if model != 1 else ''} ({tokens} tokens, ${float(ai.get('cost_usd') or 0):.4f})"]
+    if cached:
+        parts.append(f"{cached} answered from cache (0 tokens)")
+    if agent:
+        parts.append(f"{agent} question{'s' if agent != 1 else ''} to you")
+    return ", ".join(parts)
+
+
+def _setup_line(run_id: str, permission: dict[str, Any]) -> str:
+    return (f"SETUP #{permission['id']}: {permission['detail']}. Ask the user once, then answer_run_setup('{run_id}', "
+            "start_app=true|false, submit_forms=true|false, signin='skip'|'ask'). Declaring these in leanqa.yml "
+            "avoids the question next time.")
+
+
+def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) -> str:
+    """A compact, token-frugal description of a run: what is new since the baseline, and only that."""
+    run = core.run_detail(run_id)
+    status = run["status"]
+    lines = [f"Run {run_id}: {status.upper()}"]
+    summary = run.get("summary") or {}
+    if summary:
+        sc, ai = summary["scenarios"], summary["ai"]
+        tokens = int(ai.get("tokens_in") or 0) + int(ai.get("tokens_out") or 0)
+        roles = summary.get("roles") or []
+        lines[0] += (
+            f" in {summary['duration_ms'] / 1000:.0f}s. Scenarios: {sc['passed']}/{sc['total']} passed"
+            + (f" ({sc['skipped']} skipped)" if sc.get("skipped") else "")
+            + f". Pages: {summary['pages']}" + (f" (roles: {', '.join(roles)})" if roles else "")
+            + f". AI: {_ai_line(ai, tokens)}."
+        )
+    if run.get("error"):
+        lines.append(f"Error: {run['error']}")
+    stopped = summary.get("stopped") or {}
+    if status == "cancelled" and stopped:
+        lines.append(f"CANCELLED BY: {protocol.who(stopped.get('by', ''))}, at "
+                     f"{protocol.where_line(stopped.get('progress') or {})}. The results below cover what ran before.")
+    options = run.get("options") or {}
+    if options.get("scope"):
+        from ..scenarios.scope import describe
+
+        lines.append(f"SCOPE: {describe(options['scope'])}.")
+    lines += _user_action_lines(core, run_id)
+    state = protocol.state_of(status)
+    if status in ACTIVE:
+        progress = run["progress"]
+        lines.append(f"Panel: {panel_url}/runs/{run_id}")
+        lines.append(f"STATE: {state}")
+        lines.append(protocol.progress_line(progress, len(run["issues"])))
+        if options.get("kind") == "load":
+            lines += live_load_lines(core, run_id)
+        for question in run["questions"]:
+            lines += protocol.request_lines(question)
+        for permission in run["permissions"]:
+            if permission["kind"] == "run_setup":
+                lines.append(_setup_line(run_id, permission))
+            else:
+                lines.append(f"PERMISSION #{permission['id']} needs the user's consent (answer_permission): "
+                             f"{permission['detail']}")
+        for request in run.get("signin_requests") or []:
+            wanted = ", ".join(f["label"] for f in request["fields"])
+            lines.append(f"SIGNIN #{request['id']} {request['url']} asks for: {wanted}. Ask the user, then "
+                         "answer_signin (or answer_signin with skip=true).")
+        wait = f"wait_run('{run_id}', wait_seconds={protocol.suggest_wait(progress['eta_s'], _wait_limit(core))})"
+        paused = run.get("paused")
+        if state == "paused" and paused:
+            core.pause_told(run_id, paused)  # said once: later waits hold quietly until it resumes or ends
+            lines.append(f"PAUSED BY: {protocol.who(paused['by'])}"
+                         + (f" ({paused['reason']})" if paused.get("reason") else "")
+                         + f", at {protocol.where_line(paused.get('progress') or progress)}.")
+            lines.append(f"NEXT: do nothing unless the user tells you to. They resume it from the test bar or the "
+                         f"panel; on their word use resume_run('{run_id}') or cancel_run('{run_id}'). "
+                         f"wait_run('{run_id}', wait_seconds={_wait_limit(core)}) holds until it resumes or ends.")
+        elif state == "needs_agent":
+            lines.append(f"NEXT: answer the requests above, then {wait}.")
+        elif state == "needs_user":
+            lines.append(f"NEXT: ask the user, relay the answer, then {wait}.")
+        else:
+            lines.append(f"NEXT: {wait}.")
+        return "\n".join(lines)
+
+    compare = core.compare(run_id) if summary else None
+    if compare is not None:
+        hidden = f" ({compare['below']} below {compare['min_severity']} not shown)" if compare["below"] else ""
+        line = f"New: {len(compare['new'])}{hidden} · fixed: {len(compare['fixed'])} · still open: {compare['open']}"
+        if not compare["baseline"]:
+            line += " (no baseline yet; accept_baseline(run_id) stops reporting these again)"
+        lines.append(line)
+    impact = (run.get("options") or {}).get("impact") or {}
+    if impact:
+        lines.append(f"Changed files: {impact.get('files', 0)} -> {len(impact.get('paths') or [])} pages tested first"
+                     + (f"; {len(impact['unmapped'])} could affect every page (e.g. {impact['unmapped'][0]}), so all "
+                        "were tested" if impact.get("unmapped") else ""))
+    untested = summary.get("untested") or {}
+    if untested.get("total"):
+        reasons = ", ".join(f"{k} {v}" for k, v in sorted(untested["by_reason"].items(), key=lambda kv: -kv[1]))
+        lines.append(f"Untested routes: {untested['total']} ({reasons}): list_untested('{run_id}').")
+    blocked = summary.get("blocked") or []
+    if blocked:
+        lines.append("Blocked outside requests: " + ", ".join(f"{b['host']} x{b['count']}" for b in blocked[:4])
+                     + (f" and {len(blocked) - 4} more hosts" if len(blocked) > 4 else ""))
+    lines += _coverage_lines(summary, run_id)
+    lines += load_lines(summary.get("load"), run_id)
+    third = (summary.get("issues") or {}).get("third_party") or {}
+    if third.get("total"):
+        sources = ", ".join(f"{k} ×{v}" for k, v in sorted(third["by_source"].items(), key=lambda kv: -kv[1])[:3])
+        lines.append(f"Third-party: {third['total']} issues from scripts outside scope.scripts ({sources}); not in "
+                     f"this report or in pass/fail: list_issues('{run_id}', third_party=true).")
+    for notice in (summary.get("notices") or [])[:3]:
+        hint = " [a text model would decide this]" if notice.get("needs_model") else ""
+        lines.append(f"Note: {notice['title']}{hint}. {notice['detail'][:140]}")
+    failed = [r for r in run["results"] if r["status"] == "failed"]
+    if failed:
+        lines.append("Failed scenarios:")
+        lines += [f"- {r['name']}: {r['error'][:200]}" for r in failed[:5]]
+    lines.append(f"Panel: {panel_url}/runs/{run_id}")
+    lines.append(f"STATE: {state}")
+    shown = compare["shown"] if compare is not None else run["issues"]
+    if shown:
+        lines.append("New issues (worst first):" if compare is not None else "Issues (worst first):")
+        lines += _group_lines(shown, max_issues)
+        lines.append(f"NEXT: get_issue(id) for detail and screenshot; list_issues('{run_id}', new_only=true) for all; "
+                     "fix, then run again.")
+    elif status == "passed" or (compare is not None and status == "failed" and not failed):
+        lines.append("No new issues." if compare is not None and compare["baseline"] else
+                     ("No issues found." if not run["issues"] else "No new issues above the minimum severity."))
+    lines += _no_model_lines(core, summary, run.get("project_id") or "")
+    return "\n".join(lines)
+
+
+def _user_action_lines(core: LeanQA, run_id: str) -> list[str]:
+    """What people did during the run, so the agent can tell its user and never acts against them. New ones are
+    marked; each is reported as new exactly once."""
+    actions = core.user_actions(run_id)
+    if not actions:
+        return []
+    new = {a.get("n") for a in core.untold_user_actions(run_id)}
+    core.user_actions_told(run_id)
+    lines = ["USER ACTIONS (done by a person, not by you; tell your user, and do not undo them or restart the run "
+             "unless they ask):"]
+    for action in actions[-12:]:
+        where = protocol.where_line(action.get("progress") or {})
+        lines.append(f"- {'NEW ' if action.get('n') in new else ''}{protocol.who(action.get('by', ''))} "
+                     f"{protocol.action_text(action.get('kind', ''))}"
+                     + (f" ({action['detail']})" if action.get("detail") else "")
+                     + f" at {where}" + (f". Effect: {action['effect']}" if action.get("effect") else "") + ".")
+    if len(actions) > 12:
+        lines.insert(1, f"- ({len(actions) - 12} earlier actions: get_user_actions('{run_id}'))")
+    return lines
+
+
+def _coverage_lines(summary: dict[str, Any], run_id: str) -> list[str]:
+    coverage = summary.get("coverage") or {}
+    pages = coverage.get("pages") or []
+    lines = []
+    if pages:
+        gaps = coverage.get("gaps", 0)
+        lines.append(f"COVERAGE: {len(pages)} pages. " + (
+            "SCOPE COMPLETE: every requested check ran on each." if not gaps else
+            f"SCOPE INCOMPLETE: {gaps} check(s) did not run somewhere; get_coverage('{run_id}') says which and why. "
+            "Do not report those parts as tested."))
+    if coverage.get("inert_links"):
+        lines.append(f"Links that did nothing when clicked: {len(coverage['inert_links'])} (reported as issues).")
+    api = summary.get("api") or {}
+    if api.get("called") or api.get("untested"):
+        lines.append(f"API: {len(api.get('called') or [])} endpoint(s) called by the pages and checked"
+                     + (f"; {len(api['untested'])} documented endpoint(s) no page called, so not tested "
+                        f"(get_coverage('{run_id}'))" if api.get("untested") else "") + ".")
+    return lines
+
+
+def _no_model_lines(core: LeanQA, summary: dict[str, Any], project_id: str) -> list[str]:
+    """No model configured: the full advice once per project (connect also gives it), then one short line."""
+    if not summary or core.router().text_enabled:
+        return []
+    if project_id and core.db.get_knowledge(project_id, "told:no_model") is None:
+        core.db.set_knowledge(project_id, "told:no_model", "1")
+        return ["AI: no model in LeanQA; tell the user once a model saves your tokens (get_ai_status)."]
+    return ["AI: no model in LeanQA (get_ai_status)."]
+
+
+NO_MODEL_TIP = (
+    "LeanQA still ran every local check (they need no AI) and sent the few decisions it could not make to you as "
+    "REQUESTs. TELL THE USER: adding a cheap or local model in the LeanQA panel (Settings > Models; Ollama or any "
+    "OpenAI-compatible API) lets LeanQA answer those itself, so this agent spends fewer tokens. Until then you save "
+    "tokens by: waiting with wait_run (free), testing only what changed (paths=[...] or changed_files with "
+    "only_changed=true), asking only the checks needed (checks=[...]), list_issues with min_severity, accept_baseline "
+    "so only new issues are reported, and writing journeys yourself as scenarios instead of a goal.")
+
+
+def _wait_limit(core: LeanQA) -> int:
+    return max(1, int(core.settings.agent_wait_max_s))
+
+
+def _capped_note(core: LeanQA, run_id: str, capped: bool) -> str:
+    """Say so when a wait was cut to the most one call may wait, and the run is still going."""
+    if not capped or core.run(run_id)["status"] not in ACTIVE:
+        return ""
+    return (f"Waited {_wait_limit(core)}s, the most one call waits (LEANQA_AGENT_WAIT_MAX_S); the run is still going. "
+            "Call wait_run again to keep waiting.\n")
+
+
+def _secrets(raw: Any) -> dict[str, str] | None:
+    """The ``secrets`` argument: {NAME: value}, or JSON text of it."""
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(raw, dict):
+        return None
+    return {str(k): str(v) for k, v in raw.items() if v is not None}
+
+
+def _literal_secret_warning(scenario_yaml: str) -> str:
+    """A password typed into a saved scenario is stored with it: point to ${NAME} instead."""
+    from ..scenarios.model import SECRET_FIELD
+
+    try:
+        scenarios = parse_scenarios(scenario_yaml)
+    except ScenarioError:
+        return ""
+    for scenario in scenarios:
+        for step in scenario.steps:
+            if step.action == "fill" and step.target is not None and isinstance(step.value, str) and step.value \
+                    and "${" not in step.value and SECRET_FIELD.search(step.target.describe()):
+                return ("\nWARNING: a password-like field is filled with a literal value, which is now stored with "
+                        "the scenario. Write ${QA_ADMIN_PASSWORD} (any NAME) instead and pass the value as "
+                        "run_project(secrets={...}) or in signin.env_file; update_scenario to replace it.")
+    return ""
+
+
+def live_load_lines(core: LeanQA, run_id: str, full: bool = False) -> list[str]:
+    """The LOAD line of a running load test."""
+    try:
+        stats = core.load_stats(run_id)
+    except (ValueError, NotFound):
+        return []
+    live = stats.get("live")
+    if not live:
+        return ["LOAD: starting (signing in or waiting for the app)."]
+    recent = live.get("last_10s") or {}
+    line = (f"LOAD: {live['kind']}, stage {live['stage']}/{live['stages']}, {live['users']} visitors"
+            + (f" (held at {live['manual_users']} by adjust_load)" if live.get("manual_users") is not None else "")
+            + f", {recent.get('rps', 0)} req/s, p95 {recent.get('p95_ms')}ms, "
+            f"{recent.get('error_rate', 0):.1%} failed, {recent.get('limited', 0)} rate-limited (last 10s); "
+            f"{protocol.duration(live['elapsed_s'])} of {protocol.duration(live['planned_s'])}"
+            + (", PAUSED" if live.get("paused") else ""))
+    lines = [line]
+    if full:
+        total = live.get("total") or {}
+        lines.append(f"So far: {total.get('requests', 0)} requests, p50 {total.get('p50_ms')}ms, p95 "
+                     f"{total.get('p95_ms')}ms, p99 {total.get('p99_ms')}ms, answers {total.get('statuses')}"
+                     + (f", errors {total.get('errors')}" if total.get("errors") else ""))
+        if live.get("broke"):
+            lines.append(f"Broke at stage {live['broke']['stage']}: {live['broke']['why']}")
+        lines.append(f"NEXT: adjust_load('{run_id}', users=..|rps=..|extend_s=..|next_stage=true), "
+                     f"pause_run / resume_run / cancel_run('{run_id}'), or wait_run('{run_id}').")
+    return lines
+
+
+def load_lines(result: dict[str, Any] | None, run_id: str, full: bool = False) -> list[str]:
+    """What a finished load test found: totals, the breaking point, rate limiting, and per stage when ``full``."""
+    if not result:
+        return []
+    total = result.get("total") or {}
+    lines = [f"LOAD {result['kind']}: {total.get('requests', 0)} requests, peak {total.get('users', 0)} visitors, "
+             f"{total.get('rps', 0)} req/s average, p50 {total.get('p50_ms')}ms / p95 {total.get('p95_ms')}ms / "
+             f"p99 {total.get('p99_ms')}ms, {total.get('error_rate', 0):.1%} failed"
+             + (f", {total.get('limited')} rate-limited" if total.get("limited") else "")
+             + (f". {result['aborted']}" if result.get("aborted") and result["aborted"] != "stopped" else "") + "."]
+    if result.get("broke"):
+        broke = result["broke"]
+        lines.append(f"Breaking point: {broke['users']} visitors ({broke['why']}, {broke['rps']} req/s).")
+    limited = result.get("rate_limited")
+    if limited:
+        headers = ", ".join(f"{k}: {v}" for k, v in (limited.get("headers") or {}).items())
+        lines.append(f"Rate limiting from {limited['at_s']}s at about {limited['rps_before']} req/s"
+                     + (f" ({headers})" if headers else "") + ".")
+    burst = result.get("burst")
+    if burst:
+        lines.append(f"Burst {burst['target']}: " + "; ".join(
+            f"round {r['round']}: {r['accepted']}/{r['sent']} accepted {r['statuses']}" for r in burst["rounds"]))
+    if full:
+        for stage in result.get("stages") or []:
+            lines.append(f"- stage {stage['index']}: {stage['users']} visitors, {stage['rps']} req/s, p95 "
+                         f"{stage['p95_ms']}ms, {stage['error_rate']:.1%} failed, {stage['limited']} limited")
+        for probe in (result.get("browser") or [])[:10]:
+            lines.append(f"- browser at {probe['t']}s with {probe['users']} visitors: "
+                         + (f"page loaded in {probe.get('load_ms')}ms (TTFB {probe.get('ttfb_ms')}ms)"
+                            if "load_ms" in probe else f"failed: {probe.get('error')}"))
+    elif result.get("stages"):
+        lines.append(f"Per stage and over time: get_load_stats('{run_id}').")
+    return lines
+
+
+def parse_scenarios(raw: Any) -> list[Scenario]:
+    """Accept YAML text, one scenario object, or a list of them. Raises ScenarioError when invalid."""
+    if raw in (None, "", []):
+        return []
+    if isinstance(raw, str):
+        import yaml
+
+        try:
+            raw = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            raise ScenarioError(f"invalid YAML: {str(exc).splitlines()[0]}") from exc
+    if isinstance(raw, dict) and "scenarios" in raw:
+        raw = raw["scenarios"]
+    items = raw if isinstance(raw, list) else [raw]
+    if items and all(isinstance(i, dict) and "name" not in i and len(i) == 1 for i in items):
+        items = [{"name": "Agent scenario", "steps": items}]  # a bare list of steps
+    return [Scenario.from_dict(item) for item in items]
+
+
+def _scope(paths: Any, checks: Any, selector: str, follow_links: bool) -> dict[str, Any] | None:
+    """The part of the project an agent asked to test; None for the whole thing with every check. Raises
+    ScopeError for an unknown check."""
+    from ..scenarios import scope as scoping
+
+    paths = scoping.clean_paths(_as_list(paths) if isinstance(paths, str) else paths)
+    named = _as_list(checks) if isinstance(checks, str) else (checks or [])
+    if not paths and not named and not selector:
+        return None
+    return {"paths": paths, "checks": scoping.clean_checks(named), "selector": (selector or "").strip(),
+            "follow_links": bool(follow_links)}
+
+
+async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: Any = None, project_path: str = "",
+                        wait_seconds: int = 45, approve_side_effects: bool = False, panel_url: str = "",
+                        settings: Any = None, unattended: bool = False, paths: Any = None, checks: Any = None,
+                        selector: str = "", follow_links: bool = False, secrets: dict[str, str] | None = None) -> str:
+    """Shared by the MCP tool and the REST endpoint for agents without MCP."""
+    if not url or not url.startswith(("http://", "https://")):
+        return "Give the URL where the app is running, including http:// (for example http://localhost:3000)."
+    url = url.rstrip("/")
+    try:
+        custom = parse_scenarios(scenarios)
+    except ScenarioError as exc:
+        return f"The scenarios are not valid: {exc}\n\nFormat:\n{DSL_REFERENCE}"
+    from ..scenarios.scope import CHECKS, ScopeError
+
+    try:
+        scope = _scope(paths, checks, selector, follow_links)
+    except ScopeError as exc:
+        return f"{exc}. Each check: " + "; ".join(f"{k}: {v}" for k, v in CHECKS.items())
+
+    base = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
+    project = core.find_project_by_url(base)
+    if project is None:
+        try:
+            project = await core.create_project(path=project_path, base_url=base, with_outline=False)
+        except ValueError as exc:
+            return str(exc)
+    elif project_path and not project["path"]:
+        project = await core.create_project(path=project_path, base_url=base, with_outline=False)
+
+    planned, needs_flow = generator.scenarios_for_goal(goal) if (goal or not custom) and not scope else ([], False)
+    notes: list[str] = []
+    if goal and not scope:
+        notes.append("PLAN: your goal was read as: " + ", ".join(s.name for s in planned)
+                     + (" + a user journey" if needs_flow else "")
+                     + ". For an exact selection pass paths=[...] and/or checks=[...] instead of a goal.")
+    if needs_flow and not custom:
+        router = core.router()
+        flows = await generator.plan_with_ai(router, project, goal) if router.text_enabled else []
+        if flows:
+            planned = flows + planned
+            notes.append(f"Planned {len(flows)} journey scenario(s) from your goal with the cheapest configured model.")
+        elif not planned:
+            return (
+                "STATE: needs_agent (request kind: plan)\n"
+                "Your goal describes a user journey. LeanQA has no text model configured, so it will not guess the "
+                "steps. Write them yourself in this format (cheapest and exact):\n\n" + DSL_REFERENCE
+                + f"\nNEXT: test_website(url='{url}', scenarios=<your YAML>)."
+            )
+        else:
+            notes.append("The journey in your goal was not tested (no text model configured). Pass it as "
+                         "`scenarios` (see get_scenario_format) to cover it.")
+    if urlsplit(url).path not in ("", "/"):
+        for scenario in custom + planned:  # start journeys and crawls from the page the agent pointed at
+            if scenario.steps and scenario.steps[0].action == "crawl":
+                value = dict(scenario.steps[0].value or {})
+                value["start"] = [_path(url), *value.get("start", [])]
+                scenario.steps[0].value = value
+    try:
+        run = await core.start_run(project["id"], scenarios=custom + planned, options={
+            "agent": True, "goal": goal, "auto_approve": approve_side_effects,
+            "settings": _with_unattended(settings, unattended), **({"scope": scope} if scope else {}),
+        }, secrets=_secrets(secrets))
+    except ValueError as exc:
+        return str(exc)
+    await _wait(core, run["id"], wait_seconds)
+    report = run_report(core, run["id"], panel_url)
+    return "\n".join([*notes, report]) if notes else report
+
+
+def _with_unattended(settings: Any, unattended: bool) -> Any:
+    if not unattended:
+        return settings
+    merged = projectfile.coerce_settings(settings)
+    return {**merged, "unattended": True}
+
+
+def _as_list(value: Any) -> list[str]:
+    if value in (None, ""):
+        return []
+    if isinstance(value, str):
+        return [line.strip() for line in value.replace(",", "\n").splitlines() if line.strip()]
+    return [str(v) for v in value]
+
+
+TICK_S = 5.0  # while waiting, how often progress is reported to a client that asked for it
+
+
+async def _wait(core: LeanQA, run_id: str, seconds: float,
+                on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None) -> bool:
+    """Hold until the run finishes, needs the agent or the user, or ``seconds`` pass. It sleeps on the run's change
+    signal instead of polling, so a long wait costs nothing; ``on_progress`` gets a snapshot every few seconds.
+    Returns True when ``seconds`` was more than one call may wait (LEANQA_AGENT_WAIT_MAX_S) and it was cut."""
+    capped = float(seconds) > _wait_limit(core)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, min(float(seconds), float(_wait_limit(core))))
+    while True:
+        status = core.run(run_id)["status"]
+        if status not in ACTIVE or _needs_input(core, run_id, status) or core.untold_user_actions(run_id):
+            return False  # also when a person did something: the agent hears about it at once
+        left = deadline - loop.time()
+        if left <= 0:
+            return capped
+        await core.wait_for_change(run_id, min(left, TICK_S))
+        if on_progress is not None:
+            try:
+                await on_progress(core.progress(run_id))
+            except Exception:
+                pass  # a client that cannot take progress notifications must not break the wait
+
+
+def _needs_input(core: LeanQA, run_id: str, status: str) -> bool:
+    """Is something actually waiting for an answer? Right after an answer the status still says "waiting" until
+    the run picks the answer up; a wait that returned then would only make the agent call again."""
+    if status == "waiting_agent":
+        return bool(core.db.one("SELECT id FROM questions WHERE run_id = ? AND status = 'pending'", [run_id]))
+    if status == "waiting_permission":
+        return bool(core.db.one("SELECT id FROM permissions WHERE run_id = ? AND status = 'pending'", [run_id]))
+    if status == "waiting_signin":
+        return bool(core.signin_requests(run_id))
+    if status == "paused":
+        return not core.pause_was_told(run_id)  # tell the agent once, then hold quietly
+    return False
+
+
+def _reporter(ctx: Context | None) -> Callable[[dict[str, Any]], Awaitable[None]] | None:
+    """MCP progress notifications for clients that sent a progress token (a no-op for the others)."""
+    if ctx is None:
+        return None
+
+    async def report(progress: dict[str, Any]) -> None:
+        message = f"{progress['percent']}%"
+        if progress.get("scenario"):
+            message += f" {progress['scenario']}"
+        if progress.get("eta_s") is not None:
+            message += f", about {protocol.duration(progress['eta_s'])} left"
+        await ctx.report_progress(progress["percent"], 100, message)
+
+    return report
+
+
+# --- the handshake ----------------------------------------------------------------------------------------------
+async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", capabilities: Any = None,
+                        context: str = "", agent_name: str = "") -> str:
+    """Find or register the project, record what the agent can do, and list what LeanQA still lacks."""
+    if not project_path and not url:
+        return "Give project_path (the source folder), url (where the app runs), or both."
+    if url and not url.startswith(("http://", "https://")):
+        return "The url needs http:// or https:// (for example http://localhost:3000)."
+    base = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}" if url else ""
+    folder = str(Path(project_path).expanduser().resolve()) if project_path else ""
+    project = None
+    if folder:
+        project = core.db.one("SELECT * FROM projects WHERE path = ? ORDER BY created_at DESC LIMIT 1", [folder])
+    if project is None and base:
+        project = core.find_project_by_url(base)
+    try:
+        if project is None:
+            project = await core.create_project(path=folder, base_url=base, with_outline=False)
+        elif folder and not project["path"]:
+            project = await core.create_project(path=folder, base_url=base or project["base_url"], with_outline=False)
+        elif base and base != project["base_url"]:
+            project = core.update_project(project["id"], {"base_url": base})
+    except ValueError as exc:
+        return str(exc)
+    caps = protocol.clean_capabilities(capabilities)
+    profile = core.set_agent_profile(project["id"], capabilities=caps, name=agent_name or None,
+                                     context=context.strip()[:4000] or None, protocol=protocol.PROTOCOL_VERSION)
+    project = core.project(project["id"])
+    analysis = project.get("analysis") or {}
+    routes = [r for r in analysis.get("routes") or [] if r.get("method") in ("PAGE", "GET")]
+    accounts = len(((analysis.get("data") or {}).get("accounts")) or [])
+    lines = [
+        f"Connected to LeanQA (protocol {protocol.PROTOCOL_VERSION}). Project {project['id']}: {project['name']}",
+        f"App: {project['base_url'] or 'URL unknown'}"
+        + (f" (start: `{project['start_command']}`)" if project["start_command"] else ""),
+        f"LeanQA found by itself: {len(routes)} routes, {len(core.scenarios(project['id']))} scenarios ready, "
+        f"{accounts} test accounts in the code"
+        + (", stack " + ", ".join(analysis["frameworks"][:4]) if analysis.get("frameworks") else "") + ".",
+        "You declared: " + (", ".join(caps) if caps else
+                            "no capabilities (LeanQA will only ask plain questions; declare read_code, db_query, "
+                            "run_command or seed to let it hand you more)."),
+    ]
+    missing = _gaps(project, profile)
+    if missing:
+        lines.append(f"Missing (fill once with set_project_context('{project['id']}', ...); it is remembered):")
+        lines += [f"- {gap}" for gap in missing]
+    if not core.router().text_enabled:
+        core.db.set_knowledge(project["id"], "told:no_model", "1")
+        lines.append("AI: no model is configured in LeanQA, so the few decisions it cannot make alone come to you. "
+                     + NO_MODEL_TIP)
+    wordpress = analysis.get("wordpress")
+    if wordpress:
+        pages = [r["path"] for r in analysis.get("routes") or [] if r.get("framework") == "WordPress admin"]
+        rest = sum(1 for r in analysis.get("routes") or [] if r.get("method") == "REST")
+        lines.append(f"WordPress {wordpress['kind']} “{wordpress.get('name', '')}”: {len(pages)} admin screens "
+                     f"(add_menu_page / add_submenu_page), {rest} REST routes (listed under /wp-json/, not opened as "
+                     "pages). LeanQA does not start WordPress: run a site with it active (`npx @wordpress/env start` "
+                     "-> http://localhost:8888, or Docker) and give its URL. get_project_file_format(project_path) "
+                     "suggests a leanqa.yml with signin.preset: wordpress, the admin screens and scope.scripts.")
+    lines.append(cli_line(project["id"]))
+    target = project["base_url"] or "URL"
+    lines.append(f"NEXT: test_website(url='{target}', goal='everything') or run_project('{project['id']}'); "
+                 "for one part: test_website(url, paths=[...], checks=[...]).")
+    return "\n".join(lines)
+
+
+def cli_line(project_id: str) -> str:
+    """How to call LeanQA from a script, with the command that is installed here (or how to install it)."""
+    import shutil
+    import sys
+
+    found = shutil.which("leanqa")
+    if found:
+        command = "leanqa"
+    else:
+        local = Path(sys.executable).with_name("leanqa")
+        command = str(local) if local.exists() else ""
+    if command:
+        return (f"CLI: `{command} run --project {project_id} --fail-on high` (exit 1 on new issues; --secret "
+                "NAME=value or --env-file for passwords)."
+                + ("" if found else " It is not on PATH: `uv tool install leanqa` or `pipx install leanqa` "
+                   "puts it there."))
+    return "CLI: not installed on PATH; `uv tool install leanqa` or `pipx install leanqa` puts `leanqa` there."
+
+
+def _gaps(project: dict[str, Any], profile: dict[str, Any]) -> list[str]:
+    """What LeanQA could not work out from the files, found without any AI."""
+    analysis = project.get("analysis") or {}
+    settings = project.get("settings") or {}
+    gaps = []
+    if not project["base_url"]:
+        gaps.append("base_url: where the app runs (LeanQA could not tell from the files).")
+    elif project["path"] and settings.get("base_url_source", "auto") == "auto" and \
+            (analysis.get("runtime") or {}).get("confidence") in ("low", "none"):
+        gaps.append(f"base_url / start_command: LeanQA guessed {project['base_url']} but is not sure. Confirm or "
+                    "correct them.")
+    routes = " ".join(str(r.get("path", "")) for r in analysis.get("routes") or [])
+    signin_routes = bool(re.search(r"log-?in|sign-?in|auth", routes, re.I))
+    has_account = bool(((analysis.get("data") or {}).get("accounts")) or (settings.get("signin") or {}).get("identifier"))
+    if signin_routes and not has_account:
+        gaps.append("account_identifier + account_password: the app has a sign-in page and no test account was found "
+                    "in its code. Give one that exists in the development database.")
+    if not profile.get("context"):
+        gaps.append("notes: 3-5 lines on what the app is for and its main user journeys (optional, helps choose "
+                    "what to test).")
+    return gaps
+
+
+def set_context(core: LeanQA, project_id: str, *, base_url: str = "", start_command: str = "",
+                account_identifier: str = "", account_password: str = "", notes: str = "",
+                capabilities: Any = None) -> str:
+    try:
+        project = core.project(project_id)
+    except NotFound as exc:
+        return str(exc)
+    values: dict[str, Any] = {}
+    saved = []
+    if base_url:
+        if not base_url.startswith(("http://", "https://")):
+            return "base_url needs http:// or https://."
+        values["base_url"] = base_url
+        saved.append("base_url")
+    if start_command:
+        values["start_command"] = start_command
+        saved.append("start_command")
+    if values:
+        project = core.update_project(project_id, values)
+    if account_identifier or account_password:
+        settings = dict(project.get("settings") or {})
+        signin = dict(settings.get("signin") or {})
+        signin.update({k: v for k, v in (("identifier", account_identifier), ("password", account_password)) if v})
+        settings["signin"] = signin
+        core.update_project(project_id, {"settings": settings})
+        saved.append("test account")
+    profile: dict[str, Any] = {}
+    if notes:
+        profile["context"] = notes.strip()[:4000]
+        saved.append("notes")
+    if capabilities is not None:
+        profile["capabilities"] = protocol.clean_capabilities(capabilities)
+        saved.append("capabilities: " + (", ".join(profile["capabilities"]) or "none"))
+    if profile:
+        core.set_agent_profile(project_id, **profile)
+    if not saved:
+        return "Nothing to save: give base_url, start_command, account_identifier/account_password, notes or capabilities."
+    remaining = _gaps(core.project(project_id), core.agent_profile(project_id))
+    return f"Saved {', '.join(saved)}." + (" Still missing: " + " ".join(remaining) if remaining else " Nothing missing.")
+
+
+def _answer(core: LeanQA, request_id: str, answer: str, decline: bool) -> str:
+    request_id = request_id.strip().lstrip("#")
+    try:
+        row = core.answer_question(request_id, answer, decline=decline)
+    except (NotFound, ValueError) as exc:
+        return f"#{request_id}: {exc}"
+    run = core.run(row["run_id"])
+    waiting = core.db.one("SELECT COUNT(*) AS n FROM questions WHERE run_id = ? AND status = 'pending'",
+                          [row["run_id"]]) or {}
+    done = "declined" if decline else "recorded"
+    if waiting.get("n"):
+        return f"#{request_id} {done}. {waiting['n']} more request(s) waiting: answer them too."
+    eta = core.progress(row["run_id"], run)["eta_s"]
+    return (f"#{request_id} {done}. Run {row['run_id']} continues. "
+            f"NEXT: wait_run('{row['run_id']}', wait_seconds={protocol.suggest_wait(eta, _wait_limit(core))}).")
+
+
+def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServer:
+    mcp = MCPServer(
+        name="leanqa", title="LeanQA", version="0.1.0", instructions=INSTRUCTIONS,
+        description="Real-browser web testing with minimal AI spend.",
+    )
+
+    @mcp.tool()
+    async def test_website(url: str, goal: str = "", scenarios: Any = None, project_path: str = "",
+                           wait_seconds: int = 45, approve_side_effects: bool = False, settings: Any = None,
+                           unattended: bool = False, paths: list[str] | None = None, checks: list[str] | None = None,
+                           selector: str = "", follow_links: bool = False,
+                           secrets: dict[str, str] | None = None) -> str:
+        """Test a running web app in a real browser and get a short defect report.
+
+        To test only part of the project (exactly that, nothing else is opened):
+        paths: pages to test, e.g. ["/checkout", "/cart"]; "/admin" also covers what is under it.
+        checks: which kinds of test (get_capabilities lists them), e.g. ["a11y", "forms"]. Default: all.
+        selector: one component on those pages (CSS selector): accessibility, clicks and forms stay inside it.
+        follow_links: also test the pages those pages link to, inside the same paths.
+        The report then says, per page and check, what ran and what did not and why (get_coverage).
+
+        url: where the app runs, e.g. http://localhost:3000 (a deeper path starts the crawl there).
+        goal: plain language, e.g. "everything", "forms and validation", "accessibility on mobile",
+              "broken links". Empty = full check. Recognised goals cost no AI at all.
+        scenarios: optional user journeys to run, as YAML text or a list of objects in the LeanQA
+              format (call get_scenario_format once). Write them yourself for exact, free tests.
+        project_path: optional absolute path of the source folder; lets LeanQA use the project's
+              routes and existing tests, and start the app if it is not running.
+        wait_seconds: how long to wait for the result (max LEANQA_AGENT_WAIT_MAX_S, default 300). If the
+              run is still going you get a run_id to wait on with wait_run.
+        approve_side_effects: true if the user agreed that LeanQA may submit test data into forms
+              and start the app. Otherwise the run pauses and asks (or follows leanqa.yml).
+        settings: optional, the same keys as leanqa.yml (get_project_file_format); they win over the file.
+        unattended: never wait for a person; anything not declared gets the safe answer.
+        secrets: optional {NAME: value} for this run only (passwords, codes): what signin.roles' *_env keys and
+              ${NAME} in scenarios name. Held in memory, redacted from every report, never stored.
+        """
+        return await delegate_test(core, url=url, goal=goal, scenarios=scenarios, project_path=project_path,
+                                   wait_seconds=wait_seconds, approve_side_effects=approve_side_effects,
+                                   panel_url=panel_url, settings=settings, unattended=unattended, paths=paths,
+                                   checks=checks, selector=selector, follow_links=follow_links, secrets=secrets)
+
+    @mcp.tool()
+    async def connect(project_path: str = "", url: str = "", capabilities: list[str] | None = None,
+                      context: str = "", agent_name: str = "") -> str:
+        """Start here when the user says "connect to LeanQA". Registers the project (or finds it again) and tells
+        LeanQA what you can do for it, so it only hands you what it cannot do itself.
+
+        project_path: absolute path of the source folder (lets LeanQA read routes, seeders, existing tests).
+        url: where the app runs, e.g. http://localhost:3000.
+        capabilities: any of read_code, db_query (read-only queries on the dev database), run_command, seed.
+        context: 3-5 lines on what the app is for and its main user journeys.
+        """
+        return await agent_connect(core, project_path=project_path, url=url, capabilities=capabilities,
+                                   context=context, agent_name=agent_name)
+
+    @mcp.tool()
+    def set_project_context(project_id: str, base_url: str = "", start_command: str = "",
+                            account_identifier: str = "", account_password: str = "", notes: str = "",
+                            capabilities: list[str] | None = None) -> str:
+        """Give LeanQA what connect listed as missing: where the app runs, how to start it, a test account that
+        exists in the development database, notes on the app, or changed capabilities. Remembered for every run."""
+        return set_context(core, project_id, base_url=base_url, start_command=start_command,
+                           account_identifier=account_identifier, account_password=account_password, notes=notes,
+                           capabilities=capabilities)
+
+    @mcp.tool()
+    async def wait_run(run_id: str, wait_seconds: int = 60, ctx: Context | None = None) -> str:
+        """Wait for a run without spending tokens: returns when it finishes, needs you or the user, or wait_seconds
+        pass (the report's NEXT line suggests how long). One call waits at most LEANQA_AGENT_WAIT_MAX_S seconds
+        (default 300): a larger value is cut to that, and the answer says so; call again to keep waiting. Sends
+        progress notifications meanwhile when your client asks for them."""
+        try:
+            core.run(run_id)
+        except NotFound as exc:
+            return str(exc)
+        capped = await _wait(core, run_id, wait_seconds, _reporter(ctx))
+        return _capped_note(core, run_id, capped) + run_report(core, run_id, panel_url)
+
+    @mcp.tool()
+    async def get_run(run_id: str, wait_seconds: int = 0, ctx: Context | None = None) -> str:
+        """Status and compact report of a run. wait_seconds > 0 waits like wait_run."""
+        try:
+            core.run(run_id)
+        except NotFound as exc:
+            return str(exc)
+        capped = await _wait(core, run_id, wait_seconds, _reporter(ctx))
+        return _capped_note(core, run_id, capped) + run_report(core, run_id, panel_url)
+
+    @mcp.tool()
+    def list_issues(run_id: str, severity: str = "", kind: str = "", limit: int = 40, new_only: bool = False,
+                    group: bool = True, min_severity: str = "", third_party: bool = False) -> str:
+        """Issues of a run, worst first. By default one line per rule, with the pages it was found on (group=false:
+        one line per page). Filter by severity (exactly: critical|high|medium|low|info), min_severity (that or
+        worse; default: the project's report.min_severity, else everything), kind (console|network|a11y|layout|
+        image|link|form|security|seo|perf|i18n|visual|assertion|locator|coverage|load), or new_only=true for those
+        not in the baseline. third_party=true lists only the issues from scripts outside scope.scripts (other
+        plugins, trackers, CDNs), which are left out otherwise."""
+        try:
+            issues = core.compare(run_id)["new"] if new_only else core.run_detail(run_id)["issues"]
+            if not min_severity and not severity:
+                spec = ((core.run(run_id).get("options") or {}).get("spec") or {})
+                min_severity = (spec.get("report") or {}).get("min_severity") or ""
+        except NotFound as exc:
+            return str(exc)
+        outside = [i for i in issues if (i.get("details") or {}).get("third_party")]
+        issues = outside if third_party else [i for i in issues if i not in outside]
+        if severity:
+            issues = [i for i in issues if i["severity"] == severity]
+        below = 0
+        if min_severity in SEVERITY_ORDER:
+            kept = [i for i in issues if SEVERITY_ORDER.get(i["severity"], 9) <= SEVERITY_ORDER[min_severity]]
+            below, issues = len(issues) - len(kept), kept
+        if kind:
+            issues = [i for i in issues if i["kind"] == kind]
+        if not issues:
+            return "No matching issues." + (f" ({below} below {min_severity} not shown)" if below else "") + (
+                f" ({len(outside)} third-party not shown; third_party=true)" if outside and not third_party else "")
+        issues = sorted(issues, key=lambda i: SEVERITY_ORDER.get(i["severity"], 9))
+        cap = max(1, min(limit, 200))
+        if group:
+            lines = _group_lines(issues, cap)
+            total = len({i.get("rule") or i["fingerprint"] for i in issues})
+        else:
+            lines = [_issue_line(i) for i in issues[:cap]]
+            total = len(issues)
+        if total > len(lines):
+            lines.append(f"... {total - len(lines)} more")
+        if below:
+            lines.append(f"({below} below {min_severity} not shown; min_severity='info' shows them)")
+        if outside and not third_party:
+            lines.append(f"({len(outside)} third-party issues not shown; third_party=true lists them)")
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def get_issue(issue_id: str) -> str:
+        """Full detail of one issue: explanation, where it is, affected elements and the screenshot."""
+        issue = core.db.get("issues", issue_id.lstrip("#"))
+        if issue is None:
+            return "Issue not found."
+        details = {k: v for k, v in (issue.get("details") or {}).items()
+                   if k in ("rule", "elements", "html", "resource", "status", "form", "payload", "link", "missing",
+                            "metrics", "step", "selector", "healed", "occurrences", "viewport", "ratio")}
+        lines = [
+            f"[{issue['severity']}] {issue['kind']}: {issue['title']}",
+            f"URL: {issue['url']}", f"Scenario: {issue['scenario']}", "", issue["description"],
+        ]
+        if details:
+            lines += ["", "Details:"] + [f"- {key}: {str(value)[:400]}" for key, value in details.items()]
+        if issue["screenshot"]:
+            lines += ["", f"Screenshot: {panel_url}/artifacts/{issue['screenshot']}",
+                      f"Screenshot file: {core.settings.artifacts_dir / issue['screenshot']}"]
+        return "\n".join(lines)
+
+    @mcp.tool()
+    async def answer_request(request_id: str, answer: str = "", decline: bool = False) -> str:
+        """Answer a REQUEST #id a paused run sent you, in the format the request names. decline=true when you
+        cannot (the run continues with what LeanQA can do alone). Never invent data."""
+        return _answer(core, request_id, answer, decline)
+
+    @mcp.tool()
+    async def answer_requests(answers: list[dict[str, Any]]) -> str:
+        """Answer several requests in one call: [{"request_id": "...", "answer": "..."} or
+        {"request_id": "...", "decline": true}, ...]."""
+        if not answers:
+            return "Give at least one answer."
+        return "\n".join(_answer(core, str(item.get("request_id") or item.get("id") or ""),
+                                 str(item.get("answer") or ""), bool(item.get("decline")))
+                         for item in answers if isinstance(item, dict))
+
+    @mcp.tool()
+    async def answer_question(question_id: str, answer: str) -> str:
+        """Older name of answer_request (kept for agents configured before protocol 1)."""
+        return _answer(core, question_id, answer, False)
+
+    @mcp.tool()
+    async def answer_permission(permission_id: str, allow: bool, remember: bool = False) -> str:
+        """Relay the user's decision on a PERMISSION #id request (submitting forms, starting the app).
+        Ask the user first; do not decide for them."""
+        try:
+            row = core.answer_permission(permission_id.lstrip("#"), allow, remember)
+        except NotFound as exc:
+            return str(exc)
+        return f"Recorded. NEXT: wait_run('{row['run_id']}', wait_seconds=60)."
+
+    @mcp.tool()
+    async def answer_signin(request_id: str, identifier: str = "", password: str = "", code: str = "",
+                      extra: str | dict[str, str] = "", skip: bool = False, remember: bool = False) -> str:
+        """Give the sign-in details a SIGNIN #id request asks for, all in one call: identifier (username, email or
+        phone), password, code (verification code) and extra (another code the screen names, such as an
+        invitation code: the value as text, or {"<field label>": "<value>"}). Send every detail you have, even one
+        the request did not list. Only details the user gave you. skip=true continues the run without signing in.
+        Better: declare accounts in leanqa.yml (signin.roles, values in environment variables), so no password
+        passes through this channel."""
+        if isinstance(extra, dict):
+            extra = next((str(v) for v in extra.values() if str(v or "").strip()), "")
+        values = None if skip else {"identifier": identifier, "password": password, "otp": code, "extra": extra}
+        try:
+            result = core.answer_credentials(request_id.lstrip("#"), values, remember)
+        except NotFound as exc:
+            return str(exc)
+        return f"Recorded. NEXT: wait_run('{result['run_id']}', wait_seconds=60)."
+
+    @mcp.tool()
+    async def cancel_run(run_id: str) -> str:
+        """Stop a run (only when the user asks). The app LeanQA started is stopped and its teardown runs."""
+        core.cancel_run(run_id, by="agent")
+        return "Cancel requested."
+
+    @mcp.tool()
+    async def pause_run(run_id: str) -> str:
+        """Hold a run where it is, only when the user asks. The user resumes it from the page or the panel."""
+        try:
+            core.pause_run(run_id, by="agent", reason="the coding agent paused it")
+        except NotFound as exc:
+            return str(exc)
+        return f"Paused. NEXT: resume_run('{run_id}') when the user says so."
+
+    @mcp.tool()
+    async def resume_run(run_id: str) -> str:
+        """Continue a paused run (only when the user asks)."""
+        try:
+            resumed = core.resume_run(run_id, by="agent")
+        except NotFound as exc:
+            return str(exc)
+        return f"Resumed. NEXT: wait_run('{run_id}', wait_seconds=60)." if resumed else "The run was not paused."
+
+    @mcp.tool()
+    def get_scenario_format() -> str:
+        """The YAML format for user-journey scenarios accepted by test_website and add_scenario."""
+        return DSL_REFERENCE
+
+    @mcp.tool()
+    def get_project_file_format(project_path: str = "") -> str:
+        """The format of leanqa.yml, the file a project keeps in its root so runs never stop to ask: how to start
+        the app on a throwaway database, test accounts per role, forms, outside hosts, minimum severity. With
+        project_path: also a file suggested for that project (from its code), and problems in its current file."""
+        text = projectfile.REFERENCE
+        if project_path:
+            from ..analyzer.recipes import suggest_file
+
+            try:
+                current = projectfile.resolve(project_path)
+                text += f"\nCurrent file: {current.source if current else 'none'}" + (" (valid)" if current else "")
+            except projectfile.ProjectFileError as exc:
+                text += f"\nCurrent file has a problem: {exc}"
+            try:
+                text += "\n\nSuggested for this project (check it, then save it as leanqa.yml):\n" + \
+                    suggest_file(project_path)
+            except (OSError, ValueError) as exc:
+                text += f"\nNo suggestion: {exc}"
+        return text
+
+    @mcp.tool()
+    async def answer_run_setup(run_id: str, start_app: bool | None = None, submit_forms: bool | None = None,
+                               signin: str = "") -> str:
+        """Answer a run's SETUP request: everything it may need decided, at once, before the browser starts. Ask
+        the user first. signin: skip | ask. A question left out gets the safe answer (no / skip)."""
+        try:
+            core.answer_run_setup(run_id, start_app=start_app, submit_forms=submit_forms, signin=signin or None)
+        except (NotFound, ValueError) as exc:
+            return str(exc)
+        return f"Recorded. NEXT: wait_run('{run_id}', wait_seconds=60)."
+
+    @mcp.tool()
+    def accept_baseline(run_id: str, issue_ids: list[str] | None = None) -> str:
+        """Accept a run's issues (all, or the given ids) as known: later reports count them as still open, not
+        new, so only what a change breaks shows up. Use it once the user agrees these can wait."""
+        try:
+            count = core.accept_baseline(run_id, issue_ids)
+        except NotFound as exc:
+            return str(exc)
+        return f"Accepted {count} issue(s) into the project's baseline."
+
+    @mcp.tool()
+    def list_untested(run_id: str, reason: str = "") -> str:
+        """Routes a run did not test, each with the reason: needs_signin, needs another role, needs_params,
+        not_reached (nothing links to it), page_limit, excluded, error. Filter by reason."""
+        try:
+            items = ((core.run(run_id).get("summary") or {}).get("untested") or {}).get("items") or []
+        except NotFound as exc:
+            return str(exc)
+        items = [i for i in items if not reason or i["reason"].startswith(reason)]
+        if not items:
+            return "Every route the run knew of was tested." if not reason else "None with that reason."
+        hints = {"needs_signin": "declare a role in leanqa.yml (signin.roles)",
+                 "needs_params": "give example values (routes.params / routes.values / routes.params_file)",
+                 "not_reached": "add it to routes.include", "page_limit": "add it to routes.include"}
+        lines = [f"{i['path']}: {i['reason']}" + (f" (as {i['role']})" if i.get("role") else "") for i in items[:80]]
+        used = {i["reason"].split(" ")[0].split(":")[0] for i in items}
+        lines += [f"To cover {k}: {v}." for k, v in hints.items() if k in used]
+        return "\n".join(lines)
+
+    @mcp.tool()
+    async def analyze_project(path: str) -> str:
+        """Read a project folder (any language) without running it: stack, how to start it, routes,
+        existing tests. Also registers it in LeanQA so its tests appear in the panel."""
+        try:
+            known = core.find_project_by_path(path) if path else None
+            project = await core.reanalyze(known["id"]) if known else await core.create_project(path=path)
+        except ValueError as exc:
+            return str(exc)
+        from ..analyzer.recipes import verify_starts
+
+        checked = await asyncio.to_thread(verify_starts, project["path"], project["analysis"])
+        usable = next((c for c in checked if not c["problems"]), None)
+        if usable and usable["command"] != project["start_command"] and \
+                (project.get("settings") or {}).get("base_url_source", "auto") == "auto":
+            project = core.update_project(project["id"], {"start_command": usable["command"],
+                                                         "base_url": usable["base_url"]})
+            core.update_project(project["id"], {"settings": {**(project.get("settings") or {}),
+                                                             "base_url_source": "auto"}})
+        analysis = project["analysis"]
+        tests = analysis.get("tests") or {}
+        routes = [r["path"] for r in analysis.get("routes", []) if r["method"] in ("PAGE", "GET")]
+        lines = [
+            f"Project {project['id']}: {project['name']}",
+            "Languages: " + ", ".join(f"{k} ({v})" for k, v in list(analysis["languages"].items())[:6]),
+            "Frameworks: " + (", ".join(analysis["frameworks"]) or "none detected"),
+            "Test tools: " + (", ".join(analysis["test_frameworks"]) or "none detected"),
+            f"Start: {project['start_command'] or 'unknown'} -> {project['base_url'] or 'unknown URL'}"
+            + (" (checked: it can run here)" if usable and usable["command"] == project["start_command"] else ""),
+            *[f"Not usable here: `{c['command']}`: {'; '.join(c['problems'])}" for c in checked if c["problems"]][:3],
+            "Why this URL: " + "; ".join((analysis.get("runtime") or {}).get("evidence") or ["no evidence"])
+            + f" (confidence: {(analysis.get('runtime') or {}).get('confidence', 'none')})",
+            f"Routes ({len(routes)}): " + " ".join(routes[:30]),
+            f"Browser tests imported as scenarios: {len(tests.get('scenarios', []))}; other test files: {tests.get('other_files', 0)}",
+            f"Scenarios ready: {len(core.scenarios(project['id']))}. Run them with run_project('{project['id']}').",
+            "Project file: " + ((projectfile.find(project["path"]) or Path("none")).name if project["path"] else "none")
+            + ". For unattended runs (app started on a throwaway database, accounts per role): "
+            f"get_project_file_format(project_path='{project['path']}') suggests one.",
+        ]
+        return "\n".join(lines)
+
+    @mcp.tool()
+    async def find_app_url(project_id: str) -> str:
+        """Ask the configured AI model where a project's app runs (URL and start command) and store the answer.
+        Use it when a run says the URL answers with the wrong server or nothing answers."""
+        try:
+            result = await core.resolve_target(project_id)
+        except (ValueError, LookupError) as exc:
+            return str(exc)
+        answer = result["answer"]
+        return (f"Base URL: {answer['base_url']}\nStart command: {result['project']['start_command'] or 'none'}\n"
+                f"Reason: {answer['reason']}")
+
+    @mcp.tool()
+    def list_projects() -> str:
+        """Projects registered in LeanQA with their last result."""
+        rows = core.projects()
+        if not rows:
+            return "No projects yet. Use test_website(url) or analyze_project(path)."
+        return "\n".join(
+            f"{p['id']}  {p['name']}  {p['base_url']}  scenarios={p['scenario_count']}  "
+            f"last={(p['last_run'] or {}).get('status', 'never run')}" for p in rows
+        )
+
+    @mcp.tool()
+    def list_scenarios(project_id: str) -> str:
+        """Scenarios of a project: id, source (project-test | smart | ai | agent | manual), name."""
+        try:
+            core.project(project_id)
+        except NotFound as exc:
+            return str(exc)
+        return "\n".join(
+            f"{s['id']}  [{s['source']}]{'' if s['enabled'] else ' (disabled)'}  {s['name']}"
+            for s in core.scenarios(project_id)
+        ) or "No scenarios."
+
+    @mcp.tool()
+    def add_scenario(project_id: str, scenario_yaml: str) -> str:
+        """Save a user-journey scenario to a project so it runs on every future test run."""
+        try:
+            row = core.save_scenario(project_id, scenario_yaml, source="agent")
+        except (ScenarioError, NotFound) as exc:
+            return f"Not saved: {exc}"
+        return f"Saved scenario {row['id']}: {row['name']}" + _literal_secret_warning(scenario_yaml)
+
+    @mcp.tool()
+    async def run_project(project_id: str, scenario_ids: list[str] | None = None, wait_seconds: int = 45,
+                          approve_side_effects: bool = False, settings: Any = None, unattended: bool = False,
+                          changed_files: Any = None, routes: Any = None, only_changed: bool = False,
+                          paths: list[str] | None = None, checks: list[str] | None = None, selector: str = "",
+                          follow_links: bool = False, secrets: dict[str, str] | None = None) -> str:
+        """Run a registered project's saved scenarios (all enabled ones, or the given ids). The project's
+        leanqa.yml is read; settings (same keys) win over it, unattended=true never waits for a person.
+        changed_files: paths changed since the last run (`git diff --name-only`, list or newline-separated text);
+        their pages are tested first, or only them with only_changed=true. routes: paths to test first.
+        paths, checks, selector, follow_links: test only that part, exactly as in test_website (without
+        scenario_ids, LeanQA builds the scenarios for that part; with them, they run kept inside it).
+        secrets: {NAME: value} for this run only (e.g. {"QA_ADMIN_PASSWORD": "..."}): the values signin.roles'
+        *_env keys and ${NAME} in scenarios name. Kept in memory for the run, redacted everywhere, never stored.
+        approve_side_effects allows what leanqa.yml leaves open; a "no" in the file always wins."""
+        try:
+            scope = _scope(paths, checks, selector, follow_links)
+            run = await core.start_run(project_id, scenario_ids=scenario_ids, options={
+                "agent": True, "auto_approve": approve_side_effects, "settings": _with_unattended(settings, unattended),
+                "changed_files": _as_list(changed_files), "routes": _as_list(routes), "only_changed": only_changed,
+                **({"scope": scope} if scope else {}),
+            }, secrets=_secrets(secrets))
+        except (ValueError, NotFound) as exc:
+            return str(exc)
+        capped = await _wait(core, run["id"], wait_seconds)
+        return _capped_note(core, run["id"], capped) + run_report(core, run["id"], panel_url)
+
+    @mcp.tool()
+    async def start_load_test(project_id: str, kind: str = "load", users: int = 0, duration_s: float = 0,
+                              paths: list[str] | None = None, targets: list[dict[str, Any]] | None = None,
+                              stages: list[dict[str, Any]] | None = None, thresholds: dict[str, Any] | None = None,
+                              think_ms: int | None = None, rps: float | None = None, role: str = "",
+                              rounds: int | None = None, browser_probe: bool = False, profile: str = "",
+                              user_confirmed: bool = False, wait_seconds: int = 30,
+                              secrets: dict[str, str] | None = None) -> str:
+        """Start a load or stress test: many simulated visitors requesting the app at once. It is a run: control it
+        with wait_run, pause_run, resume_run, cancel_run; watch it with get_load_stats; change it with adjust_load.
+
+        kind: smoke | load | stress | spike | soak | burst (get_load_test_format explains each and its defaults).
+        users: peak simultaneous visitors; duration_s: total time. paths: pages to request (GET), e.g. ["/",
+        "/shop"]; or targets: [{path, method, body, headers, weight}]. Default: the app's public pages.
+        stages: an explicit plan [{users, duration_s}] instead of the kind's. thresholds: {p95_ms, error_rate,
+        abort_error_rate}. role: sign in as this leanqa.yml role first (secrets as in run_project).
+        profile: a named test from leanqa.yml load.profiles. user_confirmed: the user agreed to load a host that is
+        not on this machine or a private network, or to writes (POST, PUT...). Ask them first."""
+        load: dict[str, Any] = {"kind": kind, "users": users, "duration_s": duration_s, "role": role,
+                                "browser_probe": browser_probe, "stages": stages or [], "thresholds": thresholds,
+                                "think_ms": think_ms, "rps": rps, "rounds": rounds}
+        if targets:
+            load["targets"] = targets
+        elif paths:
+            load["targets"] = [{"path": p} for p in _as_list(paths)]
+        try:
+            run = await core.start_load_test(project_id, {k: v for k, v in load.items() if v is not None},
+                                             profile=profile, user_confirmed=user_confirmed,
+                                             secrets=_secrets(secrets))
+        except (ValueError, NotFound) as exc:
+            return f"Not started: {exc}"
+        capped = await _wait(core, run["id"], wait_seconds)
+        return _capped_note(core, run["id"], capped) + run_report(core, run["id"], panel_url)
+
+    @mcp.tool()
+    def get_load_stats(run_id: str) -> str:
+        """Live numbers of a load test while it runs (visitors, requests/s, p50/p95/p99, failures, 429s, stage), or
+        its result per stage once it ended."""
+        try:
+            stats = core.load_stats(run_id)
+        except (ValueError, NotFound) as exc:
+            return str(exc)
+        head = f"Run {run_id}: {stats['status'].upper()}"
+        if stats.get("live"):
+            return "\n".join([head, *live_load_lines(core, run_id, full=True)])
+        if stats.get("result"):
+            return "\n".join([head, *load_lines(stats["result"], run_id, full=True)])
+        return f"{head}; no numbers yet (it is starting)."
+
+    @mcp.tool()
+    def adjust_load(run_id: str, users: int | None = None, rps: float | None = None, extend_s: float = 0,
+                    next_stage: bool = False) -> str:
+        """Change a load test while it runs. users: hold exactly this many visitors (-1: back to the plan); rps: cap
+        requests per second for all visitors together (0: no cap); extend_s: make the current stage longer;
+        next_stage: end the current stage now. pause_run / resume_run / cancel_run work as for any run."""
+        try:
+            change = core.adjust_load(run_id, users=users, rps=rps, extend_s=extend_s, next_stage=next_stage)
+        except (ValueError, NotFound) as exc:
+            return str(exc)
+        done = ", ".join(f"{k} {v}" for k, v in change.items() if k != "at") or "nothing changed"
+        return f"Load test {run_id}: {done}.\n" + "\n".join(live_load_lines(core, run_id))
+
+    @mcp.tool()
+    def get_load_test_format() -> str:
+        """How to ask for a load test: the kinds, their defaults, targets, stages, thresholds, limits and safety
+        rules, and the load: section of leanqa.yml."""
+        from ..load.reference import LOAD_REFERENCE
+
+        return LOAD_REFERENCE
+
+    @mcp.tool()
+    def get_capabilities() -> str:
+        """Everything LeanQA can test and how to ask for it: each kind of check, how to test only part of a project,
+        settings, and what it cannot do (so you never report something as tested that was not)."""
+        return capabilities_text()
+
+    @mcp.tool()
+    def get_coverage(run_id: str, only_gaps: bool = False) -> str:
+        """Per page: how it was opened (by clicking a link or by address), which checks ran, and which did not and
+        why; documented API endpoints no page called. only_gaps=true lists only what did not run."""
+        try:
+            summary = core.run(run_id).get("summary") or {}
+        except NotFound as exc:
+            return str(exc)
+        return coverage_text(summary, only_gaps)
+
+    @mcp.tool()
+    def get_user_actions(run_id: str) -> str:
+        """Everything a person did during a run (pause, resume, stop, closed the window, hid the bar, answered in
+        the panel, changed settings), in order, with where the run was and the effect on the results."""
+        try:
+            core.run(run_id)
+        except NotFound as exc:
+            return str(exc)
+        lines = _user_action_lines(core, run_id)
+        return "\n".join(lines) if lines else "No person did anything to this run."
+
+    @mcp.tool()
+    def get_settings(project_id: str) -> str:
+        """A project's settings: the value each one has for its runs, and whether it comes from the project, the
+        global settings or the default. Change them with update_project_settings."""
+        try:
+            project = core.project(project_id)
+        except NotFound as exc:
+            return str(exc)
+        from .. import project_settings
+
+        rows = project_settings.effective(core.settings, project.get("settings") or {})
+        lines = [f"Settings of project {project_id} ({project['name']}). key = value [source]: what it does"]
+        for row in rows:
+            allowed = f" (one of {', '.join(map(str, row['allowed']))})" if row["allowed"] else ""
+            consent = " Needs the user's consent." if row["needs_consent"] else ""
+            lines.append(f"- {row['key']} = {json.dumps(row['value'])} [{row['source']}]: {row['about']}{allowed}"
+                         f"{consent}")
+        lines.append(f"AI: {'a text model is configured' if core.router().text_enabled else 'no model configured'}.")
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def update_project_settings(project_id: str, changes: dict[str, Any], user_confirmed: bool = False) -> str:
+        """Change settings of one project only (its runs use them; other projects keep theirs). changes:
+        {"key": value}; null resets a key to the global value or default. get_settings lists keys and allowed
+        values. Keys that let LeanQA do more to the app (allow_destructive) need user_confirmed=true: ask the user
+        first, never decide for them."""
+        from .. import project_settings
+
+        try:
+            project = core.project(project_id)
+            cleaned = project_settings.clean(changes or {})
+        except (NotFound, ValueError) as exc:
+            return str(exc)
+        risky = [k for k, v in cleaned.items() if k in project_settings.NEEDS_CONSENT and v]
+        if risky and not user_confirmed:
+            return (f"Not changed: {', '.join(risky)} lets LeanQA do more to the app (it may click delete, pay or "
+                    "sign out). Ask the user; if they agree, call again with user_confirmed=true.")
+        current = dict(project.get("settings") or {})
+        for key, value in cleaned.items():
+            if value is None:
+                current.pop(key, None)
+            else:
+                current[key] = value
+        try:
+            core.update_project(project_id, {"settings": current})
+        except ValueError as exc:
+            return str(exc)
+        return ("Saved for this project: " + ", ".join(f"{k}={json.dumps(v)}" for k, v in cleaned.items())
+                + ". Runs already going keep their settings; the next run uses these.")
+
+    @mcp.tool()
+    def get_ai_status() -> str:
+        """Whether LeanQA has a model configured, which ones (cheapest first), and what that means for your tokens."""
+        router = core.router()
+        text = [m for m in router.models("text")]
+        vision = [m for m in router.models("vision")]
+        lines = [f"AI mode: {core.settings.ai_mode}. Budget per run: ${core.settings.ai_budget_usd}."]
+        lines.append("Text models: " + (", ".join(m["name"] for m in text) or "none"))
+        lines.append("Vision models: " + (", ".join(m["name"] for m in vision) or "none"))
+        if not text:
+            lines.append(NO_MODEL_TIP)
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def export_report(run_id: str, format: str = "json") -> str:
+        """A run's full report as a file: json, xml (JUnit, for CI) or html. Returns the file's path."""
+        from ..reports import render_report
+
+        try:
+            data, _type = render_report(core, run_id, format)
+        except (NotFound, ValueError) as exc:
+            return str(exc)
+        extension = {"junit": "xml", "junit.xml": "xml"}.get(format, format)
+        path = core.settings.artifacts_dir / run_id / f"report.{extension}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return f"Saved: {path}\nAlso at {panel_url}/api/runs/{run_id}/report.{extension}"
+
+    @mcp.tool()
+    def update_scenario(scenario_id: str, scenario_yaml: str = "", enabled: bool | None = None) -> str:
+        """Change a saved scenario's steps (scenario_yaml) or turn it on or off (enabled)."""
+        row = core.db.get("scenarios", scenario_id)
+        if row is None:
+            return "Scenario not found."
+        try:
+            if scenario_yaml:
+                row = core.save_scenario(row["project_id"], scenario_yaml, scenario_id=scenario_id, enabled=enabled)
+            elif enabled is not None:
+                core.db.update("scenarios", scenario_id, {"enabled": enabled})
+                row = core.db.get("scenarios", scenario_id) or row
+            else:
+                return "Nothing to change: give scenario_yaml or enabled."
+        except ScenarioError as exc:
+            return f"Not saved: {exc}"
+        return f"Saved scenario {scenario_id}: {row['name']}" + ("" if row.get("enabled", True) else " (disabled)")
+
+    @mcp.tool()
+    def delete_scenario(scenario_id: str) -> str:
+        """Delete a saved scenario (only when the user asks)."""
+        if core.db.get("scenarios", scenario_id) is None:
+            return "Scenario not found."
+        core.db.delete("scenarios", scenario_id)
+        return "Deleted."
+
+    @mcp.tool()
+    def clear_baseline(project_id: str) -> str:
+        """Forget every accepted issue and visual baseline of a project (only when the user asks): the next run
+        reports everything again and takes new reference screenshots."""
+        try:
+            core.project(project_id)
+        except NotFound as exc:
+            return str(exc)
+        core.clear_baseline(project_id)
+        return "Baseline cleared."
+
+    @mcp.tool()
+    async def suggest_scenarios(project_id: str, goal: str = "") -> str:
+        """Ask LeanQA's configured model to write user-journey scenarios for the project and save them. Without a
+        model, write them yourself with add_scenario (get_scenario_format): exact and free."""
+        try:
+            rows = await core.suggest_scenarios(project_id, goal)
+        except (NotFound, ValueError) as exc:
+            return f"{exc}. Write the journeys yourself instead: get_scenario_format, then add_scenario."
+        return "\n".join(f"Saved {r['id']}: {r['name']}" for r in rows) or "The model suggested nothing usable."
+
+    return mcp
+
+
+def capabilities_text() -> str:
+    from .. import project_settings
+    from ..scenarios.scope import CHECKS, DEFAULT_CHECKS
+
+    lines = ["WHAT LEANQA CHECKS (ask for some with checks=[...] on test_website or run_project):"]
+    lines += [f"- {name}: {about}" for name, about in CHECKS.items()]
+    lines += [
+        "Always, on every page opened: console errors, uncaught exceptions, failed requests (4xx/5xx), crashes.",
+        f"Default checks: {', '.join(DEFAULT_CHECKS)}.",
+        "",
+        "TEST ONLY PART OF A PROJECT: paths=[\"/checkout\"] (nothing else is opened), checks=[...], "
+        "selector=\"#cart\" (one component), follow_links=true (also linked pages inside the paths). After a change: "
+        "changed_files + only_changed=true. The report lists, per page and check, what ran and what did not "
+        "(get_coverage), and says SCOPE COMPLETE or SCOPE INCOMPLETE.",
+        "",
+        "HOW PAGES ARE USED: like a person. The mouse moves to what it clicks, pages scroll with the wheel, and pages "
+        "are opened by clicking their link (client-side routers only work that way). Project settings real_input "
+        "and click_links turn this off.",
+        "",
+        "JOURNEYS AND LOGIC: write them as scenarios (get_scenario_format) with expect_* steps; an ask_agent step "
+        "hands you a check only you can do (a database query after an order). A goal in plain words is mapped to "
+        "the checks above; business rules are only tested when a scenario states them.",
+        "",
+        "PROJECT SETTINGS (get_settings / update_project_settings, per project): "
+        + ", ".join(project_settings.PROJECT_KEYS) + ".",
+        "",
+        "LOAD AND STRESS (start_load_test, get_load_test_format): simulated visitors over HTTP: smoke, load, "
+        "stress (breaking point), spike (recovery), soak (slowdown over time), burst (races, double submissions). "
+        "It measures the server's answers, not the browser's rendering (browser_probe=true adds one real page "
+        "load every 10s).",
+        "",
+        "NOT DONE (do not report these as tested): the project's own unit tests; "
+        "authorization between two accounts (IDOR) unless you declare two roles in leanqa.yml and write the "
+        "scenario; business rules nobody wrote down as a scenario; endpoints no page calls (listed as untested "
+        "when the app serves an OpenAPI description).",
+    ]
+    return "\n".join(lines)
+
+
+def coverage_text(summary: dict[str, Any], only_gaps: bool = False) -> str:
+    coverage = summary.get("coverage") or {}
+    pages = coverage.get("pages") or []
+    if not pages and not (summary.get("api") or {}):
+        return "No coverage recorded for this run (it ran before coverage was recorded, or opened no page)."
+    lines = []
+    for page in pages[:200]:
+        skipped = page.get("skipped") or {}
+        if only_gaps and not skipped:
+            continue
+        line = f"{_path(page['url'])} (opened by {page.get('opened') or 'a scenario step'})"
+        if not only_gaps:
+            line += ": ran " + (", ".join(page.get("done") or []) or "nothing")
+        lines.append(line)
+        lines += [f"    not run: {check}: {why}" for check, why in skipped.items()]
+    api = summary.get("api") or {}
+    for item in (api.get("called") or [])[:60] if not only_gaps else []:
+        lines.append(f"API {item['endpoint']}: HTTP {', '.join(map(str, item['statuses']))}; checked "
+                     + (", ".join(item["checks"]) or "status only"))
+    if api.get("untested"):
+        lines.append(f"API endpoints in the app's description that no page called ({len(api['untested'])}), "
+                     "not tested:")
+        lines += [f"    {e}" for e in api["untested"][:80]]
+    for link in (coverage.get("inert_links") or [])[:20]:
+        lines.append(f"Link “{link.get('text') or link['to']}” on {_path(link['from'])} did nothing when clicked")
+    untested = (summary.get("untested") or {}).get("items") or []
+    if untested:
+        lines.append(f"Routes not opened at all ({len(untested)}): list_untested(run_id) gives each reason.")
+    return "\n".join(lines) or "Nothing was skipped: every requested check ran on every page reached."

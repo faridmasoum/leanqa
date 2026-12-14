@@ -1,0 +1,214 @@
+"""Turn a semantic :class:`Target` into a Playwright locator, healing it locally when the page changed.
+
+Order of attempts (cheapest first):
+1. the target as written;
+2. a heal remembered from an earlier run;
+3. fuzzy matching against the visible interactive elements (no AI);
+4. one small text-model call, only if AI is enabled and step 3 was not confident.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from playwright.async_api import Locator, Page
+from rapidfuzz import fuzz
+
+from ..scenarios.model import Target
+from . import js
+from .context import RunContext
+
+HEAL_SCORE = 84.0
+HEAL_MARGIN = 4.0
+FIELDS = ("text", "aria", "label", "placeholder", "name", "dom_id", "testid", "title", "alt")
+
+
+class TargetNotFound(Exception):
+    pass
+
+
+@dataclass
+class Resolved:
+    locator: Locator
+    healed: str = ""  # human description of the heal, empty when found as written
+
+
+def build_locators(page: Page, target: Target) -> list[Locator]:
+    """All ways the target could be found, most reliable first."""
+    out: list[Locator] = []
+    if target.testid:
+        out.append(page.get_by_test_id(target.testid))
+    if target.role:
+        if target.name:
+            out.append(page.get_by_role(target.role, name=target.name, exact=target.exact))  # type: ignore[arg-type]
+        else:
+            out.append(page.get_by_role(target.role))  # type: ignore[arg-type]
+    elif target.name:
+        out.append(page.get_by_label(target.name, exact=target.exact))
+        out.append(page.get_by_text(target.name, exact=target.exact))
+    if target.label:
+        out.append(page.get_by_label(target.label, exact=target.exact))
+    if target.placeholder:
+        out.append(page.get_by_placeholder(target.placeholder, exact=target.exact))
+    if target.text:
+        out.append(page.get_by_text(target.text, exact=target.exact))
+    if target.alt:
+        out.append(page.get_by_alt_text(target.alt, exact=target.exact))
+    if target.title:
+        out.append(page.get_by_title(target.title, exact=target.exact))
+    if target.css:
+        out.append(page.locator(target.css))
+    if target.xpath:
+        out.append(page.locator(f"xpath={target.xpath}"))
+    return out
+
+
+async def _first_match(locators: list[Locator], nth: int | None, want_visible: bool) -> Locator | None:
+    for locator in locators:
+        try:
+            count = await locator.count()
+        except Exception:
+            continue
+        if not count:
+            continue
+        if nth is not None:
+            return locator.nth(nth) if nth < count else None
+        if not want_visible:
+            return locator.first
+        for index in range(min(count, 8)):  # prefer the first visible match
+            candidate = locator.nth(index)
+            try:
+                if await candidate.is_visible():
+                    return candidate
+            except Exception:
+                continue
+    return None
+
+
+async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: int | None = None,
+                  want_visible: bool = True, heal: bool = True) -> Resolved:
+    timeout_ms = timeout_ms if timeout_ms is not None else ctx.settings.step_timeout_ms
+    deadline = time.monotonic() + timeout_ms / 1000
+    locators = build_locators(page, target)
+
+    remembered = ctx.db.one(
+        "SELECT healed FROM heals WHERE project_id = ? AND target_key = ?", [ctx.project["id"], target.key()]
+    )
+    remembered_locators: list[Locator] = []
+    if remembered:
+        try:
+            remembered_locators = build_locators(page, Target(**json.loads(remembered["healed"])))
+        except Exception:
+            remembered_locators = []
+
+    while True:
+        found = await _first_match(locators, target.nth, want_visible)
+        if found is not None:
+            return Resolved(found)
+        if remembered_locators:
+            found = await _first_match(remembered_locators, None, want_visible)
+            if found is not None:
+                return Resolved(found, healed="reused a previous heal")
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.15)
+
+    if heal and target.words():
+        healed = await _heal(page, target, ctx)
+        if healed is not None:
+            return healed
+    raise TargetNotFound(f"could not find element: {target.describe()}")
+
+
+def score_candidate(target: Target, cand: dict[str, Any]) -> float:
+    words = target.words().lower()
+    best = 0.0
+    for name in FIELDS:
+        value = (cand.get(name) or "").lower()
+        if not value:
+            continue
+        ratio = max(fuzz.ratio(words, value), fuzz.token_set_ratio(words, value) - 4)
+        if len(value) > 3 and len(words) > 3 and (words in value or value in words):
+            ratio = max(ratio, 86.0)
+        best = max(best, ratio)
+    if target.role and cand.get("role"):
+        best += 3 if cand["role"] == target.role else -12
+    if cand.get("tag") == "label":
+        best -= 6  # a <label> and its field describe the same control; the field is the one to act on
+    return best
+
+
+def rank_candidates(target: Target, candidates: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any]]]:
+    scored = [(score_candidate(target, cand), cand) for cand in candidates]
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored
+
+
+def stable_target(cand: dict[str, Any]) -> dict[str, Any]:
+    """A description of a candidate that survives a page reload."""
+    if cand.get("testid"):
+        return {"testid": cand["testid"]}
+    if cand.get("dom_id"):
+        return {"css": f"[id={json.dumps(cand['dom_id'])}]"}
+    name = cand.get("aria") or cand.get("text") or cand.get("label")
+    if cand.get("role") and name and cand["role"] != "label":
+        return {"role": cand["role"], "name": name}
+    if cand.get("label"):
+        return {"label": cand["label"]}
+    if cand.get("placeholder"):
+        return {"placeholder": cand["placeholder"]}
+    if cand.get("text"):
+        return {"text": cand["text"]}
+    return {}
+
+
+async def _heal(page: Page, target: Target, ctx: RunContext) -> Resolved | None:
+    try:
+        candidates: list[dict[str, Any]] = await page.evaluate(js.HEAL_CANDIDATES)
+    except Exception:
+        return None
+    if not candidates:
+        return None
+    ranked = rank_candidates(target, candidates)
+    top_score, top = ranked[0]
+    runner_up = ranked[1][0] if len(ranked) > 1 else 0.0
+    chosen: dict[str, Any] | None = None
+    how = ""
+    if top_score >= HEAL_SCORE and top_score - runner_up >= HEAL_MARGIN:
+        chosen, how = top, f"fuzzy match {top_score:.0f}%"
+    elif ctx.ai is not None and ctx.ai.can_ask_text(ctx.run_id):
+        chosen = await _heal_with_ai(target, [cand for _, cand in ranked[:40]], ctx)
+        how = "text model"
+    if chosen is None:
+        return None
+
+    stable = stable_target(chosen)
+    if stable:
+        ctx.db.insert("heals", {
+            "project_id": ctx.project["id"], "target_key": target.key(),
+            "healed": json.dumps(stable, ensure_ascii=False), "created_at": time.time(),
+        })
+    label = chosen.get("text") or chosen.get("aria") or chosen.get("label") or chosen.get("placeholder") or chosen["tag"]
+    return Resolved(page.locator(f'[data-leanqa-id="{chosen["id"]}"]'), healed=f"{how}: {chosen['tag']} “{label}”")
+
+
+async def _heal_with_ai(target: Target, candidates: list[dict[str, Any]], ctx: RunContext) -> dict[str, Any] | None:
+    lines = []
+    for cand in candidates:
+        label = cand.get("text") or cand.get("aria") or cand.get("label") or cand.get("placeholder") or cand.get("name")
+        lines.append(f"{cand['id']} | {cand.get('role') or cand['tag']} | {label[:60]}")
+    prompt = (
+        "A UI test cannot find an element. Pick the candidate that is the same control, or null if none is.\n"
+        f"Wanted: {target.describe()}\nCandidates (id | role | text):\n" + "\n".join(lines) +
+        '\nAnswer with JSON only: {"id": "<id>"} or {"id": null}'
+    )
+    assert ctx.ai is not None
+    answer = await ctx.ai.ask_json("heal_locator", prompt, run_id=ctx.run_id, project_id=ctx.project["id"])
+    if not isinstance(answer, dict) or answer.get("id") in (None, ""):
+        return None
+    wanted = str(answer["id"])
+    return next((cand for cand in candidates if cand["id"] == wanted), None)

@@ -1,0 +1,272 @@
+"""Dialogs and banners that cover the page: recognise them, say what they are, close the harmless ones.
+
+Apps put things on top of their pages: "install this app" prompts, cookie banners, notification requests,
+newsletters, onboarding tours. Left open, they hide the content from every audit and from the screenshots. Most are
+recognised locally from their words (English and Persian). One that is not is shown to the cheapest text model;
+without one, LeanQA says plainly that it did not understand the dialog instead of guessing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import TYPE_CHECKING, Any
+
+from playwright.async_api import Page
+
+from . import human, js
+
+if TYPE_CHECKING:
+    from .context import RunContext
+
+# Order matters: the first kind whose words match wins.
+KIND_WORDS: list[tuple[str, re.Pattern[str]]] = [
+    ("confirm", re.compile(r"are you sure|delete|remove (this|your)|permanently|log ?out|sign ?out|pay now|"
+                           r"مطمئن(ید|ی)|حذف|پاک کردن|خروج از حساب|پرداخت", re.I)),
+    ("install", re.compile(r"install|add to home ?screen|home screen|get the app|download (the|our) app|open in app|"
+                           r"\bpwa\b|نصب|افزودن به صفحه|صفحه اصلی|دانلود اپ|اپلیکیشن را|وب ?اپ", re.I)),
+    ("cookies", re.compile(r"cookie|consent|gdpr|privacy preferences|کوکی", re.I)),
+    ("notifications", re.compile(r"notification|push|allow alerts|stay updated|اعلان|نوتیفیکیشن", re.I)),
+    ("update", re.compile(r"new version|update available|refresh to update|reload to|نسخه (جدید|جدیدی)|به‌?روزرسانی", re.I)),
+    ("newsletter", re.compile(r"newsletter|subscribe|sign up for|join our|خبرنامه|عضویت در", re.I)),
+    ("error", re.compile(r"something went wrong|an error occurred|error|failed|try again later|خطا|مشکلی پیش آمد|"
+                         r"ناموفق|دوباره تلاش", re.I)),
+    ("tour", re.compile(r"welcome|take a tour|get started|what'?s new|step \d+ of \d+|خوش ?آمدید|راهنما|شروع کنید", re.I)),
+    ("promo", re.compile(r"\d+ ?% off|discount|offer|sale|deal|coupon|تخفیف|پیشنهاد ویژه|جشنواره", re.I)),
+    ("rating", re.compile(r"rate (us|this)|feedback|how (was|did)|survey|نظرسنجی|امتیاز", re.I)),
+]
+PURPOSE = {
+    "install": "asks to install the web app (PWA)", "cookies": "cookie consent banner",
+    "notifications": "asks to allow notifications", "update": "says a new version is available",
+    "newsletter": "asks to subscribe to a newsletter", "error": "shows an error message",
+    "tour": "welcome or onboarding tour", "promo": "promotion or discount offer", "rating": "asks for feedback",
+    "confirm": "asks to confirm an action with side effects", "signin": "asks to sign in",
+}
+HARMLESS = {"install", "cookies", "notifications", "update", "newsletter", "error", "tour", "promo", "rating", "info"}
+SIGNIN_HINT = re.compile(r"log ?in|sign ?in|password|verification code|ورود|رمز|کد تایید|کد تأیید|شماره (موبایل|همراه)", re.I)
+
+DISMISS = re.compile(r"^(×|✕|✖|x)$|close|dismiss|not now|later|no,? thanks|skip|cancel|got it|^ok(ay)?$|understood|"
+                     r"بستن|بعدا|بعداً|فعلا نه|فعلاً نه|حالا نه|نه[، ]*ممنون|رد|انصراف|متوجه شدم|باشه|بیخیال|نمی ?خواهم", re.I)
+ACCEPT_COOKIES = re.compile(r"accept|agree|allow all|ok|قبول|موافقم|پذیرفتن", re.I)
+NEVER_CLICK = re.compile(r"delete|remove|pay|buy|purchase|subscribe|install|allow|enable|log ?out|sign ?out|"
+                         r"حذف|پرداخت|خرید|نصب|عضویت|فعال|اجازه|خروج", re.I)
+CLOSE_CLASS = re.compile(r"close|dismiss|btn-x|icon-x", re.I)
+MAX_MODEL_QUESTIONS = 4
+DISMISS_MAX_LEN = 24  # longer labels are sentences, not "Not now" / "Close" buttons
+
+
+async def probe(page: Page) -> list[dict[str, Any]]:
+    try:
+        return await page.evaluate(js.OVERLAY_PROBE) or []
+    except Exception:
+        return []
+
+
+def classify(overlay: dict[str, Any]) -> str:
+    """What the dialog is, from its words alone. ``unknown`` when nothing matches."""
+    text = " ".join([overlay.get("text") or "", *(b.get("text", "") for b in overlay.get("buttons") or [])])
+    if overlay.get("inputs") and SIGNIN_HINT.search(text):
+        return "signin"
+    for kind, words in KIND_WORDS:
+        if words.search(text):
+            return kind
+    # A dialog with fields and no recognisable words is a form the app wants filled: never closed blindly.
+    return "signin" if overlay.get("inputs") else "unknown"
+
+
+def dismiss_button(overlay: dict[str, Any], kind: str) -> int | None:
+    """The button that closes the dialog without side effects, or ``None``."""
+    best, best_score = None, 0
+    for index, button in enumerate(overlay.get("buttons") or []):
+        label = (button.get("text") or button.get("aria") or "").strip()
+        score = 0
+        # "Later" or "close" in a short label is a dismiss button; inside a sentence it is content (a card, an
+        # answer to choose), and clicking it may do anything.
+        if (DISMISS.search(label) and len(label) <= DISMISS_MAX_LEN) or DISMISS.search(button.get("aria") or ""):
+            score += 5
+        if CLOSE_CLASS.search(button.get("cls") or ""):
+            score += 4
+        if button.get("icon") and not label:  # an icon-only button showing an X
+            score += 6
+        if kind == "cookies" and ACCEPT_COOKIES.search(label):
+            score += 3  # accepting cookies in a test browser has no consequence
+        if NEVER_CLICK.search(label) and not (kind == "cookies" and ACCEPT_COOKIES.search(label)):
+            score -= 10
+        if score > best_score:
+            best, best_score = index, score
+    return best
+
+
+def fingerprint(overlay: dict[str, Any]) -> str:
+    text = re.sub(r"\d+", "#", (overlay.get("text") or "")[:200].lower())
+    return hashlib.sha1(text.encode()).hexdigest()[:12]
+
+
+async def handle(page: Page, ctx: RunContext) -> int:
+    """Close the harmless dialogs covering the page. Returns how many are still open."""
+    if not page.url.startswith("http") or ctx.project_settings.get("close_dialogs") is False:
+        return 0
+    overlays = await probe(page)
+    still_open = 0
+    for overlay in overlays:
+        if ctx.signing_in and overlay.get("inputs"):
+            continue  # while signing in, a dialog with fields is the sign-in step itself
+        if not await _handle_one(page, ctx, overlay):
+            still_open += 1
+    return still_open
+
+
+async def _handle_one(page: Page, ctx: RunContext, overlay: dict[str, Any]) -> bool:
+    key = fingerprint(overlay)
+    decision = ctx.overlays.get(key)
+    if decision is None:
+        kind = classify(overlay)
+        decision = {"kind": kind, "purpose": PURPOSE.get(kind, ""), "dismiss": None, "seen": 0, "source": "local"}
+        if kind == "unknown":
+            await _ask_model(page, ctx, overlay, decision)
+        if decision["dismiss"] is None and decision["kind"] in HARMLESS:
+            decision["dismiss"] = dismiss_button(overlay, decision["kind"])
+        ctx.overlays[key] = decision
+        await _report_first_sighting(page, ctx, overlay, decision)
+    decision["seen"] += 1
+    kind = decision["kind"]
+    if kind == "signin":
+        return True  # the sign-in logic deals with it
+    if kind == "confirm":
+        ctx.notice(
+            f"overlay-confirm-{key}", "A dialog asks to confirm an action, and LeanQA did not answer it",
+            f"«{_quote(overlay)}» covers {page.url}. It looks like it has side effects (deleting, paying, signing "
+            "out), so it was left open; the page was tested behind it.", url=page.url,
+        )
+        return False
+    if kind == "unknown":
+        closed = await _press_escape(page, overlay)
+        return closed
+    closed = await _close(page, overlay, decision.get("dismiss"))
+    if closed:
+        if decision["seen"] == 1:
+            label = _button_label(overlay, decision.get("dismiss"))
+            ctx.log(f"a dialog covered {page.url}: «{_quote(overlay, 80)}» ({decision['purpose'] or kind}); closed it"
+                    + (f" with «{label}»" if label else ""))
+        return True
+    ctx.notice(
+        f"overlay-stuck-{key}", f"A dialog could not be closed: {decision['purpose'] or kind}",
+        f"«{_quote(overlay)}» covers the page, and neither its buttons, Escape nor a click outside closed it. Pages "
+        "were tested behind it, so audits and screenshots may describe the dialog instead of the page. If it is "
+        "expected in tests, add a `click` step that closes it to the sign-in steps or a scenario.", url=page.url,
+    )
+    return False
+
+
+async def _report_first_sighting(page: Page, ctx: RunContext, overlay: dict[str, Any], decision: dict[str, Any]) -> None:
+    kind = decision["kind"]
+    if kind in ("signin", "unknown"):
+        return
+    severity = "medium" if kind == "error" else "info"
+    title = ("The page shows an error in a dialog" if kind == "error"
+             else f"A dialog covers the page: {decision['purpose'] or kind}")
+    buttons = ", ".join(f"«{b.get('text') or b.get('aria')}»" for b in overlay.get("buttons") or [] if b.get("text") or b.get("aria"))
+    await ctx.add_issue(
+        "overlay", severity, title,
+        f"«{_quote(overlay, 400)}»\n\nButtons: {buttons or 'none'}. It covers about {int(overlay.get('share', 0) * 100)}% "
+        f"of the screen. Recognised {'by a text model' if decision['source'] == 'model' else 'from its words'}; "
+        "LeanQA closes it on every page so the content underneath can be tested.",
+        page=page, highlight=overlay.get("selector") or None,
+        details={"overlay_kind": kind, "text": overlay.get("text"), "source": decision["source"]},
+        fingerprint=f"overlay|{kind}|{fingerprint(overlay)}",
+    )
+
+
+async def _ask_model(page: Page, ctx: RunContext, overlay: dict[str, Any], decision: dict[str, Any]) -> None:
+    ai = ctx.ai
+    asked = sum(1 for d in ctx.overlays.values() if d.get("source") == "model")
+    if ai is None or ctx.settings.ai_mode == "off" or not ai.can_ask_text(ctx.run_id) or \
+            asked >= MAX_MODEL_QUESTIONS:
+        shot = await ctx.screenshot(page, "overlay", overlay.get("selector") or None)
+        reason = ("no text model is configured" if ai is None or not ai.can_ask_text(ctx.run_id)
+                  else "the run already asked about several dialogs")
+        ctx.notice(
+            "overlay-unknown", "A dialog covered the page and LeanQA could not tell what it is",
+            f"«{_quote(overlay)}». It was not recognised from its words, and {reason}, so LeanQA only pressed "
+            "Escape and went on; content behind it may not have been tested. For better accuracy, add a cheap text "
+            "model in Settings → AI (for example gemini-3.5-flash-lite, or a free local Ollama model).",
+            needs_model="text", url=page.url, screenshot=shot,
+        )
+        return
+    buttons = "\n".join(f"{i}) {b.get('text') or ''} {('[' + b['aria'] + ']') if b.get('aria') else ''}".strip()
+                        for i, b in enumerate(overlay.get("buttons") or []))
+    prompt = (
+        "During an automated test of a web app, this dialog appeared on top of the page.\n"
+        f"Text: {overlay.get('text', '')[:400]}\nInput fields: {overlay.get('inputs', 0)}\nButtons:\n{buttons or '(none)'}\n"
+        "What is it, and which button closes it WITHOUT side effects (no purchase, deletion, subscription, install, "
+        "sign-out or permission grant)? Answer with JSON only: "
+        '{"kind": "install|cookies|notifications|update|newsletter|error|tour|promo|rating|signin|confirm|info", '
+        '"purpose": "<at most 8 words>", "dismiss": <button number or null>}'
+    )
+    count = len(overlay.get("buttons") or [])
+    answer = await ai.ask_json(
+        "classify_overlay", prompt, run_id=ctx.run_id, project_id=ctx.project["id"], max_tokens=80,
+        accept=lambda v: isinstance(v, dict) and isinstance(v.get("kind"), str)
+        and (v.get("dismiss") is None or (isinstance(v.get("dismiss"), int) and 0 <= v["dismiss"] < count)),
+    )
+    if answer is None:
+        ctx.notice(
+            "overlay-unknown", "A dialog covered the page and LeanQA could not tell what it is",
+            f"«{_quote(overlay)}». The text model gave no usable answer ({ai.explain_failure(ctx.run_id)}), so LeanQA "
+            "only pressed Escape. A stronger text model in Settings → AI would decide such dialogs.",
+            needs_model="text", url=page.url,
+        )
+        return
+    kind = answer["kind"] if answer["kind"] in PURPOSE or answer["kind"] == "info" else "info"
+    decision.update(kind=kind, purpose=str(answer.get("purpose") or PURPOSE.get(kind, ""))[:80], source="model")
+    dismiss = answer.get("dismiss")
+    if isinstance(dismiss, int):
+        label = (overlay["buttons"][dismiss].get("text") or "")
+        decision["dismiss"] = None if NEVER_CLICK.search(label) else dismiss
+
+
+async def _close(page: Page, overlay: dict[str, Any], dismiss: int | None) -> bool:
+    buttons = overlay.get("buttons") or []
+    if dismiss is not None and dismiss < len(buttons):
+        try:
+            await human.click(page, page.locator(buttons[dismiss]["selector"]).first, None, timeout=3000)
+            if await _gone(page, overlay):
+                return True
+        except Exception:
+            pass
+    if await _press_escape(page, overlay):
+        return True
+    if overlay.get("how") == "backdrop":  # a click outside the dialog, on its backdrop
+        try:
+            await page.mouse.click(4, 4)
+            if await _gone(page, overlay):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def _press_escape(page: Page, overlay: dict[str, Any]) -> bool:
+    try:
+        await page.keyboard.press("Escape")
+    except Exception:
+        return False
+    return await _gone(page, overlay)
+
+
+async def _gone(page: Page, overlay: dict[str, Any]) -> bool:
+    await page.wait_for_timeout(400)  # closing animations
+    key = fingerprint(overlay)
+    return all(fingerprint(o) != key for o in await probe(page))
+
+
+def _quote(overlay: dict[str, Any], limit: int = 160) -> str:
+    text = (overlay.get("text") or "").strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _button_label(overlay: dict[str, Any], index: int | None) -> str:
+    buttons = overlay.get("buttons") or []
+    if index is None or index >= len(buttons):
+        return ""
+    return (buttons[index].get("text") or buttons[index].get("aria") or "").strip()

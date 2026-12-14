@@ -1,0 +1,728 @@
+"""Signing in without hand-written steps.
+
+When a page turns out to be a sign-in screen, LeanQA recognises it (no AI needed), fills in the credentials it
+knows, asks the user for the ones it does not, and follows multi-step flows such as "phone number, then the code
+sent by SMS". The signed-in session is then reused by everything that follows in the run.
+
+Only an ambiguous screen (a lone phone or email field with nothing else that says "sign in") is shown to the
+cheapest configured text model; without one, the screen is treated as not a sign-in and the run says which model
+to configure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+from playwright.async_api import Page
+
+from . import human, js
+
+if TYPE_CHECKING:
+    from .browser import BrowserSession
+    from .context import RunContext
+
+SIGNIN_PATH = re.compile(
+    r"(^|/)(wp-login|log[-_]?in|sign[-_]?in|signon|auth|authenticate|otp|verify|verification|two[-_]?factor|2fa|mfa)(/|$|\.|\?)",
+    re.I,
+)
+SIGNIN_WORDS = re.compile(r"log ?in|sign ?in|welcome back|verify|verification|one[- ]time|ورود|وارد شوید|کد تایید|کد تأیید", re.I)
+KINDS = ("identifier", "password", "otp", "extra")  # extra: e.g. an invitation code asked during sign-in
+LABELS = {"identifier": "Username, email or phone number", "password": "Password", "otp": "Verification code",
+          "extra": "Code"}
+MAX_STEPS = 5
+MAX_WRONG = 2  # wrong credentials twice: stop, so a real account is never locked out
+MAX_GUESSES = 4  # values read from the code tried in one run, so an account is never locked by guessing
+MAX_THROTTLED = 3  # sign-in attempts the app rate-limited, retried with the same details
+THROTTLE_WAITS = (5.0, 20.0, 60.0)  # seconds before each of those retries
+LONG_THROTTLE_S = 120  # the app asks to wait longer than this (a daily limit): do not retry at all
+MAX_PROMPTS = 3  # e.g. phone, code, and one more code after the session ran out; then stop asking the person
+SETTLE_S = 6.0  # a sign-in address with nothing on it yet (spinner) gets this long to show its next step
+ENV = {"identifier": "LEANQA_SIGNIN_USER", "password": "LEANQA_SIGNIN_PASSWORD", "otp": "LEANQA_SIGNIN_OTP",
+       "extra": "LEANQA_SIGNIN_EXTRA"}
+
+
+@dataclass
+class LoginScreen:
+    """What a sign-in step asks for."""
+
+    fields: list[dict[str, Any]]
+    submit: dict[str, Any] | None
+    error: str = ""
+    heading: str = ""
+
+    @property
+    def kinds(self) -> list[str]:
+        return [k for k in KINDS if any(f["kind"] == k for f in self.fields)]
+
+    @property
+    def signature(self) -> str:
+        return ",".join(sorted(f["selector"] for f in self.fields))
+
+
+@dataclass
+class AuthState:
+    """Per-run sign-in state; lives on the RunContext."""
+
+    values: dict[str, str] = field(default_factory=dict)
+    remembered_otp: bool = False  # a fixed code (development) can be reused; a real one-time code cannot
+    skipped: bool = False  # the user chose to continue without signing in
+    failed: str = ""  # why signing in gave up (shown in the coverage report)
+    relogins: int = 0
+    prompts: int = 0  # how many times the person was asked for details in this run
+    signed_in_at: str = ""
+    protected: str = ""  # an address that showed the sign-in screen before signing in and opened after it
+    flow_pages: set[str] = field(default_factory=set)  # paths that lead to sign-in even with a live session
+    # Values read from the project's code (seeded accounts, a fixed development code), tried before asking anyone.
+    candidates: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    guessed: dict[str, str] = field(default_factory=dict)  # kind -> where the value being tried came from
+    guesses: int = 0
+    agent_asked: set[str] = field(default_factory=set)  # "account", "otp": asked the coding agent once per run
+    role: str = ""  # a role declared in the project file: its values are fixed, nobody is asked for others
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @classmethod
+    def load(cls, project_settings: dict[str, Any]) -> AuthState:
+        state = cls()
+        stored = project_settings.get("signin") or {}
+        for kind in KINDS:
+            value = os.environ.get(ENV[kind]) or (stored.get(kind) if isinstance(stored, dict) else None)
+            if value:
+                state.values[kind] = str(value)
+        state.remembered_otp = "otp" in state.values
+        return state
+
+    def use_code_values(self, ctx: RunContext, screen: LoginScreen, missing: list[str]) -> list[str]:
+        """Fill what the screen asks for from the project's code, if it has it. Returns the kinds filled."""
+        filled = []
+        for kind in missing:
+            options = self.candidates.get(kind) or []
+            if kind == "identifier":
+                wanted = _label(kind, screen)
+                options = [o for o in options if _fits_identifier(o[0], wanted)]
+            if not options or self.guesses >= MAX_GUESSES:
+                continue
+            value, source = options[0]
+            self.candidates[kind] = [o for o in self.candidates.get(kind, []) if o[0] != value]
+            self.values[kind] = value
+            self.guessed[kind] = source
+            if kind == "otp":
+                self.remembered_otp = True  # a development code stays the same
+            shown = value if kind == "identifier" else "••••"
+            ctx.log(f"using {LABELS[kind].lower()} {shown} found in {source}")
+            filled.append(kind)
+        return filled
+
+
+# --- recognising a sign-in screen ---------------------------------------------------------------------------
+async def probe(page: Page) -> dict[str, Any] | None:
+    try:
+        return await page.evaluate(js.LOGIN_PROBE)
+    except Exception:
+        return None
+
+
+def classify(data: dict[str, Any] | None, url: str, *, redirected: bool) -> tuple[LoginScreen | None, bool]:
+    """Decide from the page alone. Returns ``(screen, ambiguous)``: an ambiguous screen may be asked about."""
+    if not data or data.get("signup"):
+        return None, False
+    fields = data.get("fields") or []
+    if not fields:
+        return None, False
+    screen = LoginScreen(fields=fields, submit=data.get("submit"), error=data.get("error") or "",
+                         heading=data.get("heading") or "")
+    kinds = screen.kinds
+    other = int(data.get("other") or 0)
+    if "password" in kinds:
+        # One password field plus at most a couple of extras (e.g. "remember me" is a checkbox, not counted).
+        return (screen, False) if other <= 2 else (None, False)
+    if other > 2:
+        return None, False  # a long form with a phone field is a contact or checkout form
+    signals = 0
+    if SIGNIN_PATH.search(urlsplit(url).path):
+        signals += 1
+    if redirected:
+        signals += 1
+    if SIGNIN_WORDS.search(f"{screen.heading} {data.get('title') or ''}"):
+        signals += 1
+    if screen.submit and SIGNIN_WORDS.search(screen.submit.get("text") or ""):
+        signals += 1
+    if "otp" in kinds and (signals or len([f for f in fields if f["kind"] == "otp"]) >= 4):
+        return screen, False
+    if signals >= 2:
+        return screen, False
+    if signals == 1:
+        return None, True
+    return None, False
+
+
+async def detect(page: Page, ctx: RunContext, *, redirected: bool) -> LoginScreen | None:
+    """Is the page a sign-in screen? Decided locally; only an unclear case reaches the cheapest model."""
+    data = await probe(page)
+    screen, ambiguous = classify(data, page.url, redirected=redirected)
+    if screen or not ambiguous:
+        return screen
+    return await _ask_model(ctx, data or {}, page.url, redirected)
+
+
+async def _ask_model(ctx: RunContext, data: dict[str, Any], url: str, redirected: bool) -> LoginScreen | None:
+    ai = ctx.ai
+    # No model: the coding agent that started the run (if any) decides instead of nobody.
+    if ai is None or ctx.settings.ai_mode == "off" or not ai.can_ask_text(ctx.run_id):
+        _note_model(ctx, "no text model is configured", url)
+        return None
+    fields = "\n".join(f"- {f['kind']} field ({f['type']}): {f['label']}" for f in data.get("fields") or [])
+    prompt = (
+        "Is this web page a sign-in (login) screen, where a user identifies themselves to get into the app?\n"
+        f"Address: {urlsplit(url).path}{' (the app redirected here from another address)' if redirected else ''}\n"
+        f"Title: {data.get('title', '')}\nHeadings: {data.get('heading', '')}\nInputs:\n{fields}\n"
+        f"Main button: {(data.get('submit') or {}).get('text', '')}\nOther inputs: {data.get('other', 0)}\n"
+        'Answer with JSON only: {"login": true | false}'
+    )
+    answer = await ai.ask_json("detect_signin", prompt, run_id=ctx.run_id, project_id=ctx.project["id"],
+                               max_tokens=60,
+                               accept=lambda v: isinstance(v, dict) and isinstance(v.get("login"), bool))
+    if answer is None:
+        _note_model(ctx, f"the text model gave no usable answer ({ai.explain_failure(ctx.run_id)})", url)
+        return None
+    if not answer["login"]:
+        return None
+    return LoginScreen(fields=data.get("fields") or [], submit=data.get("submit"), error=data.get("error") or "",
+                       heading=data.get("heading") or "")
+
+
+def _note_model(ctx: RunContext, reason: str, url: str = "") -> None:
+    ctx.notice(
+        "signin-unclear", "A page might be a sign-in screen, but LeanQA could not tell",
+        f"The page has a lone phone or email field and little else that says “sign in”, and {reason}. It was treated "
+        "as a normal page, so pages behind it may not have been tested. For better accuracy, add a cheap text model "
+        "in Settings → AI (for example gemini-3.5-flash-lite, or a free local Ollama model), or add sign-in details "
+        "in the project's settings.", needs_model="text", url=url,
+    )
+
+
+def secret(ctx: RunContext, name: str) -> str:
+    """A named value from the run's secrets (given for the run, signin.env_file), else the environment."""
+    if ctx.secret_store is not None:
+        return ctx.secret_store.get(name) or ""
+    return os.environ.get(name, "")
+
+
+def auth_state(ctx: RunContext) -> AuthState:
+    if ctx.auth is None:
+        ctx.auth = AuthState.load(ctx.project_settings)
+        for kind, name in ENV.items():
+            if kind not in ctx.auth.values and ctx.secret_store is not None:
+                value = ctx.secret_store.get(name)
+                if value:
+                    ctx.auth.values[kind] = value
+        if ctx.project_settings.get("signin_from_code") is not False and _local(ctx.base_url):
+            from ..analyzer.data_hints import signin_candidates
+
+            data = ((ctx.project or {}).get("analysis") or {}).get("data")
+            ctx.auth.candidates = signin_candidates(data)
+        for kind in ("password", "otp", "extra"):
+            ctx.add_secret(ctx.auth.values.get(kind))
+    return ctx.auth
+
+
+ROLE_ENV = {"identifier": "identifier_env", "password": "password_env", "otp": "otp_env", "extra": "extra_env"}
+
+
+def role_state(ctx: RunContext, role: str, spec: Any) -> tuple[AuthState | None, str]:
+    """The sign-in state of a declared role, its values read from the environment variables the project file
+    names. Returns ``(state, problem)``; a problem (a variable that is not set) means the role cannot sign in."""
+    state = AuthState(role=role)
+    missing = []
+    for kind, attr in ROLE_ENV.items():
+        name = getattr(spec, attr, "") or ""
+        if not name:
+            continue
+        value = secret(ctx, name)
+        if not value:
+            missing.append(name)
+            continue
+        state.values[kind] = value
+        if kind != "identifier":
+            ctx.add_secret(value)
+    if missing:
+        return None, (f"{', '.join(missing)} not set (pass it in `secrets`, put it in signin.env_file, or set it "
+                      "in the LeanQA server's environment)")
+    if not state.values:
+        return None, "no environment variables are named for it (identifier_env, password_env)"
+    state.remembered_otp = "otp" in state.values
+    state.agent_asked = {"otp", "account"}  # a declared role never hands its sign-in to anyone else
+    return state, ""
+
+
+def _local(url: str) -> bool:
+    """Development codes and seeded accounts only exist on the developer's own machine."""
+    host = (urlsplit(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal") or host.endswith(
+        (".localhost", ".local", ".test"))
+
+
+def _fits_identifier(value: str, wanted: str) -> bool:
+    if wanted == "Phone number":
+        return bool(re.fullmatch(r"\+?\d{9,14}", value))
+    if wanted == "Email":
+        return "@" in value
+    return True
+
+
+# --- signing in -----------------------------------------------------------------------------------------------
+async def ensure_signed_in(page: Page, ctx: RunContext, session: BrowserSession | None, screen: LoginScreen, *,
+                           wanted: str = "", verify: str = "") -> bool:
+    """Sign in on the screen that is showing. Returns ``True`` when the app let us in.
+
+    ``verify`` (or ``wanted``) is an address that showed the sign-in screen before: it is opened again afterwards,
+    and if it still shows the sign-in screen the app did not really let us in, whatever the screen said.
+    """
+    state = auth_state(ctx)
+    if state.skipped or state.failed:
+        return False
+    async with state.lock:
+        if state.skipped or state.failed:
+            return False
+        if ctx.signed_in and state.relogins >= 1:
+            return False
+        was_signed_in = ctx.signed_in
+        target = wanted or verify
+        if was_signed_in and target and await _session_alive(page, ctx, state, target):
+            path = urlsplit(target).path or "/"
+            if path in state.flow_pages:
+                return False
+            state.flow_pages.add(path)
+            ctx.log(f"{path} leads to the sign-in screen, but the session is still alive: it is a step of the "
+                    "sign-in flow (it needs data from the previous step) or an area with its own sign-in, not a lost "
+                    "session")
+            return False
+        if was_signed_in:
+            ctx.notice(
+                "session-lost", "The app asked to sign in again during the run",
+                f"LeanQA signed in at {state.signed_in_at or 'the start'}, but {page.url} showed the sign-in screen "
+                "again. The session may expire quickly, or some pages need another role. LeanQA signs in once more; "
+                "if it happens again, the remaining pages are tested signed out.", url=page.url,
+            )
+        previous = ctx.signing_in, ctx.scenario
+        ctx.signing_in = True
+        ctx.log(f"{urlsplit(page.url).path or '/'} is a sign-in screen; signing in")
+        try:
+            ok = await _login(page, ctx, state, screen)
+        finally:
+            ctx.signing_in = previous[0]
+        if not ok:
+            return False
+        if target and not await _verified(page, ctx, target):
+            state.failed = ("the app accepted the details, but still showed the sign-in screen when "
+                            f"{urlsplit(target).path or '/'} was opened again")
+            ctx.log(f"signing in did not stick: {state.failed}", "warning")
+            ctx.notice(
+                "signin-not-kept", "Signing in looked successful, but the app still treats the browser as signed out",
+                f"After the sign-in steps, {target} showed the sign-in screen again. LeanQA stopped trying, so it "
+                "does not ask for details again and pages behind sign-in are reported as not tested. Common causes: "
+                "the code or password was wrong without an error on screen, the app keeps the session somewhere the "
+                "test browser does not (another domain, a blocked cookie), or an extra step (a dialog, terms to "
+                "accept) was not completed. Adding sign-in steps in the project's settings makes this exact.",
+                url=page.url,
+            )
+            return False
+        if was_signed_in:
+            state.relogins += 1
+        if target and not state.protected:
+            state.protected = target
+        ctx.signed_in = True
+        state.signed_in_at = page.url
+        _remember_agent_account(ctx, state)
+        if session is not None:
+            await session.remember_state()
+        ctx.log(f"signed in (now on {page.url})")
+        return True
+
+
+def session_ended(ctx: RunContext, where: str = "") -> str:
+    """What to say when a signed-in run suddenly shows the sign-in screen: the session ended, not the app failing."""
+    before = [r for r in list(ctx.recent_requests) if not SIGNIN_PATH.search(urlsplit(r.split(" ", 1)[-1]).path)]
+    last = before[-1] if before else ""
+    return ("the session ended during the run: the browser was signed in, but "
+            + (f"{where} " if where else "the page ") + "now shows the sign-in screen"
+            + (f" (last request before: {last})" if last else "")
+            + ". Something signed the test out (a sign-out link, an expired or revoked session), so this is not "
+              "a failure of the page itself.")
+
+
+async def _session_alive(page: Page, ctx: RunContext, state: AuthState, target: str) -> bool:
+    """With a session in hand, does another page that needs it still open? Then ``target`` is not a lost session."""
+    path = urlsplit(target).path
+    if path in state.flow_pages:
+        return True
+    other = next((u for u in (state.protected, state.signed_in_at)
+                  if u and urlsplit(u).path != path and not SIGNIN_PATH.search(urlsplit(u).path)), "")
+    if not other:
+        return False
+    return await _verified(page, ctx, other)
+
+
+async def _verified(page: Page, ctx: RunContext, target: str) -> bool:
+    """Open an address that asked to sign in before: it must not ask again."""
+    from .crawler import settle
+
+    if urlsplit(target).path != urlsplit(page.url).path:
+        try:
+            await page.goto(target, wait_until="domcontentloaded")
+        except Exception:
+            return True  # cannot tell: do not call a sign-in failed because of an unrelated error
+    await settle(page, quiet_ms=2000)
+    if not ctx.same_origin(page.url):
+        return True
+    redirected = urlsplit(page.url).path != urlsplit(target).path
+    if not redirected and not SIGNIN_PATH.search(urlsplit(page.url).path):
+        return True
+    screen, _ = classify(await probe(page), page.url, redirected=redirected)
+    if screen is None and SIGNIN_PATH.search(urlsplit(page.url).path):
+        screen = await _next_step(page, ctx)  # the sign-in page may still be drawing its form
+    return screen is None
+
+
+async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScreen) -> bool:
+    from .crawler import settle
+
+    wrong = 0
+    throttled = 0
+    start_url = ""
+    current: LoginScreen | None = screen
+    for _ in range(MAX_STEPS):
+        await ctx.checkpoint()
+        if current is None:
+            return True
+        missing = [k for k in current.kinds if not state.values.get(k)]
+        guessing = False
+        if missing:
+            guessing = bool(state.use_code_values(ctx, current, missing))
+            missing = [k for k in current.kinds if not state.values.get(k)]
+        if missing:
+            guessing = await _from_agent(ctx, state, current, missing, page.url) or guessing
+            missing = [k for k in current.kinds if not state.values.get(k)]
+        if missing and state.role:
+            state.failed = (f"role “{state.role}”: the sign-in screen asks for "
+                            f"{', '.join(LABELS[k].lower() for k in missing)}, which the project file does not name")
+            return False
+        if missing:
+            if state.prompts >= MAX_PROMPTS:
+                state.failed = f"the app kept asking for sign-in details ({state.prompts} times)"
+                ctx.notice(
+                    "signin-too-many-prompts", "The app keeps asking for sign-in details",
+                    f"LeanQA already asked you {state.prompts} times in this run and {page.url} asks again for: "
+                    f"{', '.join(LABELS[k] for k in missing)}. It stopped asking so the run does not loop; pages "
+                    "behind sign-in are reported as not tested. A fixed test code (Settings → Sign in) or sign-in "
+                    "steps avoid this.", url=page.url,
+                )
+                return False
+            state.prompts += 1
+            # Ask once for everything this screen takes: a value that is only a guess (read from the code, or from
+            # the agent) is asked too, so a wrong guess does not cost a second round of questions.
+            missing = [k for k in current.kinds if k in missing or k in state.guessed]
+            answer = await _ask(ctx, page.url, current, missing, page)
+            if answer is None:
+                state.skipped = True
+                ctx.log("continuing without signing in (no sign-in details were given)", "warning")
+                return False
+            state.values.update({k: v for k, v in answer.items() if v})
+            for kind in answer:
+                state.guessed.pop(kind, None)  # given by the person: no longer a guess
+            for kind in ("password", "otp", "extra"):
+                ctx.add_secret(answer.get(kind))
+            if any(not state.values.get(k) for k in current.kinds):
+                state.skipped = True
+                return False
+        before_url = page.url
+        start_url = start_url or before_url
+        from . import overlays
+
+        await overlays.handle(page, ctx)  # an install prompt or cookie banner on top of the form
+        attempt_at = time.time()
+        await _fill(page, current, state)
+        await page.wait_for_timeout(800)
+        moved = await _still_login(page, ctx)
+        if page.url == before_url and moved is not None and moved.signature == current.signature:
+            await _submit(page, current)  # many code screens submit by themselves once the last digit is typed
+        await settle(page, quiet_ms=2000)
+        await ctx.pause(0.5)
+        after = await _still_login(page, ctx, start_url)
+        if after is not None and after.signature == current.signature and page.url == before_url:
+            await page.wait_for_timeout(1500)  # a slow request: look once more before calling it wrong
+            after = await _still_login(page, ctx, start_url)
+        if after is None:
+            after = await _next_step(page, ctx)
+        if (after is not None and after.signature == current.signature and ctx.throttled_until > attempt_at
+                and throttled < MAX_THROTTLED):
+            # The app answered "too many requests": the details were never judged. Wait, then send the same ones.
+            await page.wait_for_timeout(300)  # the answer's body (how long to wait) is read in the background
+            if ctx.throttle_wait_s > LONG_THROTTLE_S:
+                hours = ctx.throttle_wait_s / 3600
+                when = f"about {hours:.0f} hours" if hours >= 1.5 else f"about {ctx.throttle_wait_s / 60:.0f} minutes"
+                state.failed = f"the app's sign-in limit was reached (it asks to wait {when})"
+                ctx.log(f"signing in is rate-limited for {when}; not retrying", "warning")
+                ctx.notice(
+                    "signin-throttled", "The app's sign-in limit was reached",
+                    f"{ctx.throttle_url or page.url} answered “too many requests” and asks to wait {when} (often a "
+                    "daily limit of codes per phone number). The details were never checked, so no other account was "
+                    "tried and pages behind sign-in are reported as not tested. Reset the limit in the test "
+                    "environment (clear its cache or rate-limit store), raise it for local runs, or use another "
+                    "account in the project's settings.", url=page.url,
+                )
+                return False
+            throttled += 1
+            # Limits are usually per minute: wait longer each time, or as long as the app asked.
+            wait = min(max(ctx.throttled_until - time.time(), THROTTLE_WAITS[throttled - 1]), 60.0)
+            ctx.log(f"the app rate-limited signing in (HTTP 429); waiting {wait:.0f}s and trying the same details again",
+                    "warning")
+            await page.wait_for_timeout(int(wait * 1000))
+            try:
+                await page.reload(wait_until="domcontentloaded")
+                await settle(page, quiet_ms=2000)
+                current = await _still_login(page, ctx) or current
+            except Exception:
+                pass
+            continue
+        if after is not None and after.signature == current.signature and ctx.throttled_until > attempt_at:
+            state.failed = f"the app kept rate-limiting sign-in (HTTP 429, {throttled + 1} attempts)"
+            ctx.notice(
+                "signin-throttled", "The app kept rate-limiting sign-in",
+                f"{page.url} answered “too many requests” to every sign-in attempt, even after waiting about "
+                f"{int(sum(THROTTLE_WAITS))} seconds. The details were never checked, so no other account was "
+                "tried. Raise the sign-in rate limit of the test environment, or start the run again later.",
+                url=page.url,
+            )
+            return False
+        if after is not None and after.signature == current.signature:
+            reason = after.error or "the same sign-in screen came back"
+            guessed = [k for k in current.kinds if k in state.guessed]
+            if guessing or guessed:
+                state.guesses += 1
+                ctx.log(f"the value from the code was not accepted ({reason}); trying the next one or asking",
+                        "warning")
+            else:
+                wrong += 1
+                ctx.log(f"signing in did not work: {reason}", "warning")
+            for kind in current.kinds:  # ask again for what this step needed
+                state.values.pop(kind, None)
+                state.guessed.pop(kind, None)
+            if "otp" in current.kinds:
+                state.remembered_otp = False
+            if wrong >= MAX_WRONG:
+                state.failed = f"the app refused the sign-in details twice ({reason})"
+                return False
+        elif "otp" in current.kinds and not state.remembered_otp:
+            state.values.pop("otp", None)  # a one-time code is used once
+        current = after
+    return current is None
+
+
+async def _next_step(page: Page, ctx: RunContext) -> LoginScreen | None:
+    """Still on a sign-in address but nothing to fill yet (a spinner, a code screen being drawn): wait a little for
+    the next step instead of calling it done."""
+    waited = 0.0
+    while waited < SETTLE_S and ctx.same_origin(page.url) and SIGNIN_PATH.search(urlsplit(page.url).path):
+        await page.wait_for_timeout(500)
+        waited += 0.5
+        screen = await _still_login(page, ctx)
+        if screen is not None:
+            return screen
+    return None
+
+
+async def _still_login(page: Page, ctx: RunContext, start_url: str = "") -> LoginScreen | None:
+    """The next step of a sign-in in progress, if any. Being in the middle of signing in counts as one sign.
+
+    Once the app has moved to an address that is not a sign-in address, it most likely let us in: that page (the
+    app's home, a dashboard) can have a field that looks like a code, so it only counts as another sign-in step
+    with clear evidence (a password, a row of code boxes, a one-time-code field, or sign-in words).
+    """
+    data = await probe(page)
+    path = urlsplit(page.url).path
+    left = bool(start_url) and path != urlsplit(start_url).path and not SIGNIN_PATH.search(path)
+    if not left:
+        screen, _ = classify(data, page.url, redirected=True)
+        return screen
+    screen, _ = classify(data, page.url, redirected=False)
+    if screen is None or "password" in screen.kinds:
+        return screen
+    return screen if _clearly_a_step(data or {}, screen) else None
+
+
+def _clearly_a_step(data: dict[str, Any], screen: LoginScreen) -> bool:
+    otp = [f for f in screen.fields if f["kind"] == "otp"]
+    if len(otp) >= 4 or any("one-time-code" in (f.get("label") or "") for f in otp):
+        return True
+    words = f"{screen.heading} {data.get('title') or ''} {(screen.submit or {}).get('text') or ''}"
+    return bool(SIGNIN_WORDS.search(words))
+
+
+async def _fill(page: Page, screen: LoginScreen, state: AuthState) -> None:
+    otp_boxes = sorted([f for f in screen.fields if f["kind"] == "otp"], key=lambda f: f.get("top", 0))
+    for item in screen.fields:
+        if item["kind"] == "otp" and len(otp_boxes) > 1:
+            continue
+        value = state.values.get(item["kind"], "")
+        locator = page.locator(item["selector"]).first
+        try:
+            await locator.fill(value, timeout=5000)
+        except Exception:
+            try:  # masked inputs (phone formats) can refuse fill(): type it like a person
+                await human.click(page, locator, None, timeout=3000)
+                await page.keyboard.type(value, delay=30)
+            except Exception:
+                continue
+    if len(otp_boxes) > 1:  # one box per digit: most components move to the next box by themselves
+        code = state.values.get("otp", "")
+        try:
+            await human.click(page, page.locator(otp_boxes[0]["selector"]).first, None, timeout=3000)
+            await page.keyboard.type(code, delay=60)
+        except Exception:
+            for box, digit in zip(otp_boxes, code, strict=False):
+                try:
+                    await page.locator(box["selector"]).first.fill(digit, timeout=2000)
+                except Exception:
+                    break
+
+
+async def _submit(page: Page, screen: LoginScreen) -> None:
+    submit = screen.submit
+    if submit:
+        button = page.locator(submit["selector"]).first
+        for _ in range(10):  # buttons are often enabled only after the input is validated
+            try:
+                if not await button.is_disabled(timeout=500):
+                    break
+            except Exception:
+                break
+            await page.wait_for_timeout(200)
+        try:
+            await human.click(page, button, None, timeout=5000)
+            return
+        except Exception:
+            pass
+    last = screen.fields[-1]["selector"] if screen.fields else None
+    if last:
+        try:
+            await page.locator(last).first.press("Enter", timeout=3000)
+        except Exception:
+            pass
+
+
+AGENT_SOURCE = "the coding agent"
+
+
+async def _from_agent(ctx: RunContext, state: AuthState, screen: LoginScreen, missing: list[str], url: str) -> bool:
+    """Before asking a person: the coding agent behind the run may know a test account (seeders, the database) or
+    read the one-time code that was just sent (database, log, mail catcher). Asked once each per run, and only for
+    an app on this machine. Returns whether a value was filled in."""
+    if ctx.ask_agent is None or not _local(ctx.base_url):
+        return False
+    from ..ai.router import parse_json
+
+    filled = False
+    if "otp" in missing and "otp" not in state.agent_asked:
+        state.agent_asked.add("otp")
+        who = state.values.get("identifier", "")
+        code = await ctx.ask_agent(
+            "db_query",
+            f"The sign-in screen at {url} asks for the verification code that was just sent"
+            + (f" to {who}" if who else "") + ". Read the newest code from the app's development database (or its "
+            "log or mail catcher) and answer with the code only.",
+            payload={"url": url, "identifier": who}, expects="text",
+            validate=lambda a: "" if re.fullmatch(r"[A-Za-z0-9-]{3,12}", a.strip()) else "send the code alone",
+        )
+        if code:
+            state.values["otp"] = code.strip()
+            ctx.add_secret(state.values["otp"])
+            state.guessed["otp"] = AGENT_SOURCE
+            ctx.log("using the verification code the coding agent read")
+            filled = True
+    account = [k for k in ("identifier", "password") if k in missing]
+    if account and "account" not in state.agent_asked:
+        state.agent_asked.add("account")
+        label = _label("identifier", screen).lower()
+
+        def usable(answer: str) -> str:
+            parsed = parse_json(answer)
+            if not isinstance(parsed, dict):
+                return 'answer with JSON like {"identifier": "...", "password": "..."}'
+            absent = [k for k in account if not str(parsed.get(k) or "").strip()]
+            return f"{' and '.join(absent)} missing" if absent else ""
+
+        answer = await ctx.ask_agent(
+            "test_account",
+            f"The app at {url} asks to sign in with: {', '.join(LABELS[k].lower() for k in screen.kinds)}. Give a "
+            "test account that exists in the development database (from the seeders, or one you create).",
+            payload={"url": url, "identifier_kind": label, "fields": screen.kinds}, expects="json", validate=usable,
+        )
+        parsed = parse_json(answer) if answer else None
+        if isinstance(parsed, dict):
+            for kind in account:
+                state.values[kind] = str(parsed[kind]).strip()
+                if kind == "password":
+                    ctx.add_secret(state.values[kind])
+                state.guessed[kind] = AGENT_SOURCE
+            ctx.log(f"using the test account {state.values.get('identifier', '')} the coding agent gave")
+            filled = True
+    return filled
+
+
+def _remember_agent_account(ctx: RunContext, state: AuthState) -> None:
+    """An account from the agent let LeanQA in: keep it in the project's settings, so it is never asked again."""
+    kinds = [k for k in ("identifier", "password") if state.guessed.get(k) == AGENT_SOURCE and state.values.get(k)]
+    project = ctx.db.get("projects", ctx.project["id"]) if kinds else None
+    if not project:
+        return
+    settings = dict(project.get("settings") or {})
+    settings["signin"] = {**(settings.get("signin") or {}), **{k: state.values[k] for k in kinds}}
+    ctx.db.update("projects", project["id"], {"settings": settings})
+
+
+async def _ask(ctx: RunContext, url: str, screen: LoginScreen, missing: list[str],
+               page: Page | None = None) -> dict[str, str] | None:
+    if ctx.ask_credentials is None:
+        return None
+    fields = [{"kind": k, "label": _label(k, screen), "secret": k != "identifier"} for k in missing]
+    note = screen.heading or ""
+    waiting = " and ".join(f["label"].lower() for f in fields)
+    marked = [f["selector"] for f in screen.fields if f["kind"] in missing][:1]
+    if page is not None:  # show, in the test browser and its live view, what the run is waiting for
+        for selector in marked:
+            try:
+                await page.evaluate(js.HIGHLIGHT_ON, selector)
+            except Exception:
+                pass
+        await ctx.bar(page, **{"scenario": "Waiting for you", "status": "waiting", "index": 0, "total": 0,
+                          "step": f"Type the {waiting} in the LeanQA panel (or the terminal)."})
+    try:
+        return await ctx.ask_credentials(url, fields, note)
+    finally:
+        if page is not None:
+            for selector in marked:
+                try:
+                    await page.evaluate(js.HIGHLIGHT_OFF, selector)
+                except Exception:
+                    pass
+            await ctx.bar(page, **{"scenario": "Sign in", "status": "running", "step": "signing in", "index": 0,
+                                   "total": 0})
+
+
+
+def _label(kind: str, screen: LoginScreen) -> str:
+    field_ = next((f for f in screen.fields if f["kind"] == kind), None)
+    if kind == "extra" and field_ and field_["label"]:
+        return field_["label"][:60]
+    if kind == "identifier" and field_:
+        if field_["type"] == "tel" or re.search(r"phone|mobile|tel|شماره|موبایل|تلفن", field_["label"], re.I):
+            return "Phone number"
+        if field_["type"] == "email" or "mail" in field_["label"]:
+            return "Email"
+    return LABELS[kind]
