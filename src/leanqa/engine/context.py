@@ -146,6 +146,17 @@ class RunContext:
     api_untested: list[str] = field(default_factory=list)  # documented API endpoints no opened page called
     nav_kind: dict[str, str] = field(default_factory=dict)  # url key -> how it was opened: click, address, ...
     inert_links: list[dict[str, str]] = field(default_factory=list)  # links whose click did not change the address
+    # What LeanQA did on the open page since the scenario last opened an address (dialogs closed or left open, how
+    # the address was opened): a failed check says it, so a dialog LeanQA closed is never mistaken for an app bug.
+    page_actions: list[str] = field(default_factory=list)
+    variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
+    expected_status: dict[str, set[int]] = field(default_factory=dict)  # url key -> statuses a scenario expects
+    expected_error: bool = False  # the step expected an error page: no crash check, no audit of it
+    last_status: int | None = None  # the HTTP status of the last address a step opened
+    nonces: dict[str, str] = field(default_factory=dict)  # role -> the WordPress REST nonce of its session
+    role_cookies: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # role -> its session cookies
+    discovered_routes: list[str] = field(default_factory=list)  # pages found on the live site, not in the code
+    api_access: dict[str, Any] = field(default_factory=dict)  # summary of the REST access matrix
     # url key -> check -> {"status": "done" | "skipped", "reason": ...}: what was checked on each page, and what
     # was not and why. Reported to the agent (get_coverage), so silence never reads as "fine".
     coverage: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
@@ -246,12 +257,34 @@ class RunContext:
 
         return any(url_matches(pattern, url) for pattern in patterns)
 
+    @property
+    def scope_scripts(self) -> list[str]:
+        return [str(p).strip() for p in (self.spec.scope.scripts if self.spec is not None else []) if str(p).strip()]
+
+    @property
+    def scope_selectors(self) -> list[str]:
+        return [str(p).strip() for p in (self.spec.scope.selectors if self.spec is not None else []) if str(p).strip()]
+
+    @property
+    def scoped(self) -> bool:
+        """The project declared what is under test (scope.scripts or scope.selectors): findings get an origin."""
+        return bool(self.scope_scripts or self.scope_selectors)
+
+    def third_party_stack(self, urls: list[str]) -> bool:
+        """An exception or console error, from the script addresses in its stack (or the one that logged it). With
+        ``scope.scripts`` it is the project's own only if one of them is under scope.scripts: inline code and
+        errors without an address belong to someone else. Without it, the first address decides."""
+        urls = [u for u in urls if u.startswith(("http://", "https://"))]
+        if self.scope_scripts:
+            return not any(not self.third_party(url) for url in urls)
+        return self.third_party(urls[0]) if urls else False
+
     def third_party(self, source: str) -> bool:
         """Is ``source`` (a script or request address) outside what is under test? With ``scope.scripts`` declared,
         only addresses matching one of them are under test; otherwise everything on the app's own host is."""
         if not source or not source.startswith(("http://", "https://")):
             return False  # inline code or no address: it belongs to the page
-        patterns = self.spec.scope.scripts if self.spec is not None else []
+        patterns = self.scope_scripts
         if patterns:
             path = urlsplit(source).path
             for pattern in patterns:
@@ -518,6 +551,29 @@ class RunContext:
             self._shots[key] = await self.screenshot(page, "page")
         return self._shots[key]
 
+    async def _origin(self, kind: str, page: Page | None, details: dict[str, Any], elements: list[str] | None,
+                      highlight: str | None) -> str:
+        """Whose problem it is: ``own`` (counts), ``third_party`` (another plugin, the theme, a tracker) or ``site``
+        (the server, headers, speed, SEO: the site's, not the project's). Without a declared scope everything is
+        the project's own, as before."""
+        if details.get("origin") in ("own", "third_party", "site"):
+            return details["origin"]
+        if details.get("third_party"):
+            return "third_party"
+        if not self.scoped:
+            return "own"
+        if kind in SITE_KINDS or (kind == "a11y" and details.get("rule") in PAGE_A11Y_RULES):
+            return "site"
+        if kind not in ELEMENT_KINDS or not self.scope_selectors:
+            return "own"
+        selectors = [s for s in (elements or details.get("elements") or ([highlight] if highlight else [])) if s]
+        if not selectors:
+            return "site"  # about the page as a whole, not something the project's widget draws
+        inside = await inside_scope(page, selectors[:20], self.scope_selectors)
+        if any(inside):
+            return "own"
+        return "third_party" if any(v is False for v in inside) else "site"
+
     def forget_shot(self, page: Page) -> None:
         self._shots.pop((url_key(page.url), self.viewport), None)
 
@@ -536,8 +592,12 @@ class RunContext:
         details: dict[str, Any] | None = None,
         fingerprint: str | None = None,
         rule: str | None = None,
+        elements: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Record an issue once per run. Returns ``None`` when it is a duplicate.
+
+        ``elements`` (CSS selectors of the elements it is about) decide, with ``scope.selectors``, whether it is the
+        project's own; see ``_origin``.
 
         ``rule`` groups the same finding across pages in reports (an accessibility rule, "broken link"); by default
         it is the kind plus the title with its numbers, addresses and quoted parts taken out.
@@ -557,6 +617,14 @@ class RunContext:
             if self.role and self.role not in known["details"].setdefault("roles", []):
                 known["details"]["roles"].append(self.role)
             return None
+        origin = await self._origin(kind, page, details, elements, highlight)
+        details["origin"] = origin
+        if origin == "third_party":
+            details["third_party"] = True
+            details.setdefault("source_root", "outside scope.selectors" if self.scope_selectors else "other")
+            rule = rule or f"third-party:{kind}:{details['source_root']}"
+        elif origin == "site":
+            rule = rule or f"site:{kind}:{details.get('rule') or rule_of(title)}"
         if screenshot is None and page is not None:
             screenshot = (
                 await self.screenshot(page, kind, highlight) if highlight else await self.page_shot(page)
@@ -587,6 +655,36 @@ class RunContext:
         self.db.insert("issues", issue)
         self.event({"type": "issue", "issue": issue})
         return issue
+
+
+def issue_origin(issue: dict[str, Any]) -> str:
+    """own | third_party | site, for an issue row (older rows only have details.third_party)."""
+    details = issue.get("details") or {}
+    if details.get("origin") in ("own", "third_party", "site"):
+        return details["origin"]
+    return "third_party" if details.get("third_party") else "own"
+
+
+SITE_KINDS = {"security", "seo", "perf"}  # about the site as a whole: its server, headers, cookies, speed
+ELEMENT_KINDS = {"a11y", "layout", "image", "link", "form", "interaction", "i18n", "visual"}
+PAGE_A11Y_RULES = {"html-has-lang", "html-lang-valid", "document-title", "bypass", "landmark-one-main", "region",
+                   "page-has-heading-one", "landmark-no-duplicate-main", "meta-viewport"}
+INSIDE_JS = """([selectors, wanted]) => selectors.map((sel) => {
+  let el = null;
+  try { el = document.querySelector(sel); } catch (e) { return null; }
+  if (!el) return null;
+  return wanted.some((w) => { try { return !!el.closest(w); } catch (e) { return false; } });
+})"""
+
+
+async def inside_scope(page: Page | None, selectors: list[str], wanted: list[str]) -> list[bool | None]:
+    """For each selector: is its element inside one of ``wanted`` (scope.selectors)? None when not found."""
+    if page is None or not selectors or not wanted:
+        return [None] * len(selectors)
+    try:
+        return await page.evaluate(INSIDE_JS, [selectors, wanted])
+    except Exception:
+        return [None] * len(selectors)
 
 
 VOLATILE = re.compile(r"\d+|[0-9a-f]{8,}")

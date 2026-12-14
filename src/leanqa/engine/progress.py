@@ -6,9 +6,10 @@ at zero and only ever goes up.
 
 The time left is built step by step: a step of a kind already finished in this run (a crawl, a goto) is expected to
 take as long as those did on average; a scenario none of whose kinds were measured yet takes as long as it did in
-earlier runs of the project; anything else uses this run's pace per unit of weight. So the estimate shrinks as work
-finishes, instead of growing whenever one long crawl skews the average. Time spent waiting for a person or the agent
-is left out.
+earlier runs of the project, scaled by how much faster or slower this run's finished scenarios went than they did
+before (a slower site, a busier machine); anything else uses this run's pace per unit of weight. So the estimate
+shrinks as work finishes, instead of growing whenever one long crawl skews the average, and an earlier run on a
+faster machine does not make it promise too little. Time spent waiting for a person or the agent is left out.
 """
 
 from __future__ import annotations
@@ -54,6 +55,8 @@ class Progress:
         self._work_started: float | None = None  # active clock when the scenarios began
         self._best = 0.0
         self._step_started: float | None = None
+        self._scenario_started: float | None = None
+        self.took: dict[int, float] = {}  # scenario number -> seconds it took in this run
 
     # --- updates from the runner --------------------------------------------
     def set_phase(self, phase: str) -> None:
@@ -65,6 +68,7 @@ class Progress:
         self.set_phase("scenarios")
         self.index, self.step, self.sub = index, 0, 0.0
         self._step_started = self.active()
+        self._scenario_started = self._step_started
 
     def step_done(self) -> None:
         self.step += 1
@@ -79,6 +83,9 @@ class Progress:
         self.sub = min(max(fraction, 0.0), 0.99)
 
     def scenario_ended(self, index: int) -> None:
+        if self._scenario_started is not None and index == self.index:
+            self.took[index] = max(0.0, self.active() - self._scenario_started)
+            self._scenario_started = None
         self.ended = max(self.ended, min(index, len(self.units)))
         self.done_units = sum(self.units[: self.ended])
         self.step, self.sub = 0, 0.0
@@ -137,16 +144,17 @@ class Progress:
         if self.phase != "scenarios" and not all(name in self.history for _, (name, _u) in remaining):
             return None  # still starting, and no earlier run says how long the scenarios take
         rate = self._unit_rate()
+        pace = self.history_pace()
         left = 0.0
         for number, (name, units) in remaining:
             actions = self.actions[number - 1] if number - 1 < len(self.actions) else ["step"]
             weights = self.weights[number - 1] if number - 1 < len(self.weights) else [units]
             current = number == self.index and self.index > self.ended
             first = self.step if current else 0
-            if name in self.history and not any(a in self.measured for a in actions):
-                # Nothing of its kinds measured in this run yet: as long as it took before.
+            if name in self.history and (pace is not None or not any(a in self.measured for a in actions)):
+                # As long as it took before, times how this run's finished scenarios compare with their history.
                 share = 1 - self._current_units() / units if current and units else 1.0
-                left += self.history[name] * share
+                left += self.history[name] * (pace or 1.0) * share
                 continue
             for i in range(first, len(actions)):
                 expected = self._step_seconds(actions[i], weights[i], rate)
@@ -157,6 +165,18 @@ class Progress:
                     expected = max(min(by_part, expected - spent), expected * 0.05)
                 left += expected
         return max(left, 1.0)
+
+    def history_pace(self) -> float | None:
+        """This run's time over the earlier time, for the finished scenarios that have one (None before any)."""
+        now = then = 0.0
+        for number, seconds in self.took.items():
+            name = self.names[number - 1] if 1 <= number <= len(self.names) else ""
+            if self.history.get(name):
+                now += seconds
+                then += self.history[name]
+        if then <= 0:
+            return None
+        return min(max(now / then, 0.2), 10.0)
 
     def _step_seconds(self, action: str, weight: float, rate: float) -> float:
         seen = self.measured.get(action)

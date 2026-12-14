@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from playwright.async_api import Locator, Page
+from playwright.async_api import Frame, Locator, Page
 from rapidfuzz import fuzz
 
 from ..scenarios.model import Target
@@ -35,9 +35,10 @@ class TargetNotFound(Exception):
 class Resolved:
     locator: Locator
     healed: str = ""  # human description of the heal, empty when found as written
+    frame: str = ""  # the iframe it was found in, when not in the page itself
 
 
-def build_locators(page: Page, target: Target) -> list[Locator]:
+def build_locators(page: Page | Frame, target: Target) -> list[Locator]:
     """All ways the target could be found, most reliable first."""
     out: list[Locator] = []
     if target.testid:
@@ -106,9 +107,20 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             remembered_locators = []
 
     while True:
-        found = await _first_match(locators, target.nth, want_visible)
-        if found is not None:
-            return Resolved(found)
+        if target.frame:  # only in the frames named
+            for frame in _frames(page, target.frame):
+                found = await _first_match(build_locators(frame, target), target.nth, want_visible)
+                if found is not None:
+                    return Resolved(found, frame=frame.url or frame.name)
+        else:
+            found = await _first_match(locators, target.nth, want_visible)
+            if found is not None:
+                return Resolved(found)
+            # Not in the page itself: fields of a payment form or an embedded widget live in iframes.
+            for frame in page.frames[1:]:
+                found = await _first_match(build_locators(frame, target), target.nth, want_visible)
+                if found is not None:
+                    return Resolved(found, frame=frame.url or frame.name)
         if remembered_locators:
             found = await _first_match(remembered_locators, None, want_visible)
             if found is not None:
@@ -117,11 +129,22 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             break
         await asyncio.sleep(0.15)
 
-    if heal and target.words():
+    if target.frame and not _frames(page, target.frame):
+        raise TargetNotFound(f"could not find element: {target.describe()} (no frame on the page matches "
+                             f"“{target.frame}”; frames: {', '.join(_frame_names(page)) or 'none'})")
+    if heal and target.words() and not target.frame:
         healed = await _heal(page, target, ctx)
         if healed is not None:
             return healed
     raise TargetNotFound(f"could not find element: {target.describe()}")
+
+
+def _frames(page: Page, wanted: str) -> list[Frame]:
+    return [f for f in page.frames[1:] if wanted in (f.url or "") or (f.name and f.name == wanted)]
+
+
+def _frame_names(page: Page) -> list[str]:
+    return [(f.url or f.name)[:80] for f in page.frames[1:6]]
 
 
 def score_candidate(target: Target, cand: dict[str, Any]) -> float:

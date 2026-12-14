@@ -355,3 +355,71 @@ async def test_router_says_why_no_model_helped(settings, db):
     router = AiRouter(settings.model_copy(update={"ai_mode": "minimal"}), db, transport=httpx.MockTransport(reply))
     assert await router.ask_json("detect_signin", "q?", run_id="r") is None
     assert "tiny answered, but not in the requested format" in router.explain_failure("r")
+
+
+# --- a captcha on the sign-in screen -----------------------------------------------------------------------------
+CAPTCHAS = {
+    "reCAPTCHA": '<div class="g-recaptcha" style="width:304px;height:78px"></div>',
+    "hCaptcha": '<div class="h-captcha" style="width:304px;height:78px"></div>',
+    "Cloudflare Turnstile": '<div class="cf-turnstile" style="width:300px;height:65px"></div>',
+    "Jetpack Protect math question": '<label>2 + 3 = <input name="jetpack_protect_num"></label>',
+    "a human check": "<p>Please prove you are human before signing in.</p>",
+}
+
+
+async def test_each_kind_of_captcha_is_recognised_and_an_invisible_one_is_not():
+    from playwright.async_api import async_playwright
+
+    from leanqa.engine.auth import captcha_on
+
+    form = '<form><input name="log"><input type="password" name="pwd"><button>Log in</button></form>'
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        page = await browser.new_page()
+        for kind, html in CAPTCHAS.items():
+            await page.set_content(form + html)
+            assert (await captcha_on(page)).startswith(kind), kind
+        await page.set_content(form + '<div class="g-recaptcha" style="display:none"></div>')
+        assert await captcha_on(page) == ""
+        await browser.close()
+
+
+async def test_a_captcha_on_sign_in_skips_the_roles_scenarios(settings, db, tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).parent / "fixtures" / "wp_like" / "server.py"
+    spec = importlib.util.spec_from_file_location("wp_like_captcha", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    module.STATE["captcha"] = True
+    httpd = module.make_server(0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    folder = tmp_path / "site"
+    folder.mkdir()
+    (folder / "leanqa.yml").write_text("""
+version: 1
+unattended: true
+signin:
+  preset: wordpress
+  roles:
+    admin: {identifier_env: WP_USER, password_env: WP_PASSWORD}
+audits: {api_access: false}
+""", encoding="utf-8")
+    core = LeanQA(settings, db)
+    try:
+        project = await core.create_project(path=str(folder), base_url=url, with_outline=False)
+        scenarios = [Scenario.from_yaml(f"name: Admin {n}\nrole: admin\nsteps:\n  - goto: /wp-admin/\n")
+                     for n in (1, 2)]
+        started = await core.start_run(project["id"], scenarios=scenarios, options={"agent": True},
+                                       secrets={"WP_USER": "admin", "WP_PASSWORD": module.ADMIN_PASSWORD})
+        await core.wait_run(started["id"], timeout=300)
+        detail = core.run_detail(started["id"])
+    finally:
+        await core.shutdown()
+        httpd.shutdown()
+    assert [r["status"] for r in detail["results"]] == ["skipped", "skipped"]
+    assert all("sign-in blocked by a captcha" in r["error"] for r in detail["results"]), detail["results"]
+    assert not any(m == "POST" and p.startswith("/wp-login.php") for m, p in module.REQUESTS)  # never tried

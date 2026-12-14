@@ -93,11 +93,26 @@ class LinksAudit(_Strict):
     exclude: list[str] = Field(default_factory=list)  # never probed (same patterns as routes.exclude)
 
 
+class ApiAccessAudit(_Strict):
+    enabled: bool = True
+    # read: GET only. all: also POST/PUT/PATCH/DELETE, sent without valid rights (a route that is wrongly open may
+    # then change data: only on a throwaway site).
+    methods: Literal["read", "all"] = "read"
+    owner: str = ""  # the role every route belongs to (default: the first role in signin.roles)
+    public: list[str] = Field(default_factory=list)  # routes meant to be open to everyone (same patterns as routes)
+
+
 class AuditsSpec(_Strict):
     links: bool | LinksAudit = True  # false: no link probing at all
+    api_access: bool | ApiAccessAudit = True  # the access matrix over the REST routes (check "api_access")
 
     def links_spec(self) -> LinksAudit:
         return self.links if isinstance(self.links, LinksAudit) else LinksAudit(enabled=bool(self.links))
+
+    def api_access_spec(self) -> ApiAccessAudit:
+        if isinstance(self.api_access, ApiAccessAudit):
+            return self.api_access
+        return ApiAccessAudit(enabled=bool(self.api_access))
 
 
 class ScopeSpec(_Strict):
@@ -105,6 +120,11 @@ class ScopeSpec(_Strict):
     # errors, exceptions and failed requests from anything else are "third-party": grouped, kept out of the default
     # report and of the pass/fail decision. Empty: everything on the app's own host is under test.
     scripts: list[str] = Field(default_factory=list)
+    # CSS selectors of what the project draws (e.g. ['#my-plugin-root']). With them, an accessibility, layout,
+    # image, link or interaction finding is the project's own only if its element is inside one of them; others
+    # are third-party (the theme, other plugins). Findings about the site as a whole (headers, cookies, SEO, speed)
+    # are "site" whenever a scope is declared.
+    selectors: list[str] = Field(default_factory=list)
 
 
 class NetworkSpec(_Strict):
@@ -261,9 +281,12 @@ def parse(data: Any, where: str = "") -> ProjectFile:
 
 def read_file(path: Path) -> dict[str, Any]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ProjectFileError(f"{path.name}: invalid YAML: {str(exc).splitlines()[0]}") from None
+        from .scenarios.model import yaml_error
+
+        raise ProjectFileError(f"{path.name}: {yaml_error(exc, text)}") from None
     except OSError as exc:
         raise ProjectFileError(f"{path.name} cannot be read: {exc}") from None
     if data is None:
@@ -375,10 +398,23 @@ report:
 audits:
   links: {exclude: [/download]}   # or links: false. Links that change state (sign out, delete, a nonce or CSRF
                                   # token in the address) are never requested, and links are checked without the
-                                  # session's cookies first.
+                                  # session's cookies first. A same-site download link on a signed-in page is
+                                  # checked with the session; the issue names the identity used.
+  api_access:                     # check "api_access": every REST route of the project is called as each identity
+    methods: read                 # below its owner (signed out, the other roles, the owner without and with a
+    owner: admin                  # wrong nonce); an answer other than 401/403 is an issue, one per route.
+    public: ["/wp-json/my-plugin/v1/widget"]   # routes meant to be open. methods: all also sends POST/PUT/PATCH/
+                                  # DELETE without valid rights: only on a throwaway site. Routes come from the
+                                  # live REST index (/wp-json/), or the code when the site has none.
 scope:
   scripts: [/wp-content/plugins/my-plugin/]   # what is under test; errors from other scripts (other plugins,
                                   # trackers, CDNs) are third-party: grouped, out of the report and of pass/fail
+  selectors: ["#my-plugin-root", ".my-plugin-widget"]   # what the project draws. With them, an accessibility,
+                                  # layout, image, link or interaction finding is the project's own only if its
+                                  # element is inside one of them. Findings about the whole site (headers, cookies,
+                                  # SEO, speed) are "site" whenever a scope is declared. Every issue in every export
+                                  # carries origin (own | third_party | site) and third_party: true|false; only own
+                                  # issues count for pass/fail.
 load:                       # load and stress tests (get_load_test_format)
   allow_hosts: [staging.example.com]        # hosts outside this machine that may receive load
   profiles: {peak: {kind: load, users: 50, duration_s: 300, thresholds: {p95_ms: 800}}}
@@ -389,8 +425,10 @@ for the rest; otherwise the run asks once, before the browser starts (answer_run
 signin).
 
 WordPress plugin or theme: LeanQA does not start WordPress (run `npx @wordpress/env start` or a Docker WordPress
-and set the project's URL). get_project_file_format(project_path) on the plugin folder suggests signin.preset,
-the admin screens it registers (routes.include) and scope.scripts.
+and set the project's URL). get_project_file_format(project_path, base_url) on the plugin folder suggests
+signin.preset, the admin screens and REST routes (read from the live site's REST index when base_url answers,
+otherwise from the code, which misses routes registered in loops), scope.scripts and audits.api_access. During a
+run, the admin menu of each signed-in role adds the plugin's screens the code did not show.
 
 What a run reports on its own: a page answering 5xx is a high issue (with the first lines of the error); a 403/404
 on a route from the framework's own route list (no sign-in, no parameters) is a medium one. A form answer that is

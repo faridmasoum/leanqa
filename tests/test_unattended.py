@@ -130,7 +130,7 @@ async def test_a_failing_start_says_which_command_and_why(core, tmp_path):
     # the start command dies: the setup that makes its database was left out
     run = await core.start_run(project["id"], scenarios=scenario, options={"settings": {"app": {"setup": []}}})
     detail = await core.wait_run(run["id"], timeout=60)
-    assert detail["status"] == "error"
+    assert detail["status"] == "interrupted"
     assert "exited before the app came up with exit code 3" in detail["error"], detail["error"]
     assert "database file" in detail["error"] and "Last lines of its output" in detail["error"]
 
@@ -138,13 +138,13 @@ async def test_a_failing_start_says_which_command_and_why(core, tmp_path):
     run = await core.start_run(project["id"], scenarios=scenario, options={"settings": {"app": {"setup": [
         f'"{PY}" -c "print(\'migrating\'); print(\'SQLSTATE: no such table users\'); raise SystemExit(4)"']}}})
     detail = await core.wait_run(run["id"], timeout=60)
-    assert detail["status"] == "error"
+    assert detail["status"] == "interrupted"
     assert "exit code 4" in detail["error"] and "no such table users" in detail["error"], detail["error"]
 
     # setup never runs against a database that is not declared disposable
     run = await core.start_run(project["id"], scenarios=scenario, options={"settings": {"app": {"database": ""}}})
     detail = await core.wait_run(run["id"], timeout=60)
-    assert detail["status"] == "error" and "disposable" in detail["error"]
+    assert detail["status"] == "interrupted" and "disposable" in detail["error"]
     assert not any(s.startswith("waiting_") for s in drain())
 
 

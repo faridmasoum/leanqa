@@ -55,6 +55,10 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "expect_hidden": (True, False),
     "expect_value": (True, True),
     "expect_count": (True, True),
+    "expect_status": (False, True),
+    # HTTP and payments
+    "request": (False, True),
+    "stripe_test_pay": (False, True),
     # smart, multi-page actions
     "crawl": (False, True),
     "audit": (False, True),
@@ -90,6 +94,7 @@ class Target(BaseModel):
     xpath: str | None = None
     exact: bool = False
     nth: int | None = None
+    frame: str | None = None  # part of an iframe's address or name: look only in that frame
 
     @model_validator(mode="after")
     def _has_selector(self) -> Target:
@@ -118,6 +123,8 @@ class Target(BaseModel):
 
     def describe(self) -> str:
         parts = [f"{key}={getattr(self, key)!r}" for key in TARGET_KEYS if getattr(self, key)]
+        if self.frame:
+            parts.append(f"frame={self.frame!r}")
         return ", ".join(parts)
 
     def words(self) -> str:
@@ -173,7 +180,7 @@ class Step(BaseModel):
         else:
             if isinstance(body, dict) and set(body) == {"value"}:
                 body = body["value"]
-            value = body
+            value = _check_value(action, body)
         return cls(action=action, target=target, value=value, note=note)
 
     def to_raw(self) -> dict[str, Any]:
@@ -199,6 +206,75 @@ class Step(BaseModel):
                 text += f" → {'••••' if secret else _short(self.value)}"
             return text
         return self.action if self.value in (None, {}, []) else f"{self.action} {_short(self.value)}"
+
+
+STATUS_LIST = "an HTTP status (403) or a list of them ([401, 403])"
+REQUEST_KEYS = {"method", "path", "url", "json", "form", "headers", "as", "expect_status", "expect_json", "save",
+                "nonce"}
+PAY_KEYS = {"card", "expiry", "cvc", "name", "postal", "email", "expect", "frame"}
+
+
+def statuses(value: Any) -> list[int]:
+    """``403`` or ``[401, 403]`` (or "403") as a list of ints; raises ValueError otherwise."""
+    items = value if isinstance(value, list) else [value]
+    out = []
+    for item in items:
+        try:
+            code = int(item)
+        except (TypeError, ValueError):
+            raise ValueError(f"expect_status needs {STATUS_LIST}, got {value!r}") from None
+        if not 100 <= code <= 599:
+            raise ValueError(f"expect_status needs {STATUS_LIST}, got {value!r}")
+        out.append(code)
+    if not out:
+        raise ValueError(f"expect_status needs {STATUS_LIST}")
+    return out
+
+
+def has_template(text: str) -> bool:
+    """An address still holding a placeholder: ``${base}``, ``{{ url }}`` or their escaped form."""
+    lowered = text.lower()
+    return "${" in text and not re.fullmatch(r".*\$\{[A-Za-z_][A-Za-z0-9_]*\}.*", text) or "{{" in text \
+        or "%7b" in lowered
+
+
+def _check_value(action: str, value: Any) -> Any:
+    if action == "goto" and isinstance(value, dict):
+        unknown = set(value) - {"path", "url", "expect_status"}
+        if unknown:
+            raise ValueError(f"goto takes path (or url) and expect_status, not {', '.join(sorted(unknown))}")
+        if not (value.get("path") or value.get("url")):
+            raise ValueError("goto needs a path: goto: /page or goto: {path: /page, expect_status: 403}")
+        if "expect_status" in value:
+            statuses(value["expect_status"])
+    elif action == "expect_status":
+        statuses(value)
+    elif action == "request":
+        if isinstance(value, str):
+            value = {"path": value}
+        if not isinstance(value, dict) or not (value.get("path") or value.get("url")):
+            raise ValueError("request needs {method, path, ...}: see get_scenario_format")
+        unknown = set(value) - REQUEST_KEYS
+        if unknown:
+            raise ValueError(f"request does not know {', '.join(sorted(unknown))}; it takes "
+                             + ", ".join(sorted(REQUEST_KEYS)))
+        if str(value.get("as") or "session") not in ("session", "anonymous"):
+            raise ValueError("request `as` is session (the scenario's cookies) or anonymous")
+        if "expect_status" in value:
+            statuses(value["expect_status"])
+        if "save" in value and not (isinstance(value["save"], dict)
+                                    and all(str(p).startswith("$") for p in value["save"].values())):
+            raise ValueError('request save maps names to JSON paths: save: {id: "$.id"}')
+    elif action == "stripe_test_pay":
+        value = value or {}
+        if not isinstance(value, dict):
+            raise ValueError('stripe_test_pay takes {card: "4242424242424242", expect: success|declined}')
+        unknown = set(value) - PAY_KEYS
+        if unknown:
+            raise ValueError(f"stripe_test_pay does not know {', '.join(sorted(unknown))}")
+        if str(value.get("expect") or "success") not in ("success", "declined"):
+            raise ValueError("stripe_test_pay expect is success or declined")
+    return value
 
 
 SECRET_FIELD = re.compile(r"pass(word|code|phrase)?|secret|token|otp|one.time|pin\b|رمز|کلمه عبور", re.I)
@@ -247,11 +323,7 @@ class Scenario(BaseModel):
 
     @classmethod
     def from_yaml(cls, text: str) -> Scenario:
-        try:
-            data = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            raise ScenarioError(f"invalid YAML: {_first_line(exc)}") from exc
-        return cls.from_dict(data)
+        return cls.from_dict(load_yaml(text))
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"name": self.name}
@@ -268,6 +340,43 @@ class Scenario(BaseModel):
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True, width=100)
+
+
+NAME_LINE = re.compile(r"^(\s*-?\s*name:\s*)([^'\"\n|>].*?:\s.*)$", re.M)
+
+
+def load_yaml(text: str) -> Any:
+    """``yaml.safe_load`` with errors that say where: line, column and the line itself. A ``name:`` whose value
+    holds ": " (a common slip) is quoted and read again rather than refused."""
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        fixed = NAME_LINE.sub(lambda m: m.group(1) + _quote(m.group(2).rstrip()), text)
+        if fixed != text:
+            try:
+                return yaml.safe_load(fixed)
+            except yaml.YAMLError:
+                pass
+        raise ScenarioError(yaml_error(exc, text)) from exc
+
+
+def _quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def yaml_error(exc: yaml.YAMLError, text: str) -> str:
+    """'invalid YAML at line 3, column 12: mapping values are not allowed here' plus the line and a caret."""
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    problem = getattr(exc, "problem", None) or _first_line(exc)
+    if mark is None:
+        return f"invalid YAML: {problem}"
+    lines = text.splitlines()
+    line = lines[mark.line] if 0 <= mark.line < len(lines) else ""
+    hint = ""
+    if "mapping values are not allowed" in str(problem):
+        hint = ' (a value that contains ": " must be quoted, e.g. name: "Tour: step 1")'
+    return (f"invalid YAML at line {mark.line + 1}, column {mark.column + 1}: {problem}{hint}\n"
+            f"  {line}\n  {' ' * mark.column}^")
 
 
 def _first_line(exc: Exception) -> str:

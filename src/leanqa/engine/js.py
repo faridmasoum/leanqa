@@ -180,6 +180,27 @@ LINKS = r"""
 }
 """
 
+# Links whose href value holds "&amp;" (escaped twice in the HTML), and same-site download links. Marked so an
+# issue can point at the element.
+LINK_DETAILS = r"""
+() => {
+  const escaped = [], downloads = [];
+  let n = 0;
+  for (const a of document.querySelectorAll('a[href]')) {
+    const raw = a.getAttribute('href') || '';
+    let url = '';
+    try { url = new URL(raw, location.href).href; } catch (e) { continue; }
+    if (/&amp;/i.test(raw) && escaped.length < 50) {
+      a.setAttribute('data-leanqa-esc', String(n));
+      escaped.push({ url, raw, selector: `[data-leanqa-esc="${n++}"]`, text: (a.innerText || '').trim().slice(0, 60) });
+    } else if (a.hasAttribute('download') && new URL(url).origin === location.origin && downloads.length < 20) {
+      downloads.push(url);
+    }
+  }
+  return { escaped, downloads };
+}
+"""
+
 SEO = r"""
 () => {
   const meta = (n) => (document.querySelector('meta[name="' + n + '"]') || {}).content || '';
@@ -568,11 +589,23 @@ ACTIONS = r"""
     const top = (el.getRootNode().elementFromPoint ? el.getRootNode() : document).elementFromPoint(x, y);
     return !!top && top !== el && !el.contains(top) && !top.contains(el);
   };
+  // A control nobody can reach right now: in a closed dialog or panel, inert, hidden from assistive technology,
+  // faded out by a parent, or in a drawer slid off the screen. It is tested once its panel is open.
+  const unreachable = (el) => {
+    if (el.closest('[inert], [aria-hidden=true], dialog:not([open]), [hidden], details:not([open]) > :not(summary)')) return true;
+    for (let node = el.parentElement; node && node !== document.body; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (Number(s.opacity) < 0.05 || s.visibility === 'hidden' || s.display === 'none') return true;
+    }
+    const r = el.getBoundingClientRect();
+    const width = Math.max(innerWidth, document.documentElement.scrollWidth);
+    return r.right <= 0 || r.bottom + scrollY <= 0 || r.left >= width;
+  };
   const add = (el, frame, how) => {
     if (taken.has(el) || out.length >= (opts.max || 150)) return;
     for (const t of taken) if (t.contains(el) || el.contains(t)) return;
     if (el.closest('[data-leanqa-hud]') || el.disabled || el.getAttribute('aria-disabled') === 'true') return;
-    if (!q.visible(el)) return;
+    if (!q.visible(el) || unreachable(el)) return;
     const tag = el.tagName.toLowerCase();
     const form = el.closest('form');
     const submit = !!form && (el.type === 'submit' || (tag === 'button' && !el.getAttribute('type')));
@@ -618,6 +651,42 @@ ACTIONS = r"""
     }
   }
   return out;
+}
+"""
+
+# What lies on top of a control at its centre, when Playwright says something intercepts its clicks.
+COVERER = r"""
+(sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  if (!top) return { offscreen: true };
+  const box = top.getBoundingClientRect();
+  const cls = typeof top.className === 'string' ? top.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
+  return { tag: top.tagName.toLowerCase(), id: top.id || '', cls, w: Math.round(box.width), h: Math.round(box.height),
+           hud: !!top.closest('[data-leanqa-hud], leanqa-hud') || top.tagName.toLowerCase() === 'leanqa-hud',
+           inside: el.contains(top) || top.contains(el) };
+}
+"""
+
+# Is the control the selected half of a toggle (Monthly / Yearly, a tab, the checked radio)? Then clicking it is
+# expected to do nothing. Returns the selector of an unselected sibling to try instead, or "" when there is none.
+SELECTED = r"""
+(sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return null;
+  const on = (x) => x.getAttribute('aria-pressed') === 'true' || x.getAttribute('aria-selected') === 'true'
+    || (x.getAttribute('aria-current') && x.getAttribute('aria-current') !== 'false')
+    || x.getAttribute('aria-checked') === 'true' || (x.matches('input[type=radio]') && x.checked)
+    || !!x.querySelector('input[type=radio]:checked');
+  if (!on(el)) return null;
+  const group = el.closest('[role=group], [role=tablist], [role=radiogroup], [role=menubar], fieldset') || el.parentElement;
+  const sibling = group && Array.from(group.querySelectorAll('button, [role=button], [role=tab], [role=radio], input[type=radio], [aria-pressed]'))
+    .find((x) => x !== el && !el.contains(x) && !x.contains(el) && !on(x) && !x.disabled && window.__leanqa.visible(x));
+  if (!sibling) return { sibling: '' };
+  sibling.setAttribute('data-leanqa-sibling', '1');
+  return { sibling: '[data-leanqa-sibling="1"]', label: (sibling.innerText || sibling.getAttribute('aria-label') || '').trim().slice(0, 40) };
 }
 """
 

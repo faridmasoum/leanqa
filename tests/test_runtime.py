@@ -234,7 +234,7 @@ async def test_refusing_to_free_a_port_explains_the_clash(core, fake_docker, tmp
     started = await core.start_run(project["id"], scenarios=[Scenario.from_yaml("name: H\nsteps:\n  - goto: /\n")])
     await answer_permissions(core, started["id"], {"stop_containers": False})
     detail = await core.wait_run(started["id"], timeout=60)
-    assert detail["status"] == "error" and "other-app holds port 9003" in detail["error"]
+    assert detail["status"] == "interrupted" and "other-app holds port 9003" in detail["error"]
     assert "compose up -d" not in fake_docker["calls"].read_text()
 
 

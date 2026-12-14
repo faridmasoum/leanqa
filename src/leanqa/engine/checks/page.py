@@ -54,19 +54,38 @@ async def audit_a11y(page: Page, ctx: RunContext, scope: str | None = None, wher
         scope,
     )
     for violation in result or []:
-        nodes = violation.get("nodes", [])
-        selectors = [" ".join(map(str, n["target"])) for n in nodes[:5] if n.get("target")]
-        summary = (nodes[0].get("failureSummary") or "") if nodes else ""
-        await ctx.add_issue(
-            "a11y", AXE_SEVERITY.get(violation.get("impact") or "minor", "low"),
-            f"Accessibility: {violation['help']}",
-            f"{violation['description']}\n\nAffected elements: {len(nodes)}\n{summary}\n\nMore: {violation['helpUrl']}",
-            page=page, highlight=_simple_selector(selectors),
-            details={"rule": violation["id"], "impact": violation.get("impact"), "elements": selectors,
-                     "html": [n.get("html", "")[:300] for n in nodes[:3]], "wcag": violation.get("tags", [])},
-            fingerprint=f"a11y|{violation['id']}|"
-                        + (_site(page.url) if violation["id"] in TEMPLATE_RULES else url_key(page.url)) + where,
-        )
+        all_nodes = violation.get("nodes", [])
+        for origin, nodes in await _split_nodes(page, ctx, violation["id"], all_nodes):
+            selectors = [" ".join(map(str, n["target"])) for n in nodes[:5] if n.get("target")]
+            summary = (nodes[0].get("failureSummary") or "") if nodes else ""
+            details = {"rule": violation["id"], "impact": violation.get("impact"), "elements": selectors,
+                       "html": [n.get("html", "")[:300] for n in nodes[:3]], "wcag": violation.get("tags", [])}
+            if origin:
+                details["origin"] = origin
+            await ctx.add_issue(
+                "a11y", AXE_SEVERITY.get(violation.get("impact") or "minor", "low"),
+                f"Accessibility: {violation['help']}",
+                f"{violation['description']}\n\nAffected elements: {len(nodes)}\n{summary}\n\nMore: {violation['helpUrl']}",
+                page=page, highlight=_simple_selector(selectors), details=details,
+                fingerprint=f"a11y|{violation['id']}|"
+                            + (_site(page.url) if violation["id"] in TEMPLATE_RULES else url_key(page.url)) + where
+                            + (f"|{origin}" if origin and origin != "own" else ""),
+            )
+
+
+async def _split_nodes(page: Page, ctx: RunContext, rule: str, nodes: list[dict[str, Any]]
+                       ) -> list[tuple[str, list[dict[str, Any]]]]:
+    """With ``scope.selectors``: the nodes inside them (the project's own) and the rest (the theme's, other
+    plugins'), as separate findings. Without: all nodes, origin left to ``add_issue``."""
+    from ..context import PAGE_A11Y_RULES, inside_scope
+
+    if not ctx.scope_selectors or rule in PAGE_A11Y_RULES or not nodes:
+        return [("", nodes)]
+    selectors = [str(n["target"][-1]) if n.get("target") else "" for n in nodes]
+    inside = await inside_scope(page, selectors, ctx.scope_selectors)
+    own = [n for n, flag in zip(nodes, inside, strict=False) if flag]
+    other = [n for n, flag in zip(nodes, inside, strict=False) if not flag]
+    return [(origin, group) for origin, group in (("own", own), ("third_party", other)) if group]
 
 
 def _site(url: str) -> str:
@@ -87,30 +106,37 @@ async def audit_perf(page: Page, ctx: RunContext) -> None:
     entry = ctx.sitemap.get(url_key(page.url))
     if entry is not None:
         entry["perf"] = m
-    problems: list[tuple[str, str, str]] = []
+    # The title says what is wrong and stays the same from page to page and run to run (exports group by it); the
+    # measured value is in the description and in details.value.
+    problems: list[tuple[str, str, str, str, Any]] = []
     if m["lcp"] > 4000:
-        problems.append(("medium", f"Slow largest contentful paint ({m['lcp'] / 1000:.1f}s)",
+        problems.append(("medium", "Slow largest contentful paint", "lcp", f"{m['lcp'] / 1000:.1f}s",
                          "The main content took over 4 seconds to appear. Good is under 2.5s."))
     elif m["lcp"] > 2500:
-        problems.append(("low", f"Largest contentful paint needs improvement ({m['lcp'] / 1000:.1f}s)",
+        problems.append(("low", "Largest contentful paint needs improvement", "lcp", f"{m['lcp'] / 1000:.1f}s",
                          "The main content took over 2.5 seconds to appear."))
     if m["cls"] > 0.25:
-        problems.append(("medium", f"Layout jumps while loading (CLS {m['cls']})",
+        problems.append(("medium", "Layout jumps while loading", "cls", f"CLS {m['cls']}",
                          "Content shifts noticeably during load. Good is under 0.1. Reserve space for images, "
                          "ads and late-loading content."))
     elif m["cls"] > 0.1:
-        problems.append(("low", f"Some layout shift while loading (CLS {m['cls']})", "Good is under 0.1."))
+        problems.append(("low", "Some layout shift while loading", "cls", f"CLS {m['cls']}", "Good is under 0.1."))
     if m["ttfb"] > 1800:
-        problems.append(("medium", f"Slow server response ({m['ttfb']}ms to first byte)", "Good is under 800ms."))
+        problems.append(("medium", "Slow server response", "ttfb", f"{m['ttfb']}ms to first byte",
+                         "Good is under 800ms."))
     elif m["ttfb"] > 800:
-        problems.append(("low", f"Server response could be faster ({m['ttfb']}ms to first byte)", "Good is under 800ms."))
+        problems.append(("low", "Server response could be faster", "ttfb", f"{m['ttfb']}ms to first byte",
+                         "Good is under 800ms."))
     if m["transfer_kb"] > 5000:
-        problems.append(("medium", f"Very heavy page ({m['transfer_kb'] / 1024:.1f} MB transferred)", _heavy(m)))
+        problems.append(("medium", "Very heavy page", "transfer_kb", f"{m['transfer_kb'] / 1024:.1f} MB transferred",
+                         _heavy(m)))
     elif m["transfer_kb"] > 2500:
-        problems.append(("low", f"Heavy page ({m['transfer_kb'] / 1024:.1f} MB transferred)", _heavy(m)))
-    for severity, title, description in problems:
-        await ctx.add_issue("perf", severity, title, description, page=page, details={"metrics": m},
-                            fingerprint=f"perf|{title.split('(')[0]}|{url_key(page.url)}|{ctx.viewport}")
+        problems.append(("low", "Heavy page", "transfer_kb", f"{m['transfer_kb'] / 1024:.1f} MB transferred",
+                         _heavy(m)))
+    for severity, title, metric, measured, description in problems:
+        await ctx.add_issue("perf", severity, title, f"Measured: {measured}. {description}", page=page,
+                            details={"metrics": m, "metric": metric, "value": m[metric], "measured": measured},
+                            fingerprint=f"perf|{title}|{url_key(page.url)}|{ctx.viewport}")
 
 
 def _heavy(m: dict[str, Any]) -> str:
@@ -125,20 +151,36 @@ async def audit_layout(page: Page, ctx: RunContext) -> None:
         offenders = data["offenders"]
         listing = "\n".join(f"- {o['selector']} (sticks out {o['over']}px)" for o in offenders)
         await ctx.add_issue(
-            "layout", "medium", f"Page scrolls sideways on {ctx.viewport} ({data['overflow']}px too wide)",
-            f"Content is wider than the {data['viewport']}px viewport, so users must scroll horizontally."
+            "layout", "medium", f"Page scrolls sideways on {ctx.viewport}",
+            f"Content is {data['overflow']}px wider than the {data['viewport']}px viewport, so users must scroll "
+            "horizontally."
             + (f"\n\nElements causing it:\n{listing}" if listing else ""),
             page=page, highlight=offenders[0]["selector"] if offenders else None, details=data,
             fingerprint=f"layout|overflow|{url_key(page.url)}|{ctx.viewport}",
+            elements=[o["selector"] for o in offenders],
         )
     if data["small_count"] >= 3:
-        listing = "\n".join(f"- {s['selector']} {s['size']} “{s['text']}”" for s in data["small"])
-        await ctx.add_issue(
-            "layout", "low", f"{data['small_count']} tap targets are smaller than 24×24px on mobile",
-            f"Small controls are hard to hit with a finger.\n\n{listing}",
-            page=page, highlight=data["small"][0]["selector"], details=data,
-            fingerprint=f"layout|tap|{url_key(page.url)}",
-        )
+        groups: list[tuple[str, list[dict[str, Any]]]] = [("", data["small"])]
+        if ctx.scope_selectors:
+            from ..context import inside_scope
+
+            inside = await inside_scope(page, [s["selector"] for s in data["small"]], ctx.scope_selectors)
+            groups = [(origin, group) for origin, group in (
+                ("own", [s for s, f in zip(data["small"], inside, strict=False) if f]),
+                ("third_party", [s for s, f in zip(data["small"], inside, strict=False) if not f])) if group]
+        for origin, small in groups:
+            count = data["small_count"] if not origin else len(small)
+            if origin == "own" and count < 3 and len(groups) > 1:
+                continue
+            listing = "\n".join(f"- {s['selector']} {s['size']} “{s['text']}”" for s in small)
+            await ctx.add_issue(
+                "layout", "low", "Tap targets are smaller than 24×24px on mobile",
+                f"{count} small controls are hard to hit with a finger.\n\n{listing}",
+                page=page, highlight=small[0]["selector"],
+                details={**data, "small": small, **({"origin": origin} if origin else {}), "count": count},
+                fingerprint=f"layout|tap|{url_key(page.url)}" + (f"|{origin}" if origin and origin != "own" else ""),
+                elements=[s["selector"] for s in small],
+            )
 
 
 # --- images ----------------------------------------------------------------
@@ -256,9 +298,21 @@ async def audit_links(page: Page, ctx: RunContext) -> None:
         ctx.cover(page.url, "links", "skipped", "turned off in leanqa.yml (audits.links: false)")
         return
     links: list[str] = await page.evaluate(js.LINKS)
+    try:
+        extra = await page.evaluate(js.LINK_DETAILS)
+    except Exception:
+        extra = {"escaped": [], "downloads": []}
+    escaped = {item["url"]: item for item in extra.get("escaped") or []}
+    for item in escaped.values():
+        await _report_double_escaped(page, ctx, item)
+    downloads = {url_key(u) for u in extra.get("downloads") or []} if ctx.signed_in else set()
+    links = [*links, *[u for u in extra.get("downloads") or [] if ctx.signed_in]]
     check_external = bool(ctx.project_settings.get("check_external_links"))
     todo = []
     for link in links:
+        if link in escaped:
+            ctx.checked_links[url_key(link)] = 0  # reported as escaped twice; its address is not the meant one
+            continue
         key = url_key(link)
         if key in ctx.checked_links or len(ctx.checked_links) >= MAX_LINKS_PER_RUN:
             continue
@@ -276,21 +330,27 @@ async def audit_links(page: Page, ctx: RunContext) -> None:
     gate = asyncio.Semaphore(8 if ctx.page_delay_ms < 1000 else 2)
     anonymous = await _anonymous_requests(page, ctx)
 
+    identities: dict[str, str] = {}
+    signed_as = f"signed in as {ctx.role}" if ctx.role else "signed in"
+
     async def fetch(link: str, method: str, *, signed: bool = False, **kwargs: Any) -> Any:
-        client = page.context.request if signed or anonymous is None else anonymous
+        client = page.context.request if signed else anonymous
+        identities[link] = signed_as if signed else "signed out"
         return await getattr(client, method)(link, timeout=8000, **kwargs)
 
     async def probe(link: str, key: str, internal: bool) -> tuple[str, int, bool]:
+        # A download link on a signed-in page is only meant for the signed-in account: checked with its session.
+        signed = key in downloads
         async with gate:
             status = -1
             try:
-                response = await fetch(link, "head", max_redirects=5)
+                response = await fetch(link, "head", signed=signed, max_redirects=5)
                 status = response.status
             except Exception:
                 pass  # some servers mishandle HEAD; GET decides
-            if status in (-1, 403, 404, 405, 501) or status >= 500:
+            if status in (-1, 400, 403, 404, 405, 501) or status >= 500:
                 try:
-                    response = await fetch(link, "get", max_redirects=5)
+                    response = await fetch(link, "get", signed=signed, max_redirects=5)
                     status = response.status
                     if status >= 500 and internal:
                         from ..crawler import _body_excerpt
@@ -298,7 +358,7 @@ async def audit_links(page: Page, ctx: RunContext) -> None:
                         bodies[link] = _body_excerpt(await response.text())
                 except Exception:
                     status = -1
-            if internal and ctx.signed_in and status in (401, 403, 404) and anonymous is not None:
+            if internal and ctx.signed_in and status in (401, 403, 404) and not signed:
                 # Refused without the session: some apps hide pages from visitors with a 404. Ask again as the
                 # signed-in account; the link is known to be safe to open (checked above).
                 try:
@@ -359,32 +419,82 @@ async def audit_links(page: Page, ctx: RunContext) -> None:
             severity, what = ("high" if internal else "low"), f"returns a server error ({status})"
         else:
             severity, what = ("medium" if internal else "low"), f"is broken ({status})"
+        who = identities.get(link, "signed out")
         await ctx.add_issue(
             "link", severity, f"Link {what}: {link[:110]}",
-            f"An {where} link on this page {what}.\n\nLink: {link}\nFound on: {page.url}",
-            page=page, highlight=f'a[href="{_attr(link, page.url)}"]', details={"link": link, "status": status},
+            f"An {where} link on this page {what} (checked {who}).\n\nLink: {link}\nFound on: {page.url}",
+            page=page, highlight=f'a[href="{_attr(link, page.url)}"]',
+            details={"link": link, "status": status, "checked_as": who},
             fingerprint=f"link|{url_key(link)}",
         )
 
 
+async def _report_double_escaped(page: Page, ctx: RunContext, item: dict[str, Any]) -> None:
+    """``href="/export?a=1&amp;amp;token=x"``: the browser reads a parameter named ``amp;token``, so the link
+    does not do what it should, for every visitor. Reported; never requested (it may carry a token)."""
+    names = [k for k in urlsplit(item["url"]).query.split("&") if k.lower().startswith("amp;")]
+    await ctx.add_issue(
+        "link", "medium", "Link address is HTML-escaped twice (&amp; inside the href)",
+        f"The link «{item.get('text') or item['url']}» has href=\"{item['raw'][:200]}\": the HTML holds "
+        "\"&amp;amp;\", so the address the browser uses has a literal \"&amp;\" and parameters named "
+        f"{', '.join(n.split('=')[0] for n in names[:4]) or 'amp;…'}. The server does not see the parameters it "
+        "expects (a nonce, an action), so the link fails. Escape the address once: esc_url() already escapes, so "
+        "do not pass its result through esc_attr()/htmlspecialchars() again.\n\nFound on: " + page.url,
+        page=page, highlight=item["selector"],
+        details={"link": item["url"], "href": item["raw"][:300], "rule": "double-escaped-link"},
+        fingerprint=f"link|double-escaped|{url_key(page.url)}|{item['raw'][:120]}", elements=[item["selector"]],
+    )
+
+
 async def _anonymous_requests(page: Page, ctx: RunContext) -> Any:
-    """A request client that shares nothing with the browser (no cookies, no storage); None if none can be made,
-    and then the context's own client is used for links that passed the safety rule."""
+    """A request client that shares nothing with the browser (no cookies, no storage). Playwright's own when it can
+    be made, else a plain HTTP client: links are never checked with the session's cookies by accident."""
     manager = getattr(ctx.session, "manager", None)
     try:
         playwright = await manager._pw() if manager is not None else None
     except Exception:
         playwright = None
-    if playwright is None:
-        return None
     try:
         user_agent = await page.evaluate("() => navigator.userAgent")
     except Exception:
         user_agent = None
-    try:
-        return await playwright.request.new_context(ignore_https_errors=True, user_agent=user_agent)
-    except Exception:
-        return None
+    if playwright is not None:
+        try:
+            return await playwright.request.new_context(ignore_https_errors=True, user_agent=user_agent)
+        except Exception:
+            pass
+    return _PlainRequests(user_agent)
+
+
+class _PlainResponse:
+    def __init__(self, response: Any):
+        self.status, self.headers, self._text = response.status_code, dict(response.headers), response.text
+
+    async def text(self) -> str:
+        return self._text
+
+
+class _PlainRequests:
+    """The few calls the link checker makes, over httpx, without cookies."""
+
+    def __init__(self, user_agent: str | None):
+        import httpx
+
+        self._client = httpx.AsyncClient(verify=False, headers={"user-agent": user_agent} if user_agent else None)
+
+    async def _send(self, method: str, link: str, timeout: float, max_redirects: int) -> _PlainResponse:
+        response = await self._client.request(method, link, timeout=timeout / 1000,
+                                              follow_redirects=max_redirects > 0)
+        return _PlainResponse(response)
+
+    async def head(self, link: str, *, timeout: float = 8000, max_redirects: int = 5) -> _PlainResponse:
+        return await self._send("HEAD", link, timeout, max_redirects)
+
+    async def get(self, link: str, *, timeout: float = 8000, max_redirects: int = 5) -> _PlainResponse:
+        return await self._send("GET", link, timeout, max_redirects)
+
+    async def dispose(self) -> None:
+        await self._client.aclose()
 
 
 def _attr(link: str, page_url: str) -> str:

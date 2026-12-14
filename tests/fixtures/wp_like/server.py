@@ -4,7 +4,14 @@ found while testing a WordPress plugin through LeanQA, and for load tests.
 * ``/wp-login.php``: the WordPress sign-in form (``#user_login``, ``#user_pass``, ``#wp-submit``). Account
   ``admin`` / ``ADMIN_PASSWORD``. ``/wp-login.php?action=logout&_wpnonce=...`` ends the session on a plain GET, as
   WordPress does, and is linked from every admin page (``#wpadminbar``).
-* ``/wp-admin/...`` without a session redirects to ``/wp-login.php?reauth=1``.
+* ``/wp-admin/...`` without a session redirects to ``/wp-login.php?reauth=1``. A second account, ``sam`` /
+  ``SUBSCRIBER_PASSWORD``, has no rights in the plugin.
+* ``/wp-json/``: a REST index like WordPress's. As in WordPress, a request is signed in only with its session's
+  nonce in ``X-WP-Nonce`` (``/wp-admin/admin-ajax.php?action=rest-nonce`` gives it). Routes of ``chatomatic/v1``:
+  ``admin/flow-ai/review`` (admin only), ``conversations/(?P<id>\\d+)`` (wrongly open to any signed-in user),
+  ``stats`` (registered in a loop, so not in the code; wrongly open to everyone), ``widget`` (public on purpose),
+  ``export`` (requires ``format``: 400 without it, checked before the rights; then admin only).
+* The admin menu also lists ``chatomatic-reports``, a screen the code registers in a loop.
 * ``admin.php?page=chatomatic``: tabs, a list of conversations (a visitor called "QA Free Test"), and a script of
   another plugin that throws (third-party).
 * ``admin.php?page=chatomatic-appearance``: "Save changes" is disabled until a field changes.
@@ -29,8 +36,11 @@ from urllib.parse import parse_qs, urlsplit
 ADMIN_USER = "admin"
 ADMIN_PASSWORD = "Sup3r-Secret-Pa55"
 REQUESTS: list[tuple[str, str]] = []
-SESSIONS: set[str] = set()
-STATE = {"in_flight": 0, "counter": 0, "limited": []}
+SUBSCRIBER_USER = "sam"
+SUBSCRIBER_PASSWORD = "Sub-Scr1ber-Pa55"
+SESSIONS: dict[str, str] = {}  # token -> user
+NONCES: dict[str, str] = {}  # token -> its REST nonce
+STATE = {"in_flight": 0, "counter": 0, "limited": [], "captcha": False}  # captcha: the sign-in form shows one
 LOCK = threading.Lock()
 LIMIT_PER_S = 20
 
@@ -45,6 +55,7 @@ ADMIN = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{ti
 <li><a href="/wp-admin/admin.php?page=chatomatic-appearance">Appearance</a></li>
 <li><a href="/wp-admin/admin.php?page=chatomatic-upgrade">Upgrade</a></li>
 <li><a href="/wp-admin/admin.php?page=chatomatic-setup">Setup wizard</a></li>
+<li><a href="/wp-admin/admin.php?page=chatomatic-reports">Reports</a></li>
 <li><a href="/wp-admin/post-new.php">Add New Post</a></li>
 </ul></nav>
 <main id="wpbody-content"><div class="wrap"><h1>{title}</h1>{body}</div></main>
@@ -85,8 +96,11 @@ LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Log
 <p><label for="user_login">Username or Email Address</label>
 <input type="text" name="log" id="user_login" autocomplete="username"></p>
 <p><label for="user_pass">Password</label><input type="password" name="pwd" id="user_pass" autocomplete="current-password"></p>
-<input type="hidden" name="redirect_to" value="{redirect}">
+<input type="hidden" name="redirect_to" value="{redirect}">{captcha}
 <p class="submit"><input type="submit" name="wp-submit" id="wp-submit" value="Log In"></p></form></main></body></html>"""
+
+CAPTCHA = """<div class="g-recaptcha" data-sitekey="x" style="width:304px;height:78px;border:1px solid #ccc">
+I'm not a robot</div>"""
 
 SCRIPTS = {
     "/wp-content/plugins/chatomatic/build/widget.js": "window.chatomaticWidget = true;",
@@ -97,6 +111,19 @@ SCRIPTS = {
     # Another plugin on the same site that throws: not what is under test.
     "/wp-content/plugins/other-pixel/pixel.js":
         "console.error('pixel: consent missing'); (function(){ null.track(); })();",
+}
+
+
+REST_ROUTES = {
+    "/": {"namespace": "", "methods": ["GET"]},
+    "/chatomatic/v1": {"namespace": "chatomatic/v1", "methods": ["GET"]},
+    "/chatomatic/v1/admin/flow-ai/review": {"namespace": "chatomatic/v1", "methods": ["GET", "POST"]},
+    "/chatomatic/v1/conversations/(?P<id>\\d+)": {"namespace": "chatomatic/v1", "methods": ["GET"]},
+    "/chatomatic/v1/stats": {"namespace": "chatomatic/v1", "methods": ["GET"]},
+    "/chatomatic/v1/widget": {"namespace": "chatomatic/v1", "methods": ["GET"]},
+    "/chatomatic/v1/export": {"namespace": "chatomatic/v1", "methods": ["GET"],
+                              "args": {"format": {"required": True, "type": "string"}}},
+    "/wp/v2/users": {"namespace": "wp/v2", "methods": ["GET"]},
 }
 
 
@@ -111,6 +138,44 @@ class Handler(BaseHTTPRequestHandler):
             if name == "wordpress_logged_in" and value in SESSIONS:
                 return value
         return None
+
+    def _rest_user(self) -> str:
+        """As WordPress: the session counts for the REST API only with its nonce."""
+        token = self._session()
+        if token and self.headers.get("X-WP-Nonce") == NONCES.get(token):
+            return SESSIONS[token]
+        return ""
+
+    def _rest(self, route: str, query: dict[str, list[str]], body: dict) -> None:
+        user = self._rest_user()
+        method = self.command
+
+        def answer(status: int, data: object) -> None:
+            self.send(status, json.dumps(data), content_type="application/json")
+
+        def denied() -> None:
+            answer(401 if not user else 403, {"code": "rest_forbidden", "message": "Sorry, you are not allowed."})
+
+        if route in ("", "/"):
+            return answer(200, {"name": "Site", "namespaces": list(dict.fromkeys(
+                r["namespace"] for r in REST_ROUTES.values())), "routes": {
+                pattern: {"namespace": r["namespace"], "methods": r["methods"], "endpoints": [
+                    {"methods": r["methods"], "args": r.get("args", {})}]} for pattern, r in REST_ROUTES.items()}})
+        if route == "/chatomatic/v1/admin/flow-ai/review" and method in ("GET", "POST"):
+            return answer(200, {"reviews": []}) if user == ADMIN_USER else denied()
+        if route.startswith("/chatomatic/v1/conversations/") and method == "GET":
+            return answer(200, {"id": 1, "visitor": "Maria"}) if user else denied()
+        if route == "/chatomatic/v1/stats" and method == "GET":
+            return answer(200, {"chats": 12})
+        if route == "/chatomatic/v1/widget" and method == "GET":
+            return answer(200, {"greeting": "Hi there"})
+        if route == "/chatomatic/v1/export" and method == "GET":
+            if not (query.get("format") or body.get("format")):
+                return answer(400, {"code": "rest_missing_callback_param", "message": "Missing parameter: format"})
+            return answer(200, {"rows": []}) if user == ADMIN_USER else denied()
+        if route == "/wp/v2/users" and method == "GET":
+            return answer(200, [])
+        answer(404, {"code": "rest_no_route", "message": "No route was found matching the URL and request method."})
 
     def send(self, status: int, body: str, headers: dict[str, str] | None = None,
              content_type: str = "text/html; charset=utf-8") -> None:
@@ -139,12 +204,19 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("action") == ["logout"]:
                 token = self._session()
                 if token:
-                    SESSIONS.discard(token)
+                    SESSIONS.pop(token, None)
                 return self.send(302, "", {"Location": "/wp-login.php?loggedout=true",
                                            "Set-Cookie": "wordpress_logged_in=; Path=/; Max-Age=0"})
-            return self.send(200, LOGIN.format(error="", redirect=(query.get("redirect_to") or ["/wp-admin/"])[0]))
-        if path.startswith("/wp-json/"):
-            return self.send(200, json.dumps({"ok": True}), content_type="application/json")
+            return self.send(200, LOGIN.format(error="", redirect=(query.get("redirect_to") or ["/wp-admin/"])[0],
+                                               captcha=CAPTCHA if STATE["captcha"] else ""))
+        if path.startswith("/wp-json"):
+            return self._rest(path.removeprefix("/wp-json").rstrip("/") or "/", query, {})
+        if path == "/" and "rest_route" in query:
+            return self._rest(query["rest_route"][0].rstrip("/") or "/", query, {})
+        if path == "/wp-admin/admin-ajax.php" and query.get("action") == ["rest-nonce"]:
+            token = self._session()
+            return self.send(200 if token else 400, NONCES.get(token, "0") if token else "0",
+                             content_type="text/plain")
         if path.startswith("/wp-admin"):
             if not self._session():
                 return self.send(302, "", {"Location": f"/wp-login.php?redirect_to={self.path}&reauth=1"})
@@ -174,6 +246,8 @@ class Handler(BaseHTTPRequestHandler):
             title, body = "Appearance", APPEARANCE
         elif path == "/wp-admin/admin.php" and page == "chatomatic-upgrade":
             title, body = "Upgrade", UPGRADE
+        elif path == "/wp-admin/admin.php" and page == "chatomatic-reports":
+            title, body = "Reports", "<p>12 chats this week.</p>"
         elif path == "/wp-admin/admin.php" and page == "chatomatic-setup":
             title, body = "Setup wizard", SETUP
             scripts += '<script src="/wp-content/plugins/chatomatic/build/setup.js"></script>'
@@ -190,16 +264,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._load(parts.path, parse_qs(parts.query))
         if parts.path == "/wp-login.php":
             form = {k: v[0] for k, v in parse_qs(raw).items()}
-            if form.get("log") == ADMIN_USER and form.get("pwd") == ADMIN_PASSWORD:
+            accounts = {ADMIN_USER: ADMIN_PASSWORD, SUBSCRIBER_USER: SUBSCRIBER_PASSWORD}
+            if form.get("log") in accounts and form.get("pwd") == accounts[form.get("log")]:
                 token = secrets.token_hex(8)
-                SESSIONS.add(token)
+                SESSIONS[token] = form["log"]
+                NONCES[token] = secrets.token_hex(5)
                 return self.send(302, "", {"Location": form.get("redirect_to") or "/wp-admin/",
                                            "Set-Cookie": f"wordpress_logged_in={token}; Path=/; HttpOnly"})
             return self.send(200, LOGIN.format(error="<div id='login_error'>Error: the password is incorrect.</div>",
-                                               redirect="/wp-admin/"))
+                                               redirect="/wp-admin/", captcha=""))
         if parts.path == "/wp-admin/admin.php":
             return self.send(302, "", {"Location": self.path + "&saved=1"})
+        if parts.path.startswith("/wp-json"):
+            try:
+                body = json.loads(raw) if raw else {}
+            except ValueError:
+                body = {}
+            return self._rest(parts.path.removeprefix("/wp-json").rstrip("/") or "/", parse_qs(parts.query),
+                              body if isinstance(body, dict) else {})
         self.send(404, "")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self.do_POST()
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self.do_POST()
 
     # --- load-test endpoints ------------------------------------------------------------------------------------
     def _load(self, path: str, query: dict[str, list[str]]) -> None:

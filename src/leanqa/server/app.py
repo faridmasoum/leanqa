@@ -19,6 +19,7 @@ from .. import __version__
 from ..ai.client import normalize_base_url
 from ..config import Settings, mask_secret
 from ..core import ACTIVE, EDITABLE_SETTINGS, LeanQA, NotFound
+from ..engine.context import issue_origin
 from ..mcp import protocol
 from ..mcp.server import INSTRUCTIONS, agent_connect, build_mcp, delegate_test, set_context
 from ..scenarios.model import ACTIONS, AUDITS, VIEWPORTS, Scenario, ScenarioError
@@ -473,7 +474,10 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     @app.post("/api/runs/{run_id}/resume")
     async def resume_run(run_id: str, body: dict[str, Any] | None = None) -> dict[str, bool]:
         core.run(run_id)
-        return {"ok": core.resume_run(run_id, by=_by(body, "panel"))}
+        try:
+            return {"ok": core.resume_run(run_id, by=_by(body, "panel"))}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
     @app.delete("/api/runs/{run_id}")
     async def delete_run(run_id: str) -> dict[str, bool]:
@@ -494,7 +498,8 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     # --- issues ---------------------------------------------------------------------
     @app.get("/api/issues")
     async def list_issues(project_id: str | None = None, run_id: str | None = None, severity: str | None = None,
-                          kind: str | None = None, status: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
+                          kind: str | None = None, status: str | None = None, limit: int = 500,
+                          origin: str | None = None) -> list[dict[str, Any]]:
         clauses, params = [], []
         for column, value in (("project_id", project_id), ("run_id", run_id), ("severity", severity),
                               ("kind", kind), ("status", status)):
@@ -509,9 +514,13 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
             clauses.append(f"run_id IN ({', '.join('?' for _ in ids)})")
             params.extend(ids)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        return core.db.query(
+        rows = core.db.query(
             f"SELECT * FROM issues {where} ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
             "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT ?", [*params, max(1, min(limit, 2000))])
+        for row in rows:  # own | third_party | site: what is not the project's is marked, so it can be told apart
+            row["origin"] = issue_origin(row)
+            row["third_party"] = row["origin"] == "third_party"
+        return [r for r in rows if r["origin"] == origin] if origin in ("own", "third_party", "site") else rows
 
     @app.patch("/api/issues/{issue_id}")
     async def patch_issue(issue_id: str, values: dict[str, Any]) -> dict[str, Any]:

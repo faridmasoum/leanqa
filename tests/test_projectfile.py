@@ -106,4 +106,4 @@ def test_exit_codes_for_scripts():
     new = [{"severity": "medium"}, {"severity": "low"}]
     assert fail_exit("failed", new, "high") == 0  # only new issues at the threshold or worse count
     assert fail_exit("passed", new, "medium") == 1
-    assert fail_exit("error", [], "high") == 2
+    assert fail_exit("interrupted", [], "high") == 2

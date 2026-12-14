@@ -75,7 +75,8 @@ Paths are relative to the project URL. Every action below comes from the scenari
 
 | Step | Meaning |
 |---|---|
-| `goto: /path` | Open a page. Fails if the page answers with HTTP 400 or higher. A full URL also works. |
+| `goto: /path` | Open a page. Fails if the page answers with HTTP 400 or higher. A full URL also works. The query string and `#hash` are kept exactly. |
+| `goto: {path: /admin/settings, expect_status: 403}` | Open a page that must refuse: it passes only on that status (or one of a list, `[401, 403]`). The expected 4xx is not reported as an error and the page is not audited. |
 | `back` / `forward` / `reload` | Browser history buttons. |
 | `viewport: mobile` | Switch to `desktop`, `tablet` or `mobile` in the middle of a journey (the page is audited again at the new size). |
 
@@ -107,8 +108,50 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_hidden: TARGET` | The element is hidden or absent. |
 | `expect_value: {target: TARGET, value: "x"}` | The field contains exactly `x`. |
 | `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
+| `expect_status: 403` | The last page opened (or `request` sent) answered this status, or one of a list. |
 
 Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms).
+
+After a `goto`, LeanQA closes only consent-type popups (cookie banners, newsletter and install prompts, rating
+requests). A product tour, a confirmation or an error dialog stays open, so a scenario can check it. Every dialog
+LeanQA closed, and how (a button, Escape), is in the step's note, and a failed `expect_*` step ends with "Before this
+check LeanQA ..." listing what it did on the page. A dialog that later covers a `click` or `fill` is closed then,
+and the step is tried once more.
+
+### HTTP requests
+
+```yaml
+- request:
+    method: POST
+    path: /wp-json/my-plugin/v1/orders
+    json: {product: 12, quantity: 1}
+    as: session              # the scenario's cookies (default); anonymous sends none
+    expect_status: 201       # or [200, 201]
+    expect_json: {status: pending}   # every key given must match (a subset)
+    save: {order_id: "$.id"}         # JSON path; later steps use ${order_id}
+- request: {path: "/wp-json/my-plugin/v1/orders/${order_id}", expect_json: {quantity: 1}}
+```
+
+`json` or `form` gives the body, `headers` extra headers. On `/wp-json/` addresses the signed-in role's WordPress
+nonce is sent as `X-WP-Nonce` (from `wpApiSettings` or `admin-ajax.php?action=rest-nonce`); `nonce: false` leaves it
+out. Saved values are scenario variables: `${name}` is filled from them first, then from secrets, in paths, values
+and targets.
+
+### Fields inside iframes and Stripe test payments
+
+A target may name a frame: `fill: {target: {label: Card number, frame: js.stripe.com}, value: "4242..."}`
+(a part of the frame's address or name). Without `frame`, an element not found on the page is looked for in every
+iframe, and the step's note says which frame it was in.
+
+```yaml
+- stripe_test_pay: {card: "4242424242424242", expiry: "12/34", cvc: "123", postal: "10001", expect: success}
+- stripe_test_pay: {card: "4000000000000002", expect: declined}
+```
+
+`stripe_test_pay` fills Stripe's card fields (hosted Checkout or Elements, in their iframes) and pays. It types only
+Stripe test cards, and only on a page that shows test mode (`cs_test_` in the address or a "Sandbox" / "Test mode"
+badge); anything else is refused before a digit is typed. A decline is reported as the step's result: with
+`expect: declined` the step passes on it.
 
 ### Smart steps (no AI)
 
@@ -283,3 +326,13 @@ blocks become the first steps. The translation is deliberately conservative: a s
 understand is skipped, not guessed. Unit and API tests are not translated; their names are kept as
 hints for the planner. Re-analysing a project updates translated scenarios and keeps the ones you
 wrote.
+
+Addresses built from templates: a leading `${base}`, `${baseUrl}`, `${BASE_URL}`, `${url}` or
+`${process.env.BASE_URL}` becomes a relative path. Any other template (`${id}`, `{{ url }}`) rejects the whole test
+instead of opening a broken address; `list_scenarios` lists each rejected test with its reason, and a re-analysis
+removes earlier imports that are now rejected. LeanQA never opens an address that still holds `${`, `{{` or `%7B`.
+
+## YAML errors
+
+A scenario or `leanqa.yml` that is not valid YAML is refused with the line and column, the line itself and a caret
+under the problem. An unquoted `name:` holding `": "` (`name: Checkout: guest`) is quoted automatically.

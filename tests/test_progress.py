@@ -97,3 +97,35 @@ def test_protocol_lines():
     assert protocol.clean_capabilities("DB_query, seed ,teleport") == ["db_query", "seed"]
     assert protocol.allowed("question", []) and not protocol.allowed("db_query", ["read_code"])
     assert protocol.allowed("test_account", ["seed"]) and not protocol.allowed("warp", ["seed"])
+
+
+def test_time_left_follows_this_runs_pace_not_an_older_faster_run():
+    """Earlier runs took 10 s per scenario; this one takes 30 s: after two, four are left, at the measured pace."""
+    clock = Clock()
+    names = [f"S{i}" for i in range(1, 7)]
+    progress = Progress([(n, ["goto", "click"]) for n in names], history={n: 10.0 for n in names}, clock=clock)
+    progress.set_phase("scenarios")
+    for number in (1, 2):
+        progress.scenario_started(number)
+        for _ in range(2):
+            clock.tick(15)
+            progress.step_measured("goto" if not progress.step else "click", 15)
+            progress.step_done()
+        progress.scenario_ended(number)
+    assert progress.history_pace() == 3.0
+    assert 110 <= progress.eta() <= 130  # 4 scenarios x 10 s x 3, not 40 s
+
+
+def test_scenarios_without_history_use_the_measured_step_times():
+    clock = Clock()
+    progress = Progress([("A", ["goto", "crawl"]), ("B", ["goto", "crawl"])], clock=clock)
+    progress.set_phase("scenarios")
+    progress.scenario_started(1)
+    clock.tick(2)
+    progress.step_measured("goto", 2)
+    progress.step_done()
+    clock.tick(40)
+    progress.step_measured("crawl", 40)
+    progress.step_done()
+    progress.scenario_ended(1)
+    assert 40 <= progress.eta() <= 44  # B: one goto (2 s) and one crawl (40 s), as measured

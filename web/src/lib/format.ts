@@ -91,7 +91,7 @@ export const STATUS_LABEL: Record<RunStatus, string> = {
   passed: "Passed",
   failed: "Failed",
   cancelled: "Cancelled",
-  error: "Error",
+  interrupted: "Interrupted",
 };
 
 export const STATUS_PILL: Record<RunStatus, string> = {
@@ -105,7 +105,7 @@ export const STATUS_PILL: Record<RunStatus, string> = {
   passed: "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300",
   failed: "bg-red-100 text-red-800 dark:bg-red-500/15 dark:text-red-300",
   cancelled: "bg-gray-100 text-gray-600 dark:bg-gray-500/15 dark:text-gray-400",
-  error: "bg-rose-100 text-rose-800 dark:bg-rose-500/15 dark:text-rose-300",
+  interrupted: "bg-orange-100 text-orange-900 dark:bg-orange-500/15 dark:text-orange-300",
 };
 
 export const STATUS_FILL: Record<RunStatus, string> = {
@@ -119,7 +119,7 @@ export const STATUS_FILL: Record<RunStatus, string> = {
   passed: "#10b981",
   failed: "#ef4444",
   cancelled: "#9ca3af",
-  error: "#e11d48",
+  interrupted: "#f97316",
 };
 
 export const SOURCE_LABEL: Record<string, string> = {

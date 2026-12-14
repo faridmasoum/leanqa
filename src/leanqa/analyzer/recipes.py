@@ -135,7 +135,7 @@ def laravel_app(root: Path) -> tuple[dict[str, Any], list[str]]:
     return app, notes
 
 
-def suggest(project_path: str) -> tuple[dict[str, Any], list[str]]:
+def suggest(project_path: str, base_url: str = "") -> tuple[dict[str, Any], list[str]]:
     from . import analyze_project
 
     root = Path(project_path).expanduser().resolve()
@@ -143,7 +143,7 @@ def suggest(project_path: str) -> tuple[dict[str, Any], list[str]]:
     notes: list[str] = []
     data: dict[str, Any] = {"version": 1, "unattended": True}
     if analysis.get("wordpress"):
-        return wordpress_file(analysis)
+        return wordpress_file(analysis, base_url)
     if "Laravel" in analysis.get("frameworks", []) and (root / "artisan").is_file():
         data["app"], notes = laravel_app(root)
     else:
@@ -169,23 +169,31 @@ def suggest(project_path: str) -> tuple[dict[str, Any], list[str]]:
     return data, notes
 
 
-def wordpress_file(analysis: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+MAX_INCLUDE = 100
+
+
+def wordpress_file(analysis: dict[str, Any], base_url: str = "") -> tuple[dict[str, Any], list[str]]:
     """A WordPress plugin or theme: tested on a WordPress site that runs it (LeanQA does not start WordPress),
     signed in through the WordPress preset, with every admin screen it registers and only its own scripts in the
-    default report."""
+    default report. With ``base_url``, the REST routes come from the live site's index."""
+    from .wordpress_live import rest_routes
+
     wp = analysis["wordpress"]
     pages = [r["path"] for r in analysis.get("routes") or [] if r.get("framework") == "WordPress admin"]
+    rest_list, rest_source = rest_routes(base_url, analysis)
     data: dict[str, Any] = {"version": 1, "unattended": True}
     data["forms"] = {"submit": True, "hosts": ["localhost", "127.0.0.1"]}
     data["signin"] = {"preset": "wordpress", "env_file": ".leanqa.env", "on_missing": "skip",
                       "roles": {"admin": {"identifier_env": "QA_ADMIN_USER", "password_env": "QA_ADMIN_PASSWORD"}}}
-    data["routes"] = {"include": pages[:40] or ["/wp-admin/"],
+    data["routes"] = {"include": pages[:MAX_INCLUDE] or ["/wp-admin/"],
                       "exclude": ["/wp-login.php?action=logout", "/wp-admin/plugins.php?action=deactivate"]}
     if wp.get("assets"):
         data["scope"] = {"scripts": [wp["assets"]]}
     data["network"] = {"block_external": True, "allow": []}
     data["report"] = {"min_severity": "medium"}
-    rest = sum(1 for r in analysis.get("routes") or [] if r.get("method") == "REST")
+    rest = len(rest_list)
+    if rest:
+        data["audits"] = {"api_access": {"methods": "read", "owner": "admin", "public": []}}
     notes = [
         f"WordPress {wp['kind']} “{wp.get('name', '')}”: LeanQA tests it on a WordPress site that has it active; "
         "it does not start WordPress. For example `npx @wordpress/env start` (http://localhost:8888, account admin / "
@@ -194,18 +202,26 @@ def wordpress_file(analysis: dict[str, Any]) -> tuple[dict[str, Any], list[str]]
         ".gitignore; or pass them to run_project as secrets. They are never stored.",
     ]
     if pages:
-        notes.append(f"routes.include lists the {len(pages)} admin screens the code registers (add_menu_page / "
-                     "add_submenu_page)")
+        listed = min(len(pages), MAX_INCLUDE)
+        notes.append(f"routes.include lists {listed} of the {len(pages)} admin screens the code registers "
+                     "(add_menu_page / add_submenu_page); during a run the signed-in admin menu adds the ones "
+                     "registered in loops")
     if rest:
-        notes.append(f"{rest} REST routes (register_rest_route) are listed under /wp-json/ but not opened as pages: "
-                     "test their rules with the project's own tests")
+        names = ", ".join(r["path"] for r in rest_list[:6]) + (" ..." if rest > 6 else "")
+        notes.append(f"{rest} REST routes, read from {rest_source}: {names}")
+        notes.append("audits.api_access calls each of them as every identity below its owner (signed out, other "
+                     "roles, no or a wrong nonce): an answer other than 401/403 is an issue. List routes meant to be "
+                     "open under public. `methods: all` also sends POST/PUT/PATCH/DELETE without valid rights: only "
+                     "on a throwaway site. Add a lower role (e.g. subscriber) under signin.roles to test it too")
+    elif not base_url:
+        notes.append("no REST routes in the code; with base_url, LeanQA reads the live site's REST index instead")
     if wp.get("assets"):
         notes.append(f"scope.scripts keeps errors from other plugins and themes out of the default report "
                      f"(only scripts under {wp['assets']} count)")
     return data, notes
 
 
-def suggest_file(project_path: str) -> str:
-    data, notes = suggest(project_path)
+def suggest_file(project_path: str, base_url: str = "") -> str:
+    data, notes = suggest(project_path, base_url)
     text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=110)
     return "".join(f"# {note}\n" for note in notes) + text

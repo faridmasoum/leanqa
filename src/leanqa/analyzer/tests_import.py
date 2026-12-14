@@ -57,6 +57,53 @@ VAR_USE = re.compile(r"(?:await\s+|expect\(\s*)?\b(\w+)\.(?:click|dblclick|fill|
 ARG = r"\(\s*(?:" + STRING + r"|/(.+?)/[a-z]*)?"
 
 
+TEMPLATE = re.compile(r"\$\{\s*([^}]*?)\s*\}|\{\{\s*([^}]*?)\s*\}\}")
+# Names a test gives the address of the app; ``${base}/login`` is the path /login of the app under test.
+BASE_NAMES = {"base", "baseurl", "base_url", "url", "origin", "host", "appurl", "app_url", "siteurl", "site_url",
+              "root", "rooturl", "server", "serverurl", "home", "homeurl"}
+
+
+def _base_name(expression: str) -> bool:
+    last = re.split(r"[.\[\]'\"]+", expression.strip())
+    names = [part for part in last if part]
+    return bool(names) and names[-1].lower() in BASE_NAMES
+
+
+def resolve_templates(steps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+    """Steps whose text still holds a template from the test's code (``${base}/x``, ``{{url}}``): a leading base
+    address becomes a relative path, ``${process.env.NAME}`` becomes the secret ``${NAME}``. Anything else the test
+    computes cannot be known here: returns (steps, why the test cannot be imported) and the test is left out."""
+    out = []
+    for number, step in enumerate(steps, 1):
+        action, body = next(iter(step.items()))
+        try:
+            if isinstance(body, str):
+                body = _fix_template(body, action, f"step {number} ({action})")
+            elif isinstance(body, dict):
+                body = {k: (_fix_template(v, action, f"step {number} ({action} {k})") if isinstance(v, str) else
+                            {tk: _fix_template(tv, action, f"step {number} ({action} {tk})") if isinstance(tv, str)
+                             else tv for tk, tv in v.items()}
+                            if isinstance(v, dict) else v) for k, v in body.items()}
+        except ValueError as exc:
+            return steps, str(exc)
+        out.append({action: body})
+    return out, ""
+
+
+def _fix_template(text: str, action: str, where: str) -> str:
+    if action == "goto":
+        lead = TEMPLATE.match(text)
+        if lead and _base_name(lead.group(1) or lead.group(2) or ""):
+            text = "/" + text[lead.end():].lstrip("/")
+    text = re.sub(r"\$\{\s*process\.env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}", r"${\1}", text)
+    text = re.sub(r"\$\{\s*(?:Cypress\.env|env)\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)\s*\}", r"${\1}", text)
+    left = [m.group(0) for m in TEMPLATE.finditer(text)
+            if not re.fullmatch(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", m.group(0)) or action == "goto"]
+    if left or (action == "goto" and "%7b" in text.lower()):
+        raise ValueError(f"{where} holds {left[0] if left else text}, a value the test computes in code")
+    return text
+
+
 def _by(kind: str, value: str) -> dict[str, str]:
     kind = kind.lower().replace("_", "")
     if kind == "id":
@@ -261,6 +308,7 @@ def find_tests(root: Path, files: list[Path]) -> dict[str, Any]:
     other_files: list[str] = []
     names: list[str] = []
     scenarios: list[dict[str, Any]] = []
+    rejected: list[dict[str, str]] = []
     seen_names: set[str] = set()
 
     for path in files:
@@ -293,13 +341,18 @@ def find_tests(root: Path, files: list[Path]) -> dict[str, Any]:
             description = f"Imported from {rel}."
             if skipped:
                 description += f" {skipped} statement(s) could not be translated and were left out."
+            steps, problem = resolve_templates(steps)
+            if problem:
+                rejected.append({"name": title, "origin": rel, "reason": problem})
+                continue
             data = {"name": title, "description": description, "tags": ["imported"], "steps": steps}
             try:
                 Scenario.from_dict(data)
-            except ScenarioError:
+            except ScenarioError as exc:
+                rejected.append({"name": title, "origin": rel, "reason": str(exc)})
                 continue
             scenarios.append({"origin": rel, "skipped": skipped, "scenario": data})
     return {
         "e2e_files": e2e_files[:200], "other_files": len(other_files), "names": names[:300],
-        "scenarios": scenarios[:150],
+        "scenarios": scenarios[:150], "rejected": rejected[:100],
     }

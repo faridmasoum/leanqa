@@ -39,16 +39,19 @@ current: contextvars.ContextVar[RunContext | None] = contextvars.ContextVar("lea
 
 _positions: weakref.WeakKeyDictionary[Page, tuple[float, float]] = weakref.WeakKeyDictionary()
 
-# Finds a visible link on the page whose address matches; normalised like context.url_key (no fragment, no
-# trailing slash, sorted query, host in lower case). Marks it so a locator can reach it.
+# Finds a visible link on the page whose address matches; normalised like context.url_key (no trailing slash,
+# sorted query, host in lower case). The fragment counts only when the wanted address has one: a link to /page
+# does not open /page#pricing. Marks the link so a locator can reach it.
 FIND_LINK = r"""
 (target) => {
+  let hash = '';
+  try { hash = new URL(target, location.href).hash; } catch (e) {}
   const key = (href) => {
     try {
       const u = new URL(href, location.href);
       const path = u.pathname.replace(/\/+$/, '') || '/';
       const query = u.search.replace(/^\?/, '').split('&').filter(Boolean).sort().join('&');
-      return u.protocol + '//' + u.host.toLowerCase() + path + (query ? '?' + query : '');
+      return u.protocol + '//' + u.host.toLowerCase() + path + (query ? '?' + query : '') + (hash ? u.hash : '');
     } catch (e) { return ''; }
   };
   const want = key(target);
@@ -279,6 +282,11 @@ async def open_page(page: Page, ctx: RunContext, url: str, *, source: str = "") 
     """Open ``url`` the way a person would: click its link on the open page; else go to the page the link was
     found on and click it there; else open the address. Returns (the document response, how: "click", "click
     (client-side)" or "address"). Raises like ``page.goto`` when the address itself cannot be opened."""
+    from ..scenarios.model import has_template
+
+    if has_template(url):
+        raise ValueError(f"the address {url} still holds a placeholder (${{...}}, {{{{...}}}}); it was not opened. "
+                         "Write the real path in the scenario")
     if click_links(ctx):
         clicked = await click_link_to(page, ctx, url)
         if clicked is None and source and url_key(source) != url_key(page.url) and ctx.same_origin(source):
@@ -289,9 +297,11 @@ async def open_page(page: Page, ctx: RunContext, url: str, *, source: str = "") 
             except Exception:
                 clicked = None
         if clicked is not None:
-            response, _text = clicked
+            response, text = clicked
             how = "click" if response is not None else "click (client-side)"
             ctx.nav_kind[url_key(page.url)] = how
+            ctx.page_actions.append(f"opened {url} by clicking the link «{text or url}» instead of typing the address"
+                                    + (f"; the address became {page.url}" if page.url != url else ""))
             return response, how
     response = await page.goto(url, wait_until="domcontentloaded")
     ctx.nav_kind[url_key(page.url)] = "address"

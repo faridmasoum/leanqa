@@ -258,12 +258,7 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
         ctx.action = ""
         reason = str(exc).splitlines()[0][:200]
         if "intercepts pointer events" in str(exc):
-            await ctx.add_issue(
-                "interaction", "low", f"{label} cannot be clicked: something covers it",
-                f"On {_path(base)}, another element lies on top of {label}, so a click does not reach it. "
-                "Check overlapping layers (z-index) and invisible overlays.",
-                page=page, fingerprint=f"interaction|covered|{key_of(control, base)}",
-            )
+            await _report_covered(page, ctx, control, base, label, str(exc))
         _record(ctx, base, control, "failed", reason)
         return "failed"
     _count(ctx, "clicked")
@@ -318,6 +313,77 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
     _record(ctx, base, control, result, note)
     ctx.action = ""
     return result
+
+
+COVER_HTML = re.compile(r"(<[a-zA-Z][^>]*>)[^\n]*?intercepts pointer events")
+
+
+async def _report_covered(page: Page, ctx: RunContext, control: dict[str, Any], base: str, label: str,
+                          error: str) -> None:
+    """Something lies on top of the control: name it, unless it is LeanQA's own bar or the control was never
+    meant to be reached (a closed panel)."""
+    coverer: dict[str, Any] | None = None
+    if not control.get("frame"):
+        try:
+            coverer = await page.evaluate(js.COVERER, f'[data-leanqa-act="{control["id"]}"]')
+        except Exception:
+            coverer = None
+    html = COVER_HTML.search(error)
+    if (coverer or {}).get("hud") or "leanqa" in (html.group(1).lower() if html else ""):
+        ctx.log(f"{label} on {_path(base)} was under LeanQA's own test bar; not reported", "warning")
+        return
+    if coverer and coverer.get("offscreen"):
+        return  # it is not on the screen at all: a panel that is closed, not a covered control
+    if coverer and coverer.get("tag"):
+        name = coverer["tag"] + (f"#{coverer['id']}" if coverer.get("id") else "") \
+            + (f".{coverer['cls']}" if coverer.get("cls") else "")
+        what = f"{name} ({coverer.get('w')}×{coverer.get('h')}px)"
+    else:
+        what = html.group(1)[:120] if html else "another element"
+    await ctx.add_issue(
+        "interaction", "low", f"{label} cannot be clicked: something covers it",
+        f"On {_path(base)}, {what} lies on top of {label}, so a click does not reach it. Check overlapping layers "
+        "(z-index) and invisible overlays.",
+        page=page, highlight=None if control.get("frame") else f'[data-leanqa-act="{control["id"]}"]',
+        details={"control": control.get("label"), "covered_by": coverer or (html.group(1)[:200] if html else "")},
+        fingerprint=f"interaction|covered|{key_of(control, base)}",
+    )
+
+
+async def _selected_toggle(page: Page, ctx: RunContext, control: dict[str, Any]) -> bool | None:
+    """The control is the selected half of a toggle. True: its sibling works (so the pair works, and the selected
+    one is expected to do nothing); False: the sibling does nothing either; None: it is not a selected toggle."""
+    if control.get("frame"):
+        return None
+    selector = f'[data-leanqa-act="{control["id"]}"]'
+    try:
+        found = await page.evaluate(js.SELECTED, selector)
+    except Exception:
+        return None
+    if not found:
+        return None
+    if not found.get("sibling"):
+        return True  # a single selected item: nothing to switch to, nothing to report
+    try:
+        await page.evaluate(js.WATCH_START, found["sibling"])
+        await page.locator(found["sibling"]).first.click(timeout=3000, no_wait_after=True)
+        await page.wait_for_timeout(400)
+        watch = await page.evaluate(js.WATCH_STOP)
+        changed = bool(watch.get("changes") or watch.get("handed"))
+        if changed:  # put it back the way it was
+            await page.locator(selector).first.click(timeout=3000, no_wait_after=True)
+            await page.wait_for_timeout(200)
+        ctx.log(f"{describe(control)} is already selected; its sibling «{found.get('label')}» "
+                + ("works, so the pair is fine" if changed else "does nothing either"))
+        return changed
+    except Exception:
+        return True
+    finally:
+        try:
+            await page.evaluate("() => document.querySelectorAll('[data-leanqa-sibling]').forEach((x) => "
+                                "x.removeAttribute('data-leanqa-sibling'))")
+        except Exception:
+            pass
 
 
 async def _names_this_page(page: Page, label: str) -> bool:
@@ -377,6 +443,9 @@ async def _report_inert(page: Page, ctx: RunContext, control: dict[str, Any], ba
                 return  # it had faded out or lets clicks through (a back-to-top button at the top of the page)
         except Exception:
             return
+    toggle = await _selected_toggle(page, ctx, control)
+    if toggle is True:
+        return  # the selected half of a toggle that works: clicking it again is expected to do nothing
     await ctx.add_issue(
         "interaction", "low", f"{describe(control)} does nothing when clicked",
         f"On {_path(base)}, clicking {describe(control)} changed nothing on the page, sent no request and opened "

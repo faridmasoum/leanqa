@@ -31,6 +31,8 @@ CHECKS: dict[str, str] = {
     "nav_resilience": "back, forward and reload in the middle of the journey",
     "not_found": "how the site answers an address that does not exist",
     "api": "the app's own API calls: errors, leaked stack traces or secrets, answers without sign-in",
+    "api_access": "every REST route called as each identity below its owner (signed out, other roles, no or a "
+                  "wrong nonce): an access matrix. On by default for WordPress plugins (audits.api_access)",
     "mobile": "the same pages and checks again at phone size",
     "tablet": "the same pages and checks again at tablet size",
 }

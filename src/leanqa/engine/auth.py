@@ -389,6 +389,47 @@ async def _verified(page: Page, ctx: RunContext, target: str) -> bool:
     return screen is None
 
 
+CAPTCHA_JS = r"""() => {
+  const shown = el => { if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const any = sel => [...document.querySelectorAll(sel)].some(shown);
+  if (any('.g-recaptcha, iframe[src*="/recaptcha/api2/anchor"], iframe[src*="/recaptcha/enterprise/anchor"], '
+          + 'iframe[title*="reCAPTCHA" i]')) return 'reCAPTCHA';
+  if (any('.h-captcha, iframe[src*="hcaptcha.com"]')) return 'hCaptcha';
+  if (any('.cf-turnstile, iframe[src*="challenges.cloudflare.com"]')) return 'Cloudflare Turnstile';
+  if (any('input[name="jetpack_protect_num"], #jetpack_protect_answer')) return 'Jetpack Protect math question';
+  if (any('input[name*="captcha" i], img[src*="captcha" i], img[alt*="captcha" i]')) return 'a captcha field';
+  const text = (document.body && document.body.innerText || '').slice(0, 20000);
+  const m = text.match(/prove (?:that )?you(?:'re| are) (?:a )?human|prove your humanity|i'?m not a robot|verify (?:that )?you(?:'re| are) (?:a )?human/i);
+  return m ? `a human check (“${m[0]}”)` : '';
+}"""
+
+
+async def captcha_on(page: Page) -> str:
+    """What kind of captcha the sign-in screen shows ("" for none). An invisible reCAPTCHA v3 badge is not one."""
+    try:
+        return str(await page.evaluate(CAPTCHA_JS) or "")
+    except Exception:
+        return ""
+
+
+async def _blocked_by_captcha(page: Page, ctx: RunContext, state: AuthState) -> bool:
+    kind = await captcha_on(page)
+    if not kind:
+        return False
+    who = f"role “{state.role}”: " if state.role else ""
+    state.failed = f"{who}sign-in blocked by a captcha ({kind} at {urlsplit(page.url).path or '/'})"
+    ctx.log(state.failed, "warning")
+    ctx.notice(
+        f"signin-captcha|{state.role}", "Sign-in blocked by a captcha",
+        f"{page.url} shows {kind} on the sign-in screen. LeanQA does not solve captchas, so it did not try to sign "
+        f"in{' as ' + state.role if state.role else ''}; that role's scenarios are skipped and pages behind sign-in "
+        "are reported as not tested. Turn the captcha off on the test site (or allow the test machine's address in "
+        "the captcha or security plugin), then run again.", url=page.url,
+    )
+    return True
+
+
 async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScreen) -> bool:
     from .crawler import settle
 
@@ -445,6 +486,8 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
         from . import overlays
 
         await overlays.handle(page, ctx)  # an install prompt or cookie banner on top of the form
+        if await _blocked_by_captcha(page, ctx, state):
+            return False
         attempt_at = time.time()
         await _fill(page, current, state)
         await page.wait_for_timeout(800)

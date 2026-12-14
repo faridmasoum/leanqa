@@ -18,6 +18,7 @@ from mcp.server.mcpserver import Context, MCPServer
 
 from .. import projectfile
 from ..core import ACTIVE, LeanQA, NotFound
+from ..engine.context import issue_origin
 from ..scenarios import generator
 from ..scenarios.model import Scenario, ScenarioError
 from ..scenarios.reference import DSL_REFERENCE
@@ -34,7 +35,7 @@ Protocol {protocol.PROTOCOL_VERSION}, when the user says "connect to LeanQA":
    what the app is for and its main user journeys. Fill what the reply lists as missing with
    set_project_context. Everything is remembered for later runs.
 2. Start a run with test_website or run_project. Every report ends with three lines:
-   STATE: running | needs_agent | needs_user | paused | done
+   STATE: running | needs_agent | needs_user | paused | interrupted | done
    PROGRESS: percent, scenario and step, issues so far, time left
    NEXT: the exact call to make now.
 3. While STATE is running, call wait_run(run_id, wait_seconds) with the number NEXT suggests. The call
@@ -53,7 +54,12 @@ Protocol {protocol.PROTOCOL_VERSION}, when the user says "connect to LeanQA":
    answered or refused something in the panel, changed settings), where the run was, and the effect on the
    results. wait_run returns as soon as a person acts. Tell your user each NEW one; never undo it or restart the
    run on your own.
-7. STATE done: read issues with list_issues / get_issue (grouped by rule; min_severity to narrow), fix the
+7. STATE interrupted: the run stopped from the inside (the LeanQA server stopped or was restarted, the browser
+   could not start, a crash). The report says why (Reason:), which scenarios finished and which are left; call
+   resume_run(run_id) to run only the unfinished ones in the same run (pass the same secrets again). A run ends
+   with one outcome word everywhere: passed | failed | interrupted | cancelled. Only one LeanQA server runs per
+   data folder: a second `leanqa up` says which process holds it.
+8. STATE done: read issues with list_issues / get_issue (grouped by rule; min_severity to narrow), fix the
    code, run again to verify. Read the COVERAGE and SCOPE lines before you say something was tested: SCOPE
    INCOMPLETE means some checks did not run on some pages; get_coverage(run_id) says which and why. Never
    report a part as tested when the coverage says it was not.
@@ -91,13 +97,26 @@ runs, or an empty main area after loading), even if its own checks passed. A sig
 sign-in form is reported as "the session ended during the run", with the request just before it. LeanQA never
 opens links that change state (sign out, delete, a nonce or CSRF token in the address) and checks links without the
 session's cookies; routes.exclude and audits.links (false, or {{exclude: [...]}}) narrow it further.
-Third-party: with scope.scripts in leanqa.yml (e.g. ["/wp-content/plugins/my-plugin/"]), errors from any other
-script (other plugins, trackers, CDNs) are grouped as third-party, kept out of the report and of pass/fail;
-list_issues(run_id, third_party=true) shows them.
+Scope: every issue has an origin: own | third_party | site, and third_party: true|false in every export. With
+scope.scripts in leanqa.yml (e.g. ["/wp-content/plugins/my-plugin/"]), errors from any other script (other plugins,
+trackers, CDNs) are third_party; with scope.selectors (e.g. ["#my-plugin-root"]), accessibility, layout, image,
+link and interaction findings outside those elements are third_party too; findings about the whole site (headers,
+cookies, SEO, speed) are site. Only own issues are in the default report and count for pass/fail;
+list_issues(run_id, origin='third_party'|'site'|'all') shows the rest.
 WordPress: connect on a plugin or theme folder reads add_menu_page / add_submenu_page (admin screens, signed in),
-register_rest_route (REST routes under /wp-json/, listed, never opened as pages) and add_shortcode. LeanQA does not
-start WordPress: run one (`npx @wordpress/env start`, or Docker) and give its URL. leanqa.yml `signin.preset:
-wordpress` signs in at /wp-login.php; get_project_file_format(project_path) suggests the whole file.
+register_rest_route and add_shortcode from the code; with the site's URL it also reads the live REST index
+(/wp-json/: routes registered in loops too), and during a run the signed-in admin menu adds screens the code did not
+show. The check api_access calls every REST route of the plugin as each identity below its owner (signed out, other
+roles, the owner with no or a wrong nonce): an answer other than 401/403 is an issue, one per route
+(audits.api_access in leanqa.yml: methods read|all, owner, public). LeanQA does not start WordPress: run one (`npx
+@wordpress/env start`, or Docker) and give its URL. leanqa.yml `signin.preset: wordpress` signs in at
+/wp-login.php; get_project_file_format(project_path, base_url) suggests the whole file. A captcha on the sign-in
+screen is reported as "sign-in blocked by a captcha" and that role's scenarios are skipped.
+Scenario steps beyond clicks (get_scenario_format): goto {{path, expect_status: 403}} and expect_status for pages
+that must refuse; request (an HTTP call with the session or anonymous, expect_status, expect_json, save values as
+${{name}}; the WordPress nonce is added on /wp-json/); frame: on a target for fields inside iframes; and
+stripe_test_pay (Stripe test cards on test-mode pages only; expect: success|declined). After a goto only cookie and
+similar consent popups are closed; a failed expect_* says what LeanQA did on the page before the check.
 A crawl step inside a scenario starts at the page the scenario is on, keeps its session, and with max_pages: 1 only
 clicks that page's controls; stay_under: "/wp-admin/admin.php?page=my-plugin" (or "here") keeps it in one area.
 
@@ -190,8 +209,19 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
             + f". Pages: {summary['pages']}" + (f" (roles: {', '.join(roles)})" if roles else "")
             + f". AI: {_ai_line(ai, tokens)}."
         )
-    if run.get("error"):
-        lines.append(f"Error: {run['error']}")
+    if run.get("reason"):
+        lines.append(f"Reason: {run['reason']}")
+    elif run.get("error"):
+        lines.append(f"Reason: {run['error']}")
+    if status == "interrupted":
+        left = core.remaining(run_id)
+        planned = len(run.get("plan") or []) or len((run.get("options") or {}).get("scenarios") or [])
+        finished = sum(r["status"] != "cancelled" for r in run["results"])
+        names = ", ".join(f"“{item['name']}”" for item in left[:8]) + (f" and {len(left) - 8} more" if len(left) > 8
+                                                                         else "")
+        lines.append(f"INTERRUPTED: {finished} of {planned} scenarios finished and are kept below. "
+                     + (f"Left ({len(left)}): {names}. resume_run('{run_id}') runs only those, in this run."
+                        if left else "Nothing is left to run."))
     stopped = summary.get("stopped") or {}
     if status == "cancelled" and stopped:
         lines.append(f"CANCELLED BY: {protocol.who(stopped.get('by', ''))}, at "
@@ -265,8 +295,18 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     third = (summary.get("issues") or {}).get("third_party") or {}
     if third.get("total"):
         sources = ", ".join(f"{k} ×{v}" for k, v in sorted(third["by_source"].items(), key=lambda kv: -kv[1])[:3])
-        lines.append(f"Third-party: {third['total']} issues from scripts outside scope.scripts ({sources}); not in "
-                     f"this report or in pass/fail: list_issues('{run_id}', third_party=true).")
+        lines.append(f"Third-party: {third['total']} issues from outside scope.scripts / scope.selectors "
+                     f"({sources}); not in this report or in pass/fail: list_issues('{run_id}', origin='third_party').")
+    site = (summary.get("issues") or {}).get("site") or {}
+    if site.get("total"):
+        kinds = ", ".join(f"{k} ×{v}" for k, v in sorted(site["by_kind"].items(), key=lambda kv: -kv[1])[:4])
+        lines.append(f"Site: {site['total']} issues about the site as a whole ({kinds}), not the project under test; "
+                     f"out of pass/fail: list_issues('{run_id}', origin='site').")
+    access = summary.get("api_access") or {}
+    if access.get("routes"):
+        lines.append(f"REST access: {access['routes']} routes × {len(access.get('identities') or [])} identities "
+                     f"({', '.join(access.get('identities') or [])}) from {access.get('source', '')}; "
+                     f"{access.get('open', 0)} answer a caller below their owner.")
     for notice in (summary.get("notices") or [])[:3]:
         hint = " [a text model would decide this]" if notice.get("needs_model") else ""
         lines.append(f"Note: {notice['title']}{hint}. {notice['detail'][:140]}")
@@ -462,12 +502,9 @@ def parse_scenarios(raw: Any) -> list[Scenario]:
     if raw in (None, "", []):
         return []
     if isinstance(raw, str):
-        import yaml
+        from ..scenarios.model import load_yaml
 
-        try:
-            raw = yaml.safe_load(raw)
-        except yaml.YAMLError as exc:
-            raise ScenarioError(f"invalid YAML: {str(exc).splitlines()[0]}") from exc
+        raw = load_yaml(raw)
     if isinstance(raw, dict) and "scenarios" in raw:
         raw = raw["scenarios"]
     items = raw if isinstance(raw, list) else [raw]
@@ -681,13 +718,17 @@ async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", 
                      + NO_MODEL_TIP)
     wordpress = analysis.get("wordpress")
     if wordpress:
+        from ..analyzer.wordpress_live import rest_routes
+
         pages = [r["path"] for r in analysis.get("routes") or [] if r.get("framework") == "WordPress admin"]
-        rest = sum(1 for r in analysis.get("routes") or [] if r.get("method") == "REST")
+        rest, rest_source = await asyncio.to_thread(rest_routes, project["base_url"] or "", analysis)
         lines.append(f"WordPress {wordpress['kind']} “{wordpress.get('name', '')}”: {len(pages)} admin screens "
-                     f"(add_menu_page / add_submenu_page), {rest} REST routes (listed under /wp-json/, not opened as "
-                     "pages). LeanQA does not start WordPress: run a site with it active (`npx @wordpress/env start` "
-                     "-> http://localhost:8888, or Docker) and give its URL. get_project_file_format(project_path) "
-                     "suggests a leanqa.yml with signin.preset: wordpress, the admin screens and scope.scripts.")
+                     f"in the code (add_menu_page / add_submenu_page; a run adds the ones its admin menu shows), "
+                     f"{len(rest)} REST routes from {rest_source}, checked by the api_access audit (an access "
+                     "matrix per role). LeanQA does not start WordPress: run a site with it active (`npx "
+                     "@wordpress/env start` -> http://localhost:8888, or Docker) and give its URL. "
+                     "get_project_file_format(project_path) suggests a leanqa.yml with signin.preset: wordpress, the "
+                     "admin screens, scope.scripts and audits.api_access.")
     lines.append(cli_line(project["id"]))
     target = project["base_url"] or "URL"
     lines.append(f"NEXT: test_website(url='{target}', goal='everything') or run_project('{project['id']}'); "
@@ -886,13 +927,15 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
 
     @mcp.tool()
     def list_issues(run_id: str, severity: str = "", kind: str = "", limit: int = 40, new_only: bool = False,
-                    group: bool = True, min_severity: str = "", third_party: bool = False) -> str:
+                    group: bool = True, min_severity: str = "", third_party: bool = False,
+                    origin: str = "own") -> str:
         """Issues of a run, worst first. By default one line per rule, with the pages it was found on (group=false:
         one line per page). Filter by severity (exactly: critical|high|medium|low|info), min_severity (that or
         worse; default: the project's report.min_severity, else everything), kind (console|network|a11y|layout|
         image|link|form|security|seo|perf|i18n|visual|assertion|locator|coverage|load), or new_only=true for those
-        not in the baseline. third_party=true lists only the issues from scripts outside scope.scripts (other
-        plugins, trackers, CDNs), which are left out otherwise."""
+        not in the baseline. origin: own (default: the project under test), third_party (other plugins, the theme,
+        trackers: outside scope.scripts / scope.selectors), site (headers, cookies, SEO, speed of the whole site,
+        when a scope is declared) or all. third_party=true is origin='third_party'."""
         try:
             issues = core.compare(run_id)["new"] if new_only else core.run_detail(run_id)["issues"]
             if not min_severity and not severity:
@@ -900,8 +943,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                 min_severity = (spec.get("report") or {}).get("min_severity") or ""
         except NotFound as exc:
             return str(exc)
-        outside = [i for i in issues if (i.get("details") or {}).get("third_party")]
-        issues = outside if third_party else [i for i in issues if i not in outside]
+        wanted = "third_party" if third_party else (origin if origin in ("own", "third_party", "site", "all") else "own")
+        outside = [i for i in issues if issue_origin(i) != "own"]
+        issues = issues if wanted == "all" else [i for i in issues if issue_origin(i) == wanted]
         if severity:
             issues = [i for i in issues if i["severity"] == severity]
         below = 0
@@ -912,7 +956,8 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             issues = [i for i in issues if i["kind"] == kind]
         if not issues:
             return "No matching issues." + (f" ({below} below {min_severity} not shown)" if below else "") + (
-                f" ({len(outside)} third-party not shown; third_party=true)" if outside and not third_party else "")
+                f" ({len(outside)} not the project's not shown; origin='third_party' or 'site')"
+                if outside and wanted == "own" else "")
         issues = sorted(issues, key=lambda i: SEVERITY_ORDER.get(i["severity"], 9))
         cap = max(1, min(limit, 200))
         if group:
@@ -925,8 +970,10 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             lines.append(f"... {total - len(lines)} more")
         if below:
             lines.append(f"({below} below {min_severity} not shown; min_severity='info' shows them)")
-        if outside and not third_party:
-            lines.append(f"({len(outside)} third-party issues not shown; third_party=true lists them)")
+        if outside and wanted == "own":
+            third_n = sum(issue_origin(i) == "third_party" for i in outside)
+            lines.append(f"({third_n} third-party and {len(outside) - third_n} site issues not shown; "
+                         "origin='third_party' or origin='site' lists them)")
         return "\n".join(lines)
 
     @mcp.tool()
@@ -1014,13 +1061,18 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         return f"Paused. NEXT: resume_run('{run_id}') when the user says so."
 
     @mcp.tool()
-    async def resume_run(run_id: str) -> str:
-        """Continue a paused run (only when the user asks)."""
+    async def resume_run(run_id: str, secrets: dict[str, str] | None = None) -> str:
+        """Continue a paused run (only when the user asks), or finish an interrupted one: STATE interrupted means
+        LeanQA stopped during the run (a restart, a browser that would not start); resume_run runs only the
+        scenarios that had not finished, in the same run, and keeps the rest. Pass the same ``secrets`` as the
+        first call: they are never stored."""
         try:
-            resumed = core.resume_run(run_id, by="agent")
-        except NotFound as exc:
+            resumed = core.resume_run(run_id, by="agent", secrets=secrets)
+        except (NotFound, ValueError) as exc:
             return str(exc)
-        return f"Resumed. NEXT: wait_run('{run_id}', wait_seconds=60)." if resumed else "The run was not paused."
+        if not resumed:
+            return "Nothing to resume: the run is neither paused nor interrupted with scenarios left."
+        return f"Resumed. NEXT: wait_run('{run_id}', wait_seconds=60)."
 
     @mcp.tool()
     def get_scenario_format() -> str:
@@ -1028,10 +1080,12 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         return DSL_REFERENCE
 
     @mcp.tool()
-    def get_project_file_format(project_path: str = "") -> str:
+    async def get_project_file_format(project_path: str = "", base_url: str = "") -> str:
         """The format of leanqa.yml, the file a project keeps in its root so runs never stop to ask: how to start
-        the app on a throwaway database, test accounts per role, forms, outside hosts, minimum severity. With
-        project_path: also a file suggested for that project (from its code), and problems in its current file."""
+        the app on a throwaway database, test accounts per role, forms, outside hosts, minimum severity, scope,
+        the REST access audit. With project_path: also a file suggested for that project (from its code), and
+        problems in its current file. base_url (default: the project's, when it is known): a running WordPress
+        site whose live REST index completes what the code shows."""
         text = projectfile.REFERENCE
         if project_path:
             from ..analyzer.recipes import suggest_file
@@ -1042,8 +1096,12 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             except projectfile.ProjectFileError as exc:
                 text += f"\nCurrent file has a problem: {exc}"
             try:
+                if not base_url:
+                    known = next((p for p in core.projects() if p.get("path") and
+                                  Path(p["path"]).resolve() == Path(project_path).expanduser().resolve()), None)
+                    base_url = (known or {}).get("base_url") or ""
                 text += "\n\nSuggested for this project (check it, then save it as leanqa.yml):\n" + \
-                    suggest_file(project_path)
+                    await asyncio.to_thread(suggest_file, project_path, base_url)
             except (OSError, ValueError) as exc:
                 text += f"\nNo suggestion: {exc}"
         return text
@@ -1121,7 +1179,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             "Why this URL: " + "; ".join((analysis.get("runtime") or {}).get("evidence") or ["no evidence"])
             + f" (confidence: {(analysis.get('runtime') or {}).get('confidence', 'none')})",
             f"Routes ({len(routes)}): " + " ".join(routes[:30]),
-            f"Browser tests imported as scenarios: {len(tests.get('scenarios', []))}; other test files: {tests.get('other_files', 0)}",
+            f"Browser tests imported as scenarios: {len(tests.get('scenarios', []))}"
+            + (f" ({len(tests['rejected'])} left out: list_scenarios says why)" if tests.get("rejected") else "")
+            + f"; other test files: {tests.get('other_files', 0)}",
             f"Scenarios ready: {len(core.scenarios(project['id']))}. Run them with run_project('{project['id']}').",
             "Project file: " + ((projectfile.find(project["path"]) or Path("none")).name if project["path"] else "none")
             + ". For unattended runs (app started on a throwaway database, accounts per role): "
@@ -1159,10 +1219,13 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             core.project(project_id)
         except NotFound as exc:
             return str(exc)
-        return "\n".join(
-            f"{s['id']}  [{s['source']}]{'' if s['enabled'] else ' (disabled)'}  {s['name']}"
-            for s in core.scenarios(project_id)
-        ) or "No scenarios."
+        lines = [f"{s['id']}  [{s['source']}]{'' if s['enabled'] else ' (disabled)'}  {s['name']}"
+                 for s in core.scenarios(project_id)]
+        rejected = ((core.project(project_id).get("analysis") or {}).get("tests") or {}).get("rejected") or []
+        if rejected:
+            lines.append(f"Not imported from the project's tests ({len(rejected)}):")
+            lines += [f"- {r['name']} ({r['origin']}): {r['reason']}" for r in rejected[:20]]
+        return "\n".join(lines) or "No scenarios."
 
     @mcp.tool()
     def add_scenario(project_id: str, scenario_yaml: str) -> str:
@@ -1456,10 +1519,24 @@ def capabilities_text() -> str:
         "It measures the server's answers, not the browser's rendering (browser_probe=true adds one real page "
         "load every 10s).",
         "",
+        "SCENARIO STEPS FOR WHAT A CLICK CANNOT SHOW: goto {path, expect_status: 403} and expect_status (a page "
+        "that must refuse); request {method, path, json, as: session|anonymous, expect_status, expect_json, save} "
+        "(HTTP with the role's session, WordPress nonce added on /wp-json/; saved values are ${name}); frame: on "
+        "a target (fields inside iframes); stripe_test_pay (test cards on Stripe test-mode pages only, "
+        "expect: success|declined).",
+        "",
+        "SCOPE: scope.scripts and scope.selectors in leanqa.yml decide what is the project's own; every issue "
+        "carries origin own|third_party|site, and only own issues count for pass/fail.",
+        "",
+        "RUN OUTCOMES: passed | failed | interrupted | cancelled. An interrupted run (server stopped, browser did "
+        "not start) keeps its finished scenarios; resume_run runs only the rest.",
+        "",
         "NOT DONE (do not report these as tested): the project's own unit tests; "
-        "authorization between two accounts (IDOR) unless you declare two roles in leanqa.yml and write the "
-        "scenario; business rules nobody wrote down as a scenario; endpoints no page calls (listed as untested "
-        "when the app serves an OpenAPI description).",
+        "authorization between two accounts (IDOR) on pages unless you declare two roles in leanqa.yml and write "
+        "the scenario (REST routes are covered by api_access when roles are declared); business rules nobody "
+        "wrote down as a scenario; endpoints no page calls (listed as untested when the app serves an OpenAPI "
+        "description); captchas (a sign-in behind one is reported, not solved); real payments (only Stripe test "
+        "mode).",
     ]
     return "\n".join(lines)
 

@@ -122,7 +122,7 @@ async def test_install_prompt_is_named_closed_and_reported_once(core):
     assert len(found) == 1 and "install" in found[0]["title"], [i["title"] for i in detail["issues"]]
     assert installed == 0  # the install button is never pressed
     logs = [e["message"] for e in _events(core, detail["id"]) if e.get("type") == "log"]
-    assert any("closed it with «بعداً»" in m for m in logs), logs
+    assert any("closed the dialog" in m and "by clicking «بعداً»" in m for m in logs), logs
     assert not detail["summary"]["notices"]
 
 

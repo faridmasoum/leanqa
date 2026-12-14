@@ -1,0 +1,321 @@
+"""Scenario steps that do more than act on the open page: ``request`` (an HTTP call with the scenario's session)
+and ``stripe_test_pay`` (a Stripe test-mode payment), plus the ``${name}`` values a scenario saves."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from ..scenarios.model import has_template, statuses
+
+if TYPE_CHECKING:
+    from playwright.async_api import Frame, Locator, Page
+
+    from .context import RunContext
+
+REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class StepError(Exception):
+    """The step ran and its check did not hold (the runner turns it into a failed step)."""
+
+
+# --- ${name} values ----------------------------------------------------------------------------------------------
+def expand(ctx: RunContext, value: Any) -> Any:
+    """``value`` with ``${name}`` filled in: first values the scenario saved (request ``save:``), then secrets.
+    Works inside dicts and lists; ``"${id}"`` alone keeps the saved value's type (a number stays a number)."""
+    if isinstance(value, dict):
+        return {k: expand(ctx, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand(ctx, v) for v in value]
+    if not isinstance(value, str) or "${" not in value:
+        return value
+    whole = REFERENCE.fullmatch(value)
+    if whole and whole.group(1) in ctx.variables:
+        return ctx.variables[whole.group(1)]
+    value = REFERENCE.sub(lambda m: str(ctx.variables[m.group(1)]) if m.group(1) in ctx.variables else m.group(0),
+                          value)
+    if REFERENCE.search(value):
+        if ctx.secret_store is None:
+            from ..secrets import Secrets
+
+            ctx.secret_store = Secrets(on_use=ctx.add_secret)
+        value = ctx.secret_store.expand(value)  # MissingSecret says where to put it; the value is redacted
+    return value
+
+
+# --- request -------------------------------------------------------------------------------------------------------
+def json_path(data: Any, path: str) -> Any:
+    """A small JSONPath: ``$``, ``$.a.b``, ``$.items[0].id``, ``$['a b']``. Raises KeyError when it is not there."""
+    if not path.startswith("$"):
+        raise KeyError(path)
+    current = data
+    for name, quoted, index in re.findall(r"\.([A-Za-z_][\w-]*)|\['([^']+)'\]|\[(\d+)\]", path[1:]):
+        key: Any = name or quoted
+        if index:
+            if not isinstance(current, list) or int(index) >= len(current):
+                raise KeyError(path)
+            current = current[int(index)]
+        elif isinstance(current, dict) and key in current:
+            current = current[key]
+        else:
+            raise KeyError(path)
+    return current
+
+
+def json_mismatch(expected: Any, actual: Any, where: str = "$") -> str:
+    """Where ``actual`` does not contain ``expected`` ("" when it does). Objects match by the keys given; lists
+    by each expected item being somewhere in the actual list; values by equality (2 equals "2")."""
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return f"{where} is {_show(actual)}, not an object"
+        for key, value in expected.items():
+            if key not in actual:
+                return f"{where}.{key} is missing"
+            problem = json_mismatch(value, actual[key], f"{where}.{key}")
+            if problem:
+                return problem
+        return ""
+    if isinstance(expected, list):
+        if not isinstance(actual, list):
+            return f"{where} is {_show(actual)}, not a list"
+        for index, item in enumerate(expected):
+            if not any(not json_mismatch(item, candidate) for candidate in actual):
+                return f"{where} has no item like {_show(item)} (expected item {index})"
+        return ""
+    if expected == actual or (not isinstance(expected, bool) and not isinstance(actual, bool)
+                              and str(expected) == str(actual)):
+        return ""
+    return f"{where} is {_show(actual)}, expected {_show(expected)}"
+
+
+def _show(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else f"“{value}”"
+    return text if len(text) <= 80 else text[:79] + "…"
+
+
+async def wordpress_nonce(page: Page, ctx: RunContext) -> str:
+    """The REST nonce of the signed-in WordPress user: from the page (wpApiSettings) or admin-ajax's rest-nonce."""
+    known = ctx.nonces.get(ctx.role)
+    if known:
+        return known
+    nonce = ""
+    try:
+        if ctx.same_origin(page.url):
+            nonce = await page.evaluate("() => (window.wpApiSettings && window.wpApiSettings.nonce) || ''") or ""
+    except Exception:
+        nonce = ""
+    if not nonce:
+        try:
+            response = await page.context.request.get(ctx.resolve("/wp-admin/admin-ajax.php?action=rest-nonce"),
+                                                      timeout=15000)
+            text = (await response.text()).strip()
+            if response.ok and re.fullmatch(r"[0-9a-f]{6,16}", text):
+                nonce = text
+        except Exception:
+            nonce = ""
+    if nonce:
+        ctx.nonces[ctx.role] = nonce
+        ctx.add_secret(nonce)
+    return nonce
+
+
+async def request_step(page: Page, ctx: RunContext, spec: dict[str, Any]) -> str:
+    """Send one HTTP request with the scenario's cookies (``as: session``, the default) or none (``anonymous``),
+    check its answer and save values from it. Returns the step's note."""
+    spec = expand(ctx, spec)
+    body_json, form = spec.get("json"), spec.get("form")
+    method = str(spec.get("method") or ("POST" if body_json is not None or form is not None else "GET")).upper()
+    url = ctx.resolve(str(spec.get("path") or spec.get("url")))
+    if has_template(url):
+        raise StepError(f"the address {url} still holds a placeholder; it was not requested")
+    if ctx.guard is not None and not ctx.same_origin(url):
+        raise StepError(f"{urlsplit(url).netloc} is outside the machine and network.block_external is on")
+    headers = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
+    anonymous = str(spec.get("as") or "session") == "anonymous"
+    nonce_used = ""
+    if not anonymous and spec.get("nonce", True) is not False and ("/wp-json/" in url or "rest_route=" in url) \
+            and not any(k.lower() == "x-wp-nonce" for k in headers):
+        nonce_used = await wordpress_nonce(page, ctx)
+        if nonce_used:
+            headers["X-WP-Nonce"] = nonce_used
+    timeout = max(ctx.settings.nav_timeout_ms, 15000)
+    try:
+        if anonymous:
+            async with httpx.AsyncClient(verify=False, timeout=timeout / 1000, follow_redirects=True) as client:
+                response = await client.request(method, url, headers=headers, json=body_json,
+                                                data=form if form is not None else None)
+                status, text = response.status_code, response.text
+        else:
+            options: dict[str, Any] = {"method": method, "headers": headers, "timeout": timeout}
+            if body_json is not None:
+                options["data"] = json.dumps(body_json)
+                options["headers"] = {"content-type": "application/json", **headers}
+            elif form is not None:
+                options["form"] = {str(k): str(v) for k, v in form.items()} if isinstance(form, dict) else form
+            api_response = await page.context.request.fetch(url, **options)
+            status, text = api_response.status, await api_response.text()
+    except httpx.HTTPError as exc:
+        raise StepError(f"{method} {url} could not be sent: {exc}") from None
+    except Exception as exc:
+        raise StepError(f"{method} {url} could not be sent: {str(exc).splitlines()[0][:200]}") from None
+    ctx.last_status = status
+    who = "signed out" if anonymous else (f"as {ctx.role}" if ctx.role else ("signed in" if ctx.signed_in
+                                                                              else "with the page's cookies"))
+    excerpt = " ".join(text.split())[:200]
+    wanted = statuses(spec["expect_status"]) if "expect_status" in spec else None
+    if wanted is not None and status not in wanted:
+        raise StepError(f"{method} {url} ({who}) answered HTTP {status}, expected "
+                        f"{' or '.join(map(str, wanted))}" + (f": {excerpt}" if excerpt else ""))
+    if wanted is None and status >= 400:
+        raise StepError(f"{method} {url} ({who}) answered HTTP {status}" + (f": {excerpt}" if excerpt else "")
+                        + ". If that is the expected answer, add expect_status")
+    data: Any = None
+    if "expect_json" in spec or "save" in spec:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise StepError(f"{method} {url} did not answer JSON: {excerpt or '(empty)'}") from None
+    if "expect_json" in spec:
+        problem = json_mismatch(spec["expect_json"], data)
+        if problem:
+            raise StepError(f"{method} {url} ({who}): {problem}")
+    saved = []
+    for name, path in (spec.get("save") or {}).items():
+        try:
+            ctx.variables[str(name)] = json_path(data, str(path))
+        except KeyError:
+            raise StepError(f"{method} {url}: nothing at {path} to save as {name}; the answer was {excerpt}") from None
+        saved.append(str(name))
+    return (f"{method} {urlsplit(url).path} → HTTP {status} ({who})"
+            + (", with the REST nonce" if nonce_used else "")
+            + (f"; saved {', '.join('${' + n + '}' for n in saved)}" if saved else ""))
+
+
+# --- frames --------------------------------------------------------------------------------------------------------
+def frames_matching(page: Page, wanted: str) -> list[Frame]:
+    """The page's frames whose address or name contains ``wanted`` (the main document too, if it matches)."""
+    return [f for f in page.frames if wanted in (f.url or "") or (f.name and wanted == f.name)]
+
+
+# --- stripe_test_pay -----------------------------------------------------------------------------------------------
+STRIPE_FIELDS: dict[str, tuple[str, ...]] = {
+    "card": ('input[name="cardnumber"]', 'input[name="number"]', "#cardNumber", 'input[autocomplete="cc-number"]'),
+    "expiry": ('input[name="exp-date"]', 'input[name="expiry"]', "#cardExpiry", 'input[autocomplete="cc-exp"]'),
+    "cvc": ('input[name="cvc"]', "#cardCvc", 'input[autocomplete="cc-csc"]'),
+    "name": ("#billingName", 'input[name="name"]', 'input[autocomplete="cc-name"]'),
+    "postal": ('input[name="postalCode"]', 'input[name="postal"]', "#billingPostalCode",
+               'input[autocomplete="postal-code"]'),
+    "email": ("#email", 'input[name="email"]', 'input[type="email"]'),
+}
+STRIPE_DEFAULTS = {"expiry": "12 / 34", "cvc": "123", "name": "Test Customer", "postal": "12345",
+                   "email": "test@example.com"}
+STRIPE_SUBMIT = ('button[type="submit"]', ".SubmitButton", 'button:has-text("Pay")', 'button:has-text("Subscribe")',
+                 'button:has-text("Complete")')
+TEST_MODE = re.compile(r"\b(sandbox|test mode|testmodus|mode test)\b", re.I)
+DECLINED = re.compile(r"[^.\n]*(declined|insufficient funds|was not accepted|try (a different|another) card|"
+                      r"card (number )?is (incorrect|invalid))[^.\n]*", re.I)
+LIVE_CARD_PREFIXES = ("4242", "4000", "5555", "5200", "3782", "6011", "3056", "3566", "6200")
+
+
+async def _visible(locator: Locator) -> bool:
+    try:
+        return await locator.count() > 0 and await locator.first.is_visible()
+    except Exception:
+        return False
+
+
+async def _find(frames: list[Frame], selectors: tuple[str, ...]) -> tuple[Frame, Locator] | None:
+    for frame in frames:
+        for selector in selectors:
+            locator = frame.locator(selector)
+            if await _visible(locator):
+                return frame, locator.first
+    return None
+
+
+async def _texts(page: Page) -> str:
+    out = []
+    for frame in page.frames:
+        try:
+            out.append(await frame.evaluate("() => document.body ? document.body.innerText : ''"))
+        except Exception:
+            continue
+    return "\n".join(out)
+
+
+async def stripe_test_pay(page: Page, ctx: RunContext, spec: dict[str, Any]) -> str:
+    """Pay on a Stripe test-mode page (hosted Checkout or Elements in iframes). Refuses anything that is not
+    clearly test mode. A decline is the step's result: it passes when ``expect: declined``."""
+    spec = expand(ctx, spec or {})
+    card = re.sub(r"\D", "", str(spec.get("card") or "4242424242424242"))
+    expect = str(spec.get("expect") or "success")
+    if not card.startswith(LIVE_CARD_PREFIXES):
+        raise StepError(f"{card[:4]}… is not one of Stripe's test cards; stripe_test_pay only types test cards")
+    # Card fields load in iframes after the page: give them a moment before deciding there are none.
+    frames: list[Frame] = []
+    found = None
+    for _ in range(40):
+        frames = frames_matching(page, str(spec["frame"])) if spec.get("frame") else list(page.frames)
+        found = await _find(frames, STRIPE_FIELDS["card"])
+        if found is not None:
+            break
+        await asyncio.sleep(0.25)
+    texts = await _texts(page)
+    if "cs_test_" not in page.url and not any("cs_test_" in (f.url or "") for f in page.frames) \
+            and not TEST_MODE.search(texts):
+        raise StepError("refused: this page does not show Stripe test mode (no cs_test_ in the address and no "
+                        "“Sandbox” or “Test mode” badge), so no card was typed")
+    if found is None:
+        raise StepError("no card number field was found on the page or in its frames"
+                        + (f" matching “{spec['frame']}”" if spec.get("frame") else ""))
+    card_frame = found[0]
+    filled = []
+    for field, selectors in STRIPE_FIELDS.items():
+        value = card if field == "card" else str(spec.get(field) or STRIPE_DEFAULTS[field])
+        ordered = [card_frame, *[f for f in frames if f is not card_frame]]
+        spot = await _find(ordered, selectors)
+        if spot is None:
+            continue
+        locator = spot[1]
+        try:
+            if field != "card" and field not in spec and await locator.input_value():
+                continue  # already filled by the page (an email it knows)
+            await locator.click(timeout=3000)
+            await locator.fill("")
+            await locator.press_sequentially(value, delay=15)
+            filled.append(field)
+        except Exception as exc:
+            raise StepError(f"could not type the {field}: {str(exc).splitlines()[0][:160]}") from None
+    before = page.url
+    submit = await _find([card_frame, page.main_frame, *page.frames], STRIPE_SUBMIT)
+    if submit is None:
+        raise StepError("the card was typed, but no pay or submit button was found")
+    await submit[1].click(timeout=5000)
+    deadline = asyncio.get_running_loop().time() + 40
+    while asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.5)
+        if page.is_closed():
+            break
+        declined = DECLINED.search(await _texts(page))
+        if declined:
+            message = " ".join(declined.group(0).split())[:200]
+            if expect == "declined":
+                return f"the card {card[:4]}… was declined as expected: «{message}»"
+            raise StepError(f"the payment was declined: «{message}»")
+        if page.url != before and "cs_test_" not in page.url and "checkout.stripe.com" not in page.url:
+            if expect == "declined":
+                raise StepError(f"expected the card {card[:4]}… to be declined, but the payment went through "
+                                f"(now at {page.url})")
+            return f"paid with the test card {card[:4]}… ({', '.join(filled)}); now at {page.url}"
+        if re.search(r"payment (successful|succeeded|complete)|thank you|thanks for your (order|payment)",
+                     await _texts(page), re.I):
+            if expect == "declined":
+                raise StepError(f"expected the card {card[:4]}… to be declined, but the page says it was paid")
+            return f"paid with the test card {card[:4]}… ({', '.join(filled)})"
+    raise StepError("no result 40s after paying: neither a decline message nor another page appeared")

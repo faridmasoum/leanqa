@@ -219,6 +219,15 @@ async def crawl(page: Page, ctx: RunContext, monitor: PageMonitor, *, start: lis
                 if not redirected and url_key(page.url) != key:
                     push(page.url, depth + 1)  # where the app took us after signing in
                 continue
+        if redirected and not ctx.signed_in and is_signin_page(ctx, final):
+            # A protected address this identity may not open: it is not tested here (needs_signin), and the
+            # sign-in page it led to is audited once per run, not once per protected address.
+            ctx.mark_untested(url, "needs_signin" + (" (signed out; a role in signin.roles opens it)"
+                                                     if ctx.spec is not None and ctx.spec.signin.roles else ""))
+            key = signin_key(final)
+            if key in ctx.sitemap:
+                del monitor.pending[before:]  # the same sign-in page again: nothing new
+                continue
         if key in ctx.sitemap and final != url:
             continue  # a redirect to a page that was already covered
         entry: dict[str, Any] = ctx.sitemap.setdefault(key, {"url": final, "status": status, "depth": depth})
@@ -265,6 +274,21 @@ async def crawl(page: Page, ctx: RunContext, monitor: PageMonitor, *, start: lis
     for url, _depth in queue:  # the page limit was reached first
         ctx.mark_untested(url, "page_limit")
     return visited
+
+
+def is_signin_page(ctx: RunContext, url: str) -> bool:
+    """Is ``url`` the app's sign-in page (by its path, or the login_url the project file declares)?"""
+    path = urlsplit(url).path
+    if auth.SIGNIN_PATH.search(path):
+        return True
+    roles = ctx.spec.signin.roles.values() if ctx.spec is not None else []
+    return any(role.login_url and urlsplit(ctx.resolve(role.login_url)).path == path for role in roles)
+
+
+def signin_key(url: str) -> str:
+    """One sitemap entry for the sign-in page, whatever ``redirect_to`` / ``reauth`` it was opened with."""
+    parts = urlsplit(url)
+    return url_key(f"{parts.scheme}://{parts.netloc}{parts.path}")
 
 
 async def _sign_in_if_asked(page: Page, ctx: RunContext, monitor: PageMonitor, url: str, final: str,
