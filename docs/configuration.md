@@ -24,7 +24,7 @@ Command-line options (`--port`, `--ai`, `--headed`, ...) apply to that command o
 | `LEANQA_ALLOWED_HOSTS` | (empty) | Extra host names allowed to reach the server, comma separated (for example a name you gave the machine on your LAN). `*` allows any host. |
 | `LEANQA_PROJECTS_ROOT` | (none) | Restricts the panel's folder picker to this folder (set to `/projects` in Docker). |
 | `LEANQA_OPEN_BROWSER` | `true` | Open the panel in your browser when `leanqa up` starts. |
-| `LEANQA_NOTIFY` | `true` | Show a desktop notification (macOS, Linux, Windows) when a run waits for you: sign-in details, a permission, a question. The panel also opens the prompt by itself, puts the cursor in it, blinks its tab title and plays a short tone (switch off in the prompt). |
+| `LEANQA_NOTIFY` | `true` | Show a desktop notification (macOS, Linux, Windows) when a run waits for you: sign-in details, a permission, a question. The panel also opens the prompt by itself, puts the cursor in it, blinks its tab title and plays a short tone (switch off in the prompt). Runs a coding agent started stay quiet: their requests go to that agent, and the panel only lists them (under the bell and on the run's page), where you can still answer instead. |
 
 ### Browser
 

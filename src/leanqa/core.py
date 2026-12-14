@@ -912,8 +912,8 @@ class LeanQA:
         previous = self.run(run_id)["status"]
         self._set_status(run_id, project_id, "waiting_permission")
         self.hub.publish({"type": "permission.request", "run_id": run_id, "project_id": project_id,
-                          "permission": request, "ts": time.time()})
-        self._call_attention("LeanQA needs a few answers before it starts", detail)
+                          "permission": {**request, "agent": self.agent_run(run_id)}, "ts": time.time()})
+        self._call_attention(run_id, "LeanQA needs a few answers before it starts", detail)
         answer = await self._wait(f"{run_id}:permission:{request['id']}", PERMISSION_TIMEOUT_S)
         if isinstance(answer, dict):
             chosen = {k: answer[k] for k in open_ if k in answer}
@@ -1444,8 +1444,8 @@ class LeanQA:
         previous = self.run(run_id)["status"]
         self._set_status(run_id, project_id, "waiting_permission")
         self.hub.publish({"type": "permission.request", "run_id": run_id, "project_id": project_id,
-                          "permission": request, "ts": time.time()})
-        self._call_attention("LeanQA needs your permission", detail)
+                          "permission": {**request, "agent": self.agent_run(run_id)}, "ts": time.time()})
+        self._call_attention(run_id, "LeanQA needs your permission", detail)
         answer = await self._wait(f"{run_id}:permission:{request['id']}", PERMISSION_TIMEOUT_S)
         if answer is None:
             self.db.update("permissions", request["id"], {"status": "denied"})
@@ -1484,14 +1484,15 @@ class LeanQA:
             return None
         project = self.db.get("projects", project_id) or {}
         request = {"id": new_id(), "run_id": run_id, "project_id": project_id, "project_name": project.get("name", ""),
-                   "url": url, "fields": fields, "note": note, "created_at": time.time()}
+                   "url": url, "fields": fields, "note": note, "created_at": time.time(),
+                   "agent": self.agent_run(run_id)}
         self._signin_requests[request["id"]] = request
         previous = self.run(run_id)["status"]
         self._set_status(run_id, project_id, "waiting_signin")
         self.hub.publish({"type": "signin.request", "run_id": run_id, "project_id": project_id, "request": request,
                           "ts": time.time()})
         wanted = " and ".join(str(f.get("label", "")).lower() for f in fields)
-        self._call_attention(f"LeanQA is waiting for the {wanted}",
+        self._call_attention(run_id, f"LeanQA is waiting for the {wanted}",
                              f"{project.get('name', '')}: {urlsplit(url).path or '/'} asks for the {wanted}. "
                              "Type it in the LeanQA panel to continue the test.")
         try:
@@ -1517,10 +1518,21 @@ class LeanQA:
                 self.db.update("projects", project_id, {"settings": settings})
         return values
 
-    def _call_attention(self, title: str, message: str) -> None:
+    def _call_attention(self, run_id: str, title: str, message: str) -> None:
         """A run waits for the person: the panel opens its prompt itself; a desktop notification reaches them when
-        the panel is in a background tab or closed."""
+        the panel is in a background tab or closed. A run a coding agent started stays quiet: its requests go to
+        that agent (and stay listed in the panel, where a person can still answer them)."""
+        if self.agent_run(run_id):
+            return
         notify.desktop(title, message, enabled=self.settings.notify)
+
+    def agent_run(self, run_id: str) -> bool:
+        """Whether a coding agent (MCP or the agent REST endpoint) started this run."""
+        ctx = self.contexts.get(run_id)
+        if ctx is not None:
+            return bool(ctx.options.get("agent"))
+        row = self.db.get("runs", run_id) or {}
+        return bool((row.get("options") or {}).get("agent"))
 
     def signin_requests(self, run_id: str | None = None) -> list[dict[str, Any]]:
         return [r for r in self._signin_requests.values() if run_id is None or r["run_id"] == run_id]

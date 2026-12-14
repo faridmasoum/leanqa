@@ -549,9 +549,12 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     # --- permissions and questions -----------------------------------------------------
     @app.get("/api/permissions")
     async def permissions(status: str = "pending") -> list[dict[str, Any]]:
-        return core.db.query(
+        rows = core.db.query(
             "SELECT pm.*, p.name AS project_name FROM permissions pm LEFT JOIN projects p ON p.id = pm.project_id "
             "WHERE pm.status = ? ORDER BY pm.created_at DESC LIMIT 200", [status])
+        for row in rows:  # a coding agent's run: the panel lists the request but does not interrupt the person
+            row["agent"] = core.agent_run(row.get("run_id") or "")
+        return rows
 
     @app.post("/api/permissions/{permission_id}")
     async def decide(permission_id: str, body: Decision) -> dict[str, Any]:

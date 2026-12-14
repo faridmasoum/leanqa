@@ -240,6 +240,8 @@ export interface Permission {
   remember: boolean;
   created_at: number;
   project_name?: string;
+  /** The run was started by a coding agent: the request goes to it, the panel does not interrupt the person. */
+  agent?: boolean;
 }
 
 export interface Question {
@@ -268,6 +270,8 @@ export interface SignInRequest {
   fields: SignInField[];
   note: string;
   created_at: number;
+  /** The run was started by a coding agent: the request goes to it, the panel does not interrupt the person. */
+  agent?: boolean;
 }
 
 /** How far a run is (engine.progress): never goes down; eta_s is null while unknown. */

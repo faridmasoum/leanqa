@@ -177,7 +177,8 @@ Where the details come from, first match wins:
    requesting agent (`answer_signin`) is asked for exactly the fields the screen shows. The panel opens
    the prompt on whatever page is showing with the cursor in its first field, its tab title blinks, and a
    desktop notification appears (`LEANQA_NOTIFY`); in the test browser the awaited field is outlined
-   and a card says what the run is waiting for. Answers are
+   and a card says what the run is waiting for. A run a coding agent started does not notify or open
+   the prompt: the agent is asked, and the panel only lists the request. Answers are
    kept in memory for this run only unless *Remember* is ticked. *Continue without signing in* goes on
    and reports the pages that could not be tested. When nobody is watching the run, it does not wait.
 

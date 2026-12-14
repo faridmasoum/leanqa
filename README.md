@@ -217,7 +217,9 @@ The agent's workflow:
 2. every report ends with `STATE`, `PROGRESS` (percent and time left) and `NEXT`; `wait_run` holds until
    the run finishes or needs the agent, so waiting costs no tokens (`leanqa wait RUN_ID` from a shell);
 3. LeanQA hands the agent only what it cannot do itself (a test account, a code in the database), as a
-   `REQUEST #id` answered with `answer_request`;
+   `REQUEST #id` answered with `answer_request`. A run an agent started does not interrupt you: no
+   desktop notification, no prompt popping up in the panel. Its requests stay listed there, so you can
+   still answer one yourself;
 4. `get_issue(id)` for details, fix the code and run again.
 
 **Load and stress tests over MCP.** `start_load_test(project_id, kind="stress", users=100, paths=[...])`
@@ -351,6 +353,7 @@ Everything is optional. The most useful settings (environment variables or `.env
 | `LEANQA_MAX_PARALLEL` | `2` | Runs that may use a browser at the same time. |
 | `LEANQA_REAL_INPUT` | `true` | Move the mouse and scroll with the wheel like a person (`false`: instant clicks). |
 | `LEANQA_CLICK_LINKS` | `true` | Open pages by clicking their link (`false`: open every page by its address). |
+| `LEANQA_NOTIFY` | `true` | Desktop notification when a run you started waits for you (runs an agent started never notify). |
 | `LEANQA_AGENT_MAX_QUESTIONS` | `8` | Requests to the coding agent per run (20 when no model is configured). |
 
 Each project can override most of these for itself, in its Settings tab or through MCP
@@ -431,7 +434,8 @@ or phone number and a one-time code), it recognises the screen, signs in, and te
 On an app running on your machine it first tries the accounts and the fixed development code written
 in your seeders, config and tests. Details it still does not know are asked for while the run is going:
 the panel opens the prompt by itself with a desktop notification, the terminal prompts, or agents get
-`answer_signin`. Put them in the project's settings (or `LEANQA_SIGNIN_USER` /
+`answer_signin` (a run an agent started does not notify you: the agent answers). Put them in the
+project's settings (or `LEANQA_SIGNIN_USER` /
 `LEANQA_SIGNIN_PASSWORD`) to never be asked. Use a test account. See
 [docs/scenarios.md](docs/scenarios.md#signing-in).
 
