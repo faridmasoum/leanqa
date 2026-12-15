@@ -15,7 +15,7 @@ from playwright.async_api import Page
 from ..ai.router import parse_json
 from ..db import new_id
 from ..scenarios.model import VIEWPORTS, Scenario, Step, statuses
-from . import auth, human, js, overlays, steps
+from . import auth, fields, human, js, overlays, steps
 from .auth import session_ended
 from .browser import BrowserManager, BrowserSession
 from .checks import flows
@@ -720,6 +720,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             began = time.time()
             working_since = ctx.progress.active()  # time spent waiting for a person or the agent is left out
             crashes = len(monitor.app_errors)
+            ctx.next_step = scenario.steps[number] if number < len(scenario.steps) else None
             try:
                 note = await _execute(page, step, ctx, monitor)
                 record["status"] = "healed" if note.startswith("healed") else "passed"
@@ -969,8 +970,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
         case "hover":
             await human.hover(page, locator, ctx, timeout=timeout)  # type: ignore[arg-type]
         case "fill":
-            await _unblocked(page, ctx, lambda: locator.fill("" if value is None else str(value),  # type: ignore[union-attr]
-                                                             timeout=timeout))
+            note = await _fill_step(page, ctx, locator, step, "" if value is None else str(value), timeout) or note
         case "select":
             try:
                 await locator.select_option(label=str(value), timeout=timeout)  # type: ignore[union-attr]
@@ -1162,6 +1162,26 @@ def _before(ctx: RunContext, page: Page) -> str:
     if not done:
         return ""
     return f". Before this check LeanQA {'; '.join(done)}. The page is now {page.url}"
+
+
+async def _fill_step(page: Page, ctx: RunContext, locator: Any, step: Step, text: str, timeout: int) -> str:
+    """Type the scenario's value like a person and wait for what the field starts. A field that suggests: the next
+    step clicks the suggestion (it was recorded) or presses a key, or the first suggestion is chosen here. The
+    scenario's own text is never replaced by another search."""
+    nxt = getattr(ctx, "next_step", None)
+    pick = nxt is None or nxt.action not in ("press", "select")  # a key press works with the open list itself
+    leave_for = ""
+    if nxt is not None and nxt.action in ("click", "dblclick") and nxt.target is not None:
+        leave_for = nxt.target.text or nxt.target.name or nxt.target.label or ""
+    done: list[fields.Outcome] = []
+
+    async def act() -> None:
+        done.append(await fields.smart_fill(page, locator, text, ctx=ctx, hint={"selector": step.target.key()
+                                            if step.target else ""}, pick=pick, explore=False, leave_for=leave_for,
+                                            close=pick, timeout=timeout))
+
+    await _unblocked(page, ctx, act)
+    return done[-1].describe() if done else ""
 
 
 async def _unblocked(page: Page, ctx: RunContext, act: Any) -> None:

@@ -38,6 +38,7 @@ Command-line options (`--port`, `--ai`, `--headed`, ...) apply to that command o
 | `LEANQA_STEP_TIMEOUT_MS` | `8000` | **panel.** How long a step waits for an element or an assertion. |
 | `LEANQA_NAV_TIMEOUT_MS` | `30000` | How long a page load may take. |
 | `LEANQA_PAGE_DELAY_MS` | `500` | Pause between pages and form submissions, so the app under test is not flooded. LeanQA doubles it by itself (up to 10 s) when the app answers HTTP 429. |
+| `LEANQA_FIELD_WAIT_MS` | `5000` | The longest one form field waits for the requests it starts. Fields are typed key by key. When a field searches the server and shows suggestions (a city, a product, a select2/selectWoo list), LeanQA waits for the answer and chooses the first real entry instead of moving on. A country that loads its states is waited for before the next field is filled. |
 | `LEANQA_SLOW_MO_MS` | `0` | Slow every browser action down by this many milliseconds (for watching). |
 | `LEANQA_REAL_INPUT` | `true` | **panel.** Move the mouse to what is clicked and scroll with the wheel, like a person (some frameworks only react to real pointer and wheel events). `false`: instant clicks and script scrolling. |
 | `LEANQA_CLICK_LINKS` | `true` | **panel.** Open pages by clicking the link that leads there (client-side routers only run their route code on a click). `false`: open every page by its address. |
@@ -97,6 +98,7 @@ Each project has its own settings, edited in the panel (project page) or with
 | `check_api` | `true` | Check the app's own API calls (leaks, secrets, invalid JSON, errors with 200, slow calls, data without sign-in). |
 | `real_input` | (global) | Move the mouse and scroll with the wheel like a person. Off: instant clicks and script scrolling. |
 | `click_links` | (global) | Open pages by clicking their link. Off: open every page by its address. |
+| `field_wait_ms` | (global) | How long one form field may wait for the requests it starts, for this project only. |
 | `ai_mode`, `ai_budget_usd`, `agent_max_questions` | (global) | AI use for this project only. |
 | `headless`, `show_bar`, `lock_input`, `step_timeout_ms`, `nav_timeout_ms` | (global) | Browser behaviour for this project only. |
 

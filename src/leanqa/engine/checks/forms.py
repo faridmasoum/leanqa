@@ -17,8 +17,9 @@ from urllib.parse import urljoin
 
 from playwright.async_api import Page
 
-from .. import human, js, overlays, testdata
+from .. import fields, human, js, overlays, testdata
 from ..context import RunContext, url_key
+from ..netwatch import NetWatch
 from ..testdata import TestData
 from .monitor import PageMonitor
 
@@ -26,7 +27,9 @@ XSS_PAYLOAD = '"><img src="data:image/x-leanqa," onerror="window.__leanqa&&windo
 UNICODE_TEXT = "Zoë 测试 سلام مرحبا שלום 😀 ｆｕｌｌ"
 LONG_TEXT = "A" * 5000
 SETTLE_MS = 1200
+SUBMIT_WAIT_MS = 5000  # the longest a submission waits for requests still in flight, before and after it
 MAX_FIELD_CHECKS = 12  # submissions per form for the field-by-field validation checks (at most)
+RESCANS = 2  # filling can add fields or options (a country loads its states): the form is read again this often
 MAX_STEPS = 4  # a form that turns into the next step after a valid submission is followed this far
 FORM_WAIT_BUDGET_S = 150  # the longest one form may wait for the app's rate limit before it is left half-tested
 RATE_WINDOW_S = 60  # an exhausted limit (X-RateLimit-Remaining: 0) is assumed to reset after this (Laravel: a minute)
@@ -98,32 +101,87 @@ async def _choose(locator: Any, field: dict[str, Any]) -> bool:
     return True
 
 
-async def _fill(page: Page, form: dict[str, Any], chooser, override: dict[str, str] | None = None) -> None:
+async def _fill(page: Page, form: dict[str, Any], chooser, override: dict[str, str] | None = None,
+                ctx: RunContext | None = None, *, pick: bool = True, override_pick: bool = True) -> list[str]:
+    """Fill every field like a person: type, wait for the requests the field starts, choose from the suggestions a
+    field offers, and read the form again when filling added fields or options. ``pick`` is off for values meant to
+    be wrong (they are typed and waited for, never replaced by a suggestion). Returns the names of fields that only
+    accept a suggestion and offered none."""
     radio_groups: set[str] = set()
-    for field in form["fields"]:
-        locator = page.locator(field["selector"]).first
-        try:
-            if override is not None and field["selector"] in override:
-                await locator.fill(override[field["selector"]], timeout=2000)
-            elif field["type"] == "radio":
-                group = field.get("name") or field["selector"]
-                if group not in radio_groups:  # the first choice of each group, not every radio in turn
-                    radio_groups.add(group)
+    unmatched: list[str] = []
+    done: dict[str, int] = {}  # selector -> options it had when filled
+    net = NetWatch.of(page)
+    start = net.mark()
+    todo = form["fields"]
+    for round_ in range(RESCANS + 1):
+        for field in todo:
+            selector = field["selector"]
+            if selector in done and (field["tag"] != "select" or done[selector] == field.get("options")):
+                continue
+            done[selector] = field.get("options", 0)
+            locator = page.locator(selector).first
+            mark = net.mark()
+            try:
+                if override is not None and selector in override:
+                    if field["tag"] == "select":
+                        await _choose(locator, field)
+                        await fields.after_change(page, mark, ctx)
+                    else:
+                        await fields.smart_fill(page, locator, override[selector], ctx=ctx, hint=field,
+                                                pick=override_pick)
+                elif field.get("opener"):  # a <select> a library draws (select2, selectWoo, Choices, ...)
+                    await fields.choose_widget(page, field, ctx=ctx)
+                elif field["type"] == "radio":
+                    group = field.get("name") or selector
+                    if group not in radio_groups:  # the first choice of each group, not every radio in turn
+                        radio_groups.add(group)
+                        await locator.check(timeout=2000)
+                        await fields.after_change(page, mark, ctx, grace_ms=100)
+                elif field["type"] == "checkbox":
                     await locator.check(timeout=2000)
-            elif field["type"] == "checkbox":
-                await locator.check(timeout=2000)
-            elif field["tag"] == "select":
-                await _choose(locator, field)
-            else:
-                value = chooser(field)
-                if value is not None:
-                    await locator.fill(value, timeout=2000)
-        except Exception:
-            continue  # e.g. a number input refusing letters: the browser already validates it
+                    await fields.after_change(page, mark, ctx, grace_ms=100)
+                elif field["tag"] == "select":
+                    await _choose(locator, field)
+                    await fields.after_change(page, mark, ctx)
+                else:
+                    value = chooser(field)
+                    if value is not None:
+                        project = _project_value(ctx, field) if ctx is not None else None
+                        outcome = await fields.smart_fill(page, locator, value, ctx=ctx, hint=field, pick=pick,
+                                                          project_value=project)
+                        if outcome.kind == "no_results":
+                            unmatched.append(field["label"] or field["placeholder"] or field["name"] or field["type"])
+            except Exception:
+                continue  # e.g. a number input refusing letters: the browser already validates it
+        if round_ == RESCANS:
+            break
+        changed = net.since(start).started or any(f["tag"] == "select" or f.get("widget") for f in todo)
+        if not changed:
+            break
+        fresh = await _fields_of(page, form)
+        if not fresh:
+            break
+        todo = [f for f in fresh if f["selector"] not in done
+                or (f["tag"] == "select" and done[f["selector"]] != f.get("options"))]
+        form["fields"] = fresh  # what the form holds now (a state select that became a text field, ...)
+        if not todo:
+            break
+    return unmatched
+
+
+async def _fields_of(page: Page, form: dict[str, Any]) -> list[dict[str, Any]]:
+    """The fields of an already found form as they are now, without renumbering the page's forms."""
+    try:
+        found = await page.evaluate(js.FORMS, {"fieldsOf": form["selector"]})
+        return found[0]["fields"] if found else []
+    except Exception:
+        return []
 
 
 async def _submit(page: Page, form: dict[str, Any], *, double: bool = False) -> bool:
     """Submit; ``False`` when the form's own button is disabled (it refuses the input, a correct reaction)."""
+    net = NetWatch.of(page)
+    await net.idle(SUBMIT_WAIT_MS)  # an answer still on its way (a check that the name is free, a list loading)
     if form["submit"]:
         button = page.locator(form["submit"]).first
         try:
@@ -142,6 +200,8 @@ async def _submit(page: Page, form: dict[str, Any], *, double: bool = False) -> 
         await page.wait_for_load_state("domcontentloaded", timeout=5000)
     except Exception:
         pass
+    if net.busy():  # a slow submission: judge it on its answer, not before it arrives
+        await net.idle(SUBMIT_WAIT_MS)
     return True
 
 
@@ -455,7 +515,7 @@ async def _run_checks(page: Page, ctx: RunContext, monitor: PageMonitor, url: st
     if needs_input and not form["search"]:
         current = await reopen()
         if current:
-            await _fill(page, current, gen.invalid)
+            await _fill(page, current, gen.invalid, ctx=ctx, pick=False)
             url_before = page.url
             mark = monitor.mark()
             ctx.forget_shot(page)  # evidence must show the page after this submission
@@ -481,7 +541,7 @@ async def _run_checks(page: Page, ctx: RunContext, monitor: PageMonitor, url: st
     # 4. Hostile and international input
     current = await reopen()
     if current:
-        await _fill(page, current, _hostile(gen))
+        await _fill(page, current, _hostile(gen), ctx=ctx, pick=False)
         ctx.forget_shot(page)  # evidence must show the page after this submission
         await _submit(page, current)
         feedback = await _feedback(page)
@@ -499,7 +559,7 @@ async def _run_checks(page: Page, ctx: RunContext, monitor: PageMonitor, url: st
     if needs_input and not form["search"]:
         current = await reopen()
         if current and current["submit"]:
-            await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f))
+            await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), ctx=ctx)
             mark = monitor.mark()
             try:
                 ctx.forget_shot(page)  # evidence must show the page after this submission
@@ -536,7 +596,7 @@ async def _check_fields(page: Page, ctx: RunContext, monitor: PageMonitor, form:
     if not current:
         return
     url_before = page.url
-    await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f))
+    await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), ctx=ctx)
     mark = monitor.mark()
     submitted = await _submit(page, current)
     seen = await _seen(monitor, mark, limits)
@@ -558,7 +618,8 @@ async def _check_fields(page: Page, ctx: RunContext, monitor: PageMonitor, form:
         if target is None:
             continue
         name = target["label"] or target["placeholder"] or target["name"] or target["type"]
-        await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), {target["selector"]: value})
+        await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), {target["selector"]: value},
+                    ctx=ctx, override_pick=False)
         before = await _field_feedback(page, target["selector"])
         url_before = page.url
         mark = monitor.mark()
@@ -623,7 +684,7 @@ async def _check_valid(page: Page, ctx: RunContext, monitor: PageMonitor, form: 
     asked = False
     fixed_choices = False
     for step in range(MAX_STEPS):
-        await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), override)
+        unmatched = await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), override, ctx=ctx)
         url_before = page.url
         mark = monitor.mark()
         ctx.forget_shot(page)
@@ -685,8 +746,12 @@ async def _check_valid(page: Page, ctx: RunContext, monitor: PageMonitor, form: 
             for field, _fb in choices:
                 locator = page.locator(field["selector"]).first
                 try:
-                    if field["tag"] == "select":
+                    if field.get("opener"):
+                        await fields.choose_widget(page, field, ctx=ctx)
+                    elif field["tag"] == "select":
+                        mark = NetWatch.of(page).mark()
                         await _choose(locator, field)
+                        await fields.after_change(page, mark, ctx)
                     else:
                         await locator.check(timeout=2000)
                 except Exception:
@@ -702,6 +767,9 @@ async def _check_valid(page: Page, ctx: RunContext, monitor: PageMonitor, form: 
                 continue
         listing = "; ".join(f"“{f['label'] or f['name'] or f['type']}”: {fb['message'] or fb['native'] or 'invalid'}"
                             for f, fb in errors[:4])
+        if unmatched:
+            listing += (". These fields only accept an entry chosen from their suggestions, and none appeared for "
+                        "the test values: " + ", ".join(f"“{n}”" for n in unmatched[:4]))
         ctx.notice(
             f"form-no-valid-value|{where}", f"No valid test values were found for form “{label}”",
             f"LeanQA filled it with ordinary test data, but it still says: {listing}. Its success path was not "

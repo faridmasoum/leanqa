@@ -247,9 +247,45 @@ SECURITY_DOM = r"""
 })
 """
 
+# What kind of field an element is beyond its tag: a combobox that suggests as you type, a <datalist>, or a <select>
+# that a library (select2/selectWoo, Choices, Tom Select, Chosen, ...) hides and draws itself. Shared by FORMS and
+# FIELD_WIDGET; expects ``q`` (window.__leanqa) in scope. ``opener`` is what a person clicks to open a drawn select.
+WIDGET_OF = r"""
+const widgetOf = (el) => {
+  const tag = el.tagName.toLowerCase();
+  const a = (n) => (el.getAttribute(n) || '').toLowerCase();
+  const cls = (n) => (n && typeof n.className === 'string') ? n.className : '';
+  if (tag === 'select') {
+    const next = el.nextElementSibling;
+    const drawn = (kind, box, click) => ({ kind, opener: q.path(click || box), popup: '' });
+    if (next && /(^|\s)select2(-container)?(\s|$)/.test(cls(next))) return drawn('select2', next, next.querySelector('.select2-selection'));
+    if (next && /\bchosen-container\b/.test(cls(next))) return drawn('chosen', next, next.querySelector('.chosen-single, .chosen-choices'));
+    if (next && /\bts-wrapper\b/.test(cls(next))) return drawn('tom-select', next, next.querySelector('.ts-control'));
+    if (next && /\bnice-select\b/.test(cls(next))) return drawn('nice-select', next);
+    const choices = el.closest('.choices');
+    if (choices) return drawn('choices', choices, choices.querySelector('.choices__inner'));
+    const bs = el.closest('.bootstrap-select');
+    if (bs) return drawn('bootstrap-select', bs, bs.querySelector('.dropdown-toggle'));
+    return null;
+  }
+  if (tag !== 'input') return null;
+  if (el.list || a('list')) return { kind: 'datalist', opener: '', popup: a('list') };
+  const popupOf = (n) => n.getAttribute('aria-controls') || n.getAttribute('aria-owns') || '';
+  if (a('role') === 'combobox' || ['list', 'both'].includes(a('aria-autocomplete')) || a('aria-haspopup') === 'listbox')
+    return { kind: 'combobox', opener: '', popup: popupOf(el) };
+  const wrap = el.closest('[role=combobox]');
+  if (wrap) return { kind: 'combobox', opener: '', popup: popupOf(wrap) };
+  const c = cls(el) + ' ' + cls(el.parentElement) + ' ' + (el.id || '');
+  if (/select2-search__field|choices__input|ui-autocomplete-input|tt-input|awesomplete|MuiAutocomplete|pac-target-input|typeahead|autocomplete|autosuggest|react-select|ts-control|easy-autocomplete/i.test(c))
+    return { kind: 'suggest', opener: '', popup: '' };
+  return null;
+};
+"""
+
 FORMS = r"""
 (opts) => {
   const q = window.__leanqa;
+  /*WIDGET_OF*/
   opts = opts || {};
   const scope = opts.root ? document.querySelector(opts.root) : document;
   if (!scope) return [];
@@ -262,7 +298,9 @@ FORMS = r"""
     if (!['input', 'textarea', 'select'].includes(tag)) return null;
     const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : tag)).toLowerCase();
     if (['hidden', 'submit', 'button', 'reset', 'image', 'file'].includes(type)) return null;
-    if (el.disabled || el.readOnly || !q.visible(el)) return null;
+    const widget = widgetOf(el);
+    // A <select> a library hides is still a field: it is filled through what the library draws.
+    if (el.disabled || el.readOnly || (!q.visible(el) && !(widget && widget.opener))) return null;
     const label = el.labels && el.labels.length ? q.text(el.labels[0], 60) : (el.getAttribute('aria-label') || '');
     const num = (name) => { const v = el.getAttribute(name); return v === null || v === '' ? null : v; };
     return { selector: q.path(el), tag, type, name: el.getAttribute('name') || '',
@@ -270,8 +308,17 @@ FORMS = r"""
       label, placeholder: el.getAttribute('placeholder') || '', options: tag === 'select' ? el.options.length : 0,
       min: num('min'), max: num('max'), minlength: num('minlength'), maxlength: num('maxlength'),
       pattern: num('pattern'), step: num('step'), inputmode: el.getAttribute('inputmode') || '',
-      autocomplete: el.getAttribute('autocomplete') || '' };
+      autocomplete: el.getAttribute('autocomplete') || '',
+      widget: widget ? widget.kind : '', opener: widget ? widget.opener : '', popup: widget ? widget.popup : '' };
   };
+  // Only the fields of one box already found (filling can add fields or options: country, then state).
+  if (opts.fieldsOf) {
+    const box = document.querySelector(opts.fieldsOf);
+    if (!box) return [];
+    const els = box.tagName === 'FORM' ? Array.from(box.elements)
+      : Array.from(box.querySelectorAll('input, textarea, select')).filter((e) => !e.closest('form'));
+    return [{ fields: els.map(field).filter(Boolean) }];
+  }
   const buttonsIn = (box) => Array.from(box.querySelectorAll('button, [role=button], input[type=submit], input[type=button]'))
     .filter((b) => q.visible(b) && !b.closest('[data-leanqa-hud]'));
   const pickSubmit = (box, isForm) => {
@@ -321,7 +368,7 @@ FORMS = r"""
   }
   return out;
 }
-"""
+""".replace("/*WIDGET_OF*/", WIDGET_OF)
 
 # Everything a sign-in screen is made of, with or without a <form> element (single-page apps often have none).
 LOGIN_PROBE = r"""
@@ -1128,5 +1175,204 @@ PRIMARY = r"""
   if (!found.length) return null;
   found[0].setAttribute('data-leanqa-gate', 'primary');
   return { selector: '[data-leanqa-gate="primary"]', label: (q.text(found[0], 80) || found[0].value || '').trim(), wide: 1 };
+}
+"""
+
+
+# --- fields that answer as you type -----------------------------------------------------------------------------
+# The kind of one field (see WIDGET_OF), its value and, for a <datalist>, its choices.
+FIELD_WIDGET = r"""
+(el) => {
+  const q = window.__leanqa;
+  /*WIDGET_OF*/
+  const w = widgetOf(el);
+  return { widget: w ? w.kind : '', opener: w ? w.opener : '', popup: w ? w.popup : '',
+    type: (el.getAttribute('type') || el.tagName).toLowerCase(), value: el.value || '',
+    lang: (document.documentElement.getAttribute('lang') || '').toLowerCase(),
+    options: el.list ? Array.from(el.list.options).map((o) => o.value || o.textContent.trim()).filter(Boolean).slice(0, 50) : [] };
+}
+""".replace("/*WIDGET_OF*/", WIDGET_OF)
+
+# Starts noting what is added to or shown on the page, so what appears after typing can be told from what was there.
+SUGGEST_WATCH = r"""
+() => {
+  const old = window.__leanqaSuggest;
+  if (old && old.observer) old.observer.disconnect();
+  const state = { added: new Set(), changed: new Set() };
+  state.observer = new MutationObserver((list) => {
+    for (const m of list) {
+      if (state.added.size + state.changed.size > 600) return;
+      if (m.type === 'childList') { for (const n of m.addedNodes) if (n.nodeType === 1) state.added.add(n); }
+      else if (m.target.nodeType === 1) state.changed.add(m.target);
+    }
+  });
+  if (document.body) state.observer.observe(document.body, { subtree: true, childList: true, attributes: true,
+    attributeFilter: ['style', 'class', 'hidden', 'aria-expanded', 'aria-hidden'] });
+  Object.defineProperty(window, '__leanqaSuggest', { value: state, configurable: true, enumerable: false, writable: true });
+}
+"""
+
+# The suggestions a field shows now, each marked with data-leanqa-s so it can be clicked: the list the field points
+# to (aria-controls/owns), else a known library's list, else a list that appeared next to the field since
+# SUGGEST_WATCH. ``empty``: the list says "no results"; ``loading``: it is still searching or wants more letters
+# (``min``: how many).
+SUGGESTIONS = r"""
+(el, opts) => {
+  const q = window.__leanqa;
+  opts = opts || {};
+  const watch = window.__leanqaSuggest;
+  if (opts.stop && watch && watch.observer) watch.observer.disconnect();
+  for (const old of document.querySelectorAll('[data-leanqa-s]')) old.removeAttribute('data-leanqa-s');
+  for (const old of document.querySelectorAll('[data-leanqa-m]')) old.removeAttribute('data-leanqa-m');
+  const none = /no (results?|matches|options|data|items|suggestions)|nothing (was )?found|not found|no .{1,30} found|keine (ergebnisse|treffer)|aucun résultat|sin resultados|ningún|nessun|نتیجه‌?ای (یافت|پیدا) نشد|موردی (یافت|پیدا) نشد|یافت نشد|پیدا نشد|لا توجد|لا نتائج/i;
+  const loading = /loading|searching|please (enter|type)|enter \d+ or more|\d+ or more characters|type to search|start typing|cargando|buscando|chargement|recherche en cours|lädt|wird geladen|در حال (جستجو|بارگذاری|بارگزاری)|درحال|لطفا.{0,20}(وارد|تایپ)|حداقل|جاري/i;
+  const placeholder = /^\s*(--|—|\.\.\.|…|select\b|choose|pick one|please (select|choose)|none$|seleccion|wähle|choisir|انتخاب کنید|انتخاب|اختر)/i;
+  const cls = (n) => (n && typeof n.className === 'string') ? n.className : '';
+  const off = (n) => n.getAttribute('aria-disabled') === 'true' || n.hasAttribute('disabled')
+    || /(^|\s|-)(disabled|is-disabled|ui-state-disabled)(\s|$)/.test(cls(n)) || /results__group|__message|optgroup|dropdown-header/.test(cls(n))
+    || n.getAttribute('role') === 'group' || n.getAttribute('role') === 'separator';
+  const noise = (n) => !!n.closest('[data-leanqa-hud], [role=alert], [role=status]:not([role=listbox] *), .error, .errors, .invalid-feedback, .help-block, .form-error, .field-error, .woocommerce-error, .notice, .toast, .tooltip')
+    || /(^|\s|-|_)(error|invalid|feedback|tooltip|toast|snackbar|notice|alert|counter|hint)(\s|$|-|_)/i.test(cls(n));
+  const r0 = el.getBoundingClientRect();
+  const near = (n) => { const r = n.getBoundingClientRect();
+    return r.top < r0.bottom + 520 && r.bottom > r0.top - 520 && r.left < r0.right + 420 && r.right > r0.left - 420; };
+  let empty = false, busy = false, min = 0;
+  const judge = (items) => {
+    const out = [];
+    for (const it of items) {
+      if (!it || it === el || it.contains(el) || !q.visible(it)) continue;
+      const t = q.text(it, 100);
+      if (!t) continue;
+      if (t.length < 90 && none.test(t)) { empty = true; it.setAttribute('data-leanqa-m', '1'); continue; }
+      if (t.length < 90 && loading.test(t)) { busy = true; it.setAttribute('data-leanqa-m', '1'); const m = t.match(/(\d+)/); if (m) min = Math.max(min, +m[1]); continue; }
+      if (off(it) || placeholder.test(t)) continue;
+      out.push(it);
+    }
+    return out;
+  };
+  const optionsIn = (box) => {
+    const opts_ = box.querySelectorAll('[role=option]');
+    if (opts_.length) return Array.from(opts_);
+    return Array.from(box.querySelectorAll(':scope > li, :scope > ul > li, :scope > a, :scope > div'));
+  };
+  let items = [], source = '';
+  // 1. The list the field (or its combobox) points to.
+  const ids = [opts.popup, el.getAttribute('aria-controls'), el.getAttribute('aria-owns')];
+  const wrap = el.closest('[role=combobox]');
+  if (wrap && wrap !== el) ids.push(wrap.getAttribute('aria-controls'), wrap.getAttribute('aria-owns'));
+  for (const id of ids.filter(Boolean)) {
+    for (const one of id.split(/\s+/)) {
+      const box = document.getElementById(one);
+      if (box && q.visible(box)) { items = judge(optionsIn(box)); if (items.length) { source = 'aria'; break; } }
+    }
+    if (items.length) break;
+  }
+  // 2. A known library's list (they render it at the end of <body>).
+  const known = ['.select2-container--open .select2-results__option', '.ui-autocomplete .ui-menu-item', '.tt-menu .tt-suggestion',
+    '.awesomplete > ul > li', '.choices.is-open .choices__list--dropdown .choices__item', '.ts-dropdown .option',
+    '.MuiAutocomplete-popper [role=option]', '.MuiAutocomplete-listbox li', '[id^="react-select-"][id*="-option-"]',
+    '.pac-container .pac-item', '.autocomplete-suggestions .autocomplete-suggestion', '.easy-autocomplete-container li',
+    '.chosen-container.chosen-with-drop .chosen-results li', '.nice-select.open .option',
+    '.bootstrap-select.show .dropdown-menu li a', '.bootstrap-select.open .dropdown-menu li a',
+    '.typeahead.dropdown-menu li a', '.typeahead.dropdown-menu .dropdown-item'];
+  if (!items.length) for (const sel of known) {
+    let found = [];
+    try { found = Array.from(document.querySelectorAll(sel)); } catch (e) { continue; }
+    items = judge(found);
+    if (items.length) { source = 'library'; break; }
+  }
+  // 3. An open listbox next to the field.
+  if (!items.length) for (const box of document.querySelectorAll('[role=listbox]')) {
+    if (!q.visible(box) || !near(box)) continue;
+    items = judge(optionsIn(box));
+    if (items.length) { source = 'listbox'; break; }
+  }
+  // 4. A list that appeared next to the field since typing began.
+  if (!items.length && watch) {
+    const fresh = [];
+    for (const n of [...watch.added, ...watch.changed]) {
+      if (!n.isConnected || !q.visible(n) || n.contains(el) || !near(n) || noise(n) || n.closest('select, datalist')) continue;
+      const tag = n.tagName.toLowerCase();
+      const kids = Array.from(n.children).filter((k) => q.visible(k) && q.text(k, 40));
+      const sameTag = kids.length >= 2 && kids.every((k) => k.tagName === kids[0].tagName);
+      if (['ul', 'ol', 'menu'].includes(tag) || n.getAttribute('role') === 'listbox' || n.getAttribute('role') === 'menu' || sameTag) {
+        fresh.push(...(sameTag || kids.length ? kids : []));
+      } else if (['li', 'a', 'button'].includes(tag) || n.getAttribute('role') === 'option') {
+        fresh.push(n);
+      } else {
+        // A box that holds a list (div > ul > li).
+        const list = n.querySelector('ul, ol, [role=listbox]');
+        if (list) fresh.push(...Array.from(list.children));
+      }
+    }
+    // A link that leads to another page (a live site search) is not a suggestion to choose.
+    const leaves = (n) => { const link = n.matches('a[href]') ? n : n.querySelector('a[href]');
+      return !!link && !/^(#|javascript:)/i.test(link.getAttribute('href') || '#'); };
+    items = judge([...new Set(fresh)].filter((n) => !leaves(n) && (!el.form || !n.closest('form') || n.closest('form') === el.form)));
+    if (items.length) source = 'appeared';
+  }
+  items = items.slice(0, 20);
+  items.forEach((it, i) => it.setAttribute('data-leanqa-s', String(i)));
+  return { items: items.map((it, i) => ({ selector: '[data-leanqa-s="' + i + '"]', text: q.text(it, 60) })),
+    empty: empty && !items.length, loading: busy && !items.length, min, source,
+    expanded: el.getAttribute('aria-expanded') === 'true' };
+}
+"""
+
+# What choosing a suggestion changes: the field's value, the hidden values next to it (an id), its open state.
+FIELD_STATE = r"""
+(el) => {
+  const box = el.form || el.closest('[data-leanqa-form]') || (el.parentElement && el.parentElement.parentElement) || document.body;
+  const hidden = Array.from(box.querySelectorAll('input[type=hidden], select')).map((h) => (h.name || h.id) + '=' + h.value).join('&');
+  const wrap = el.closest('[class*=select], [class*=autocomplete], [class*=combobox], [role=combobox]');
+  return [el.value, hidden, el.getAttribute('aria-expanded') || '', wrap && wrap !== el ? (wrap.innerText || '').slice(0, 200) : ''].join('|');
+}
+"""
+
+# A hidden <select> chosen directly, when what the library draws cannot be used: the first real option, with the
+# events the library listens to.
+SET_SELECT = r"""
+(s) => {
+  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir|انتخاب|اختر)/i;
+  const options = [...s.options];
+  let i = options.findIndex((o) => !o.disabled && o.value !== '' && !placeholder.test(o.text));
+  if (i < 0) i = options.findIndex((o) => !o.disabled && o.value !== '');
+  if (i < 0) return '';
+  if (s.selectedIndex !== i) {
+    s.selectedIndex = i;
+    s.dispatchEvent(new Event('input', { bubbles: true }));
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  return options[i].text.trim().slice(0, 60);
+}
+"""
+
+# The real option a <select> holds now ('' when it shows its placeholder).
+SELECT_CHOICE = r"""
+(s) => {
+  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir|انتخاب|اختر)/i;
+  const o = s.options[s.selectedIndex];
+  return o && o.value !== '' && !placeholder.test(o.text) ? o.text.trim().slice(0, 60) : '';
+}
+"""
+
+# An empty spot inside the field's form (or dialog) a person could click to close a suggestion list: not a control,
+# not a label, not the list (marked by SUGGESTIONS), and never outside the box (that could close a dialog).
+NEUTRAL_POINT = r"""
+(el) => {
+  const box = el.closest('form, [data-leanqa-form], [role=dialog], dialog, .modal') || document.body;
+  const r = box.getBoundingClientRect();
+  const lists = Array.from(document.querySelectorAll('[data-leanqa-s], [data-leanqa-m]')).map((i) => i.parentElement).filter(Boolean);
+  const bad = (n) => !n || !box.contains(n) || n === el
+    || n.closest('a, button, input, select, textarea, label, summary, iframe, [role=button], [role=option], [role=listbox], [role=combobox], [onclick], [tabindex], [contenteditable=true], [data-leanqa-s], .select2-container, [class*=suggest], [class*=autocomplete], [class*=dropdown]')
+    || lists.some((l) => l === n || l.contains(n));
+  const top = Math.max(r.top, 0) + 3, bottom = Math.min(r.bottom, innerHeight) - 3;
+  const left = Math.max(r.left, 0) + 3, right = Math.min(r.right, innerWidth) - 3;
+  for (let y = top; y < bottom; y += 10) {
+    for (const x of [left, right, (left + right) / 2]) {
+      if (!bad(document.elementFromPoint(x, y))) return { x, y };
+    }
+  }
+  return null;
 }
 """

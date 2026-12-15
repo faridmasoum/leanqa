@@ -24,7 +24,7 @@ from typing import Any
 
 from playwright.async_api import Page
 
-from . import js, testdata
+from . import fields, js, testdata
 from .context import RunContext
 
 ACTION_BUDGET = 30  # actions per box
@@ -140,8 +140,9 @@ async def satisfy(page: Page, ctx: RunContext, gate: dict[str, Any], root: str |
                                    "min": item.get("min"), "max": item.get("max"), "minlength": item.get("minlength"),
                                    "maxlength": item.get("maxlength"), "pattern": item.get("pattern"),
                                    "required": item.get("required"), "tag": item.get("tag")}) or "1"
-                await locator.fill(value, timeout=2000)
-                result.tried.append(f"typed “{value[:30]}” into {item.get('label') or item.get('placeholder') or 'a field'}")
+                outcome = await fields.smart_fill(page, locator, value, ctx=ctx, hint=item)
+                result.tried.append(f"typed “{value[:30]}” into {item.get('label') or item.get('placeholder') or 'a field'}"
+                                    + (f" and {outcome.describe()}" if outcome.describe() else ""))
                 await page.wait_for_timeout(150)
                 if not await is_open(page, gate):
                     if not await _press_add(page, item, root):
