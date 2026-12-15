@@ -102,6 +102,24 @@ def _kill_tree(pid: int, *, force: bool) -> None:
     os.killpg(os.getpgid(pid), signal.SIGKILL if force else signal.SIGTERM)
 
 
+def git_identity(folder: str) -> str:
+    """The repository a folder belongs to: its git common dir (shared by all worktrees), else the origin URL."""
+    import subprocess
+
+    def git(*args: str) -> str:
+        try:
+            done = subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common:
+        return "git:" + str(Path(common).resolve())
+    remote = git("config", "--get", "remote.origin.url")
+    return f"remote:{remote}" if remote else ""
+
+
 class NotFound(LookupError):
     pass
 
@@ -349,6 +367,11 @@ class LeanQA:
             base_url = target["base_url"]
         if start_command is None:
             start_command = target["command"] if target else ""
+            if start_command and user_url and (await launcher.probe(base_url.rstrip("/"))).is_app:
+                # The app already answers at the URL given: whatever serves it, a command guessed from the files
+                # (docker compose for another checkout, say) is not how it runs, so none is kept.
+                start_command = ""
+                settings = {**(settings or {}), "running_at_connect": True}
         if not name:
             name = Path(path).name if path else (urlsplit(base_url).netloc or base_url)
         project = self.db.insert("projects", {
@@ -570,7 +593,10 @@ class LeanQA:
         project = self.project(project_id)
         options = dict(options or {})
         options.pop("secrets", None)  # never stored with the run
-        spec = projectfile.resolve(project.get("path") or "", options.pop("settings", None))
+        for_file, for_run = projectfile.split_settings(options.pop("settings", None))
+        if for_run:
+            options["project_settings"] = for_run  # this run only, over the project's own values
+        spec = projectfile.resolve(project.get("path") or "", for_file or None)
         if spec is not None:
             options["spec"] = {**spec.model_dump(), "source": spec.source}
         managed = spec is not None and spec.app is not None and bool(spec.app.start)
@@ -875,7 +901,8 @@ class LeanQA:
 
     async def _run_task(self, run_id: str, project: dict[str, Any], items: list[tuple[str, str, Scenario]],
                         options: dict[str, Any]) -> None:
-        settings = project_settings.apply_overrides(self.settings, project.get("settings") or {})
+        settings = project_settings.apply_overrides(
+            self.settings, {**(project.get("settings") or {}), **(options.get("project_settings") or {})})
         overrides = {k: options[k] for k in ("ai_mode", "headless") if options.get(k) is not None}
         if options.get("agent") and not (project.get("settings") or {}).get("agent_max_questions") and \
                 not AiRouter(settings, self.db).text_enabled:
@@ -1041,11 +1068,15 @@ class LeanQA:
             return
         if spec.unattended:
             ctx.decisions.update({k: SAFE_ANSWERS[k] for k in open_})
-            ctx.notice("undeclared", "Some decisions were not in the project file, so the safe answer was used",
-                       "Not declared: " + "; ".join(SETUP_QUESTIONS[k] for k in open_) + ". The run went on without "
-                       "them (forms not submitted, sign-in skipped, the app not started). Declare them in leanqa.yml "
-                       "(get_project_file_format), or pass approve_side_effects=true to allow the side effects the "
-                       "file leaves open (a \"no\" in the file always wins).")
+            # How to treat a sign-in screen only matters if a page asks: ask_credentials says so when one does.
+            told = [k for k in open_ if k != "signin"]
+            if told:
+                went_on = {"submit_forms": "forms not submitted", "start_app": "the app not started"}
+                ctx.notice("undeclared", "Some decisions were not in the project file, so the safe answer was used",
+                           "Not declared: " + "; ".join(SETUP_QUESTIONS[k] for k in told) + ". The run went on "
+                           f"without them ({', '.join(went_on[k] for k in told)}). Declare them in leanqa.yml "
+                           "(get_project_file_format), or pass approve_side_effects=true to allow the side effects "
+                           "the file leaves open (a \"no\" in the file always wins).")
             return
         project_id, run_id = ctx.project["id"], ctx.run_id
         detail = "Before testing, decide once whether LeanQA may: " + "; ".join(SETUP_QUESTIONS[k] for k in open_)
@@ -1618,6 +1649,11 @@ class LeanQA:
             if ctx.spec.unattended or choice == "skip" or (choice is None and ctx.spec.signin.roles):
                 ctx.log("a page asks to sign in with details the project file does not declare; continuing without "
                         "(signin.on_missing)", "warning")
+                ctx.notice("signin-skipped", "A page asked to sign in and no account is declared, so LeanQA did not "
+                           "sign in", f"{url} asks to sign in. Pages behind it are tested only when a scenario signs "
+                           "in itself (fill the form, with the password as ${NAME} and secrets={NAME: ...}) or an "
+                           "account is declared in leanqa.yml (signin.roles; signin: ask to be asked instead).",
+                           url=url)
                 return None
         if not self.hub.listening and not (ctx is not None and ctx.options.get("agent")):
             if ctx is not None:
@@ -1817,8 +1853,9 @@ class LeanQA:
         rank = {name: i for i, name in enumerate(SEVERITIES)}
         issues = self.db.query("SELECT * FROM issues WHERE run_id = ?", [run_id])
         issues.sort(key=lambda i: (rank.get(i["severity"], 9), i["created_at"]))
+        source = self.baseline_source(run["project_id"])
         baseline = {row["stable"]: row for row in self.db.query("SELECT * FROM baseline WHERE project_id = ?",
-                                                                 [run["project_id"]])}
+                                                                 [source["id"] if source else run["project_id"]])}
         visited = set(((run.get("summary") or {}).get("visited")) or [])
         current = {i["stable"] or i["fingerprint"] for i in issues}
         new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline]
@@ -1830,9 +1867,38 @@ class LeanQA:
         shown = [i for i in own if rank.get(i["severity"], 9) <= rank[minimum]]
         fixed = [b for b in baseline.values() if b["stable"] not in current
                  and (urlsplit(b["url"]).path.rstrip("/") or "/") in visited]
-        return {"baseline": len(baseline), "new": new, "shown": shown, "below": len(own) - len(shown),
+        return {"baseline": len(baseline), "baseline_from": source, "new": new, "shown": shown,
+                "below": len(own) - len(shown),
                 "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third),
                 "site": len(site)}
+
+    def git_identity(self, project: dict[str, Any]) -> str:
+        """What makes two checkouts the same app: the repository's shared git folder (every worktree of a clone has
+        the same one), else its origin remote. "" outside git. Kept in the project's settings once known."""
+        known = (project.get("settings") or {}).get("git_identity")
+        if known is not None or not project.get("path"):
+            return known or ""
+        identity = git_identity(project["path"])
+        self.db.update("projects", project["id"], {"settings": {**(project.get("settings") or {}),
+                                                                "git_identity": identity}})
+        project.setdefault("settings", {})["git_identity"] = identity
+        return identity
+
+    def baseline_source(self, project_id: str) -> dict[str, Any] | None:
+        """Another project whose baseline this one uses: a checkout (a git worktree or clone) of the same repository
+        that has a baseline while this one has none yet. None when the project has its own, or no sibling."""
+        if self.db.one("SELECT 1 AS x FROM baseline WHERE project_id = ? LIMIT 1", [project_id]):
+            return None
+        project = self.project(project_id)
+        identity = self.git_identity(project)
+        if not identity:
+            return None
+        for other in self.db.query("SELECT * FROM projects WHERE id != ? AND path != '' ORDER BY created_at DESC",
+                                   [project_id]):
+            if self.git_identity(other) == identity and \
+                    self.db.one("SELECT 1 AS x FROM baseline WHERE project_id = ? LIMIT 1", [other["id"]]):
+                return {"id": other["id"], "name": other["name"], "path": other["path"]}
+        return None
 
     def accept_baseline(self, run_id: str, issue_ids: list[str] | None = None) -> int:
         """Accept a run's issues (all, or the given ones): later runs report them as still open, not as new."""

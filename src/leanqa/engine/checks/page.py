@@ -507,6 +507,21 @@ def _attr(link: str, page_url: str) -> str:
 
 
 # --- SEO / document basics --------------------------------------------------
+SEARCH_ONLY = {"Page has no meta description", "Page has no main heading (h1)"}
+
+
+async def _private_page(page: Page, ctx: RunContext) -> bool:
+    """A sign-in screen, or a page seen signed in (by LeanQA or by the scenario): not one a search engine indexes."""
+    from ..auth import SIGNIN_PATH
+
+    if ctx.signed_in or ctx.scenario_signed_in or SIGNIN_PATH.search(urlsplit(page.url).path):
+        return True
+    try:
+        return bool(await page.locator("input[type=password]:visible").count())
+    except Exception:
+        return False
+
+
 async def audit_seo(page: Page, ctx: RunContext) -> None:
     data: dict[str, Any] = await page.evaluate(js.SEO)
     data["viewport_meta"] = data.pop("viewport")  # "viewport" in issue details means the screen size tested
@@ -527,6 +542,10 @@ async def audit_seo(page: Page, ctx: RunContext) -> None:
         findings.append(("low", "Page has no main heading (h1)", "Headings help screen readers and search engines."))
     elif data["h1"] > 1:
         findings.append(("info", f"Page has {data['h1']} h1 headings", "One main heading per page is the convention."))
+    if findings and not ctx.project_settings.get("seo_behind_signin") and await _private_page(page, ctx):
+        # Search engines never see a sign-in screen or what is behind it: snippets and headings for them are noise
+        # there. A missing title or viewport still matters to the people using the page, so those stay.
+        findings = [f for f in findings if f[1] not in SEARCH_ONLY and not f[1].endswith("h1 headings")]
     for severity, title, description in findings:
         # Missing title, description, viewport or h1 is usually the shared template: report it once, list pages.
         scope = _site(page.url)
@@ -790,9 +809,10 @@ def _not_measurable(ctx: RunContext, url: str, name: str) -> str:
     return ""
 
 
-async def _blank(page: Page) -> bool:
+async def _blank(page: Page, wait_ms: int = 1500) -> bool:
+    """The page shows nothing, after ``wait_ms`` for it to fill in (only an empty page waits)."""
     try:
-        await page.wait_for_function(f"() => !({BLANK_JS})()", timeout=1500)
+        await page.wait_for_function(f"() => !({BLANK_JS})()", timeout=wait_ms)
         return False
     except Exception:
         try:
@@ -801,6 +821,7 @@ async def _blank(page: Page) -> bool:
             return False
 
 
+MOUNT_WAIT_MS = 10_000  # how long an empty page may take to fill in before it is reported as rendering nothing
 Audit = Callable[[Page, RunContext], Awaitable[None]]
 AUDIT_FUNCS: dict[str, Audit] = {
     "a11y": audit_a11y, "perf": audit_perf, "layout": audit_layout, "images": audit_images,
@@ -833,7 +854,7 @@ async def audit_page(page: Page, ctx: RunContext, audits: list[str] | None = Non
         for name in names:
             ctx.cover(page.url, name, "skipped", f"not a web page ({content_type})")
         return
-    if await _blank(page):
+    if await _blank(page, MOUNT_WAIT_MS):  # a client-side app may mount seconds after the page loaded
         for name in names:
             ctx.cover(page.url, name, "skipped", "the page renders nothing (reported as an issue)")
         # Heading, landmark or contrast findings on an empty page are noise: report the real problem once.

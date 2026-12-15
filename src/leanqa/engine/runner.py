@@ -522,13 +522,23 @@ async def _report_pages_behind_signin(ctx: RunContext) -> None:
         ctx.behind_signin += len(sources)
 
 
+AFTER_SUBMIT = {"expect_text", "expect_visible"}  # checks that can show a refused form was the expected answer
+APP_MOUNT_S = 10.0  # how long a blank start page may take to fill in (a client-side app mounting late)
+BLANK_JS = ("() => !document.body || ((document.body.innerText || '').trim().length === 0 "
+            "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0)")
+
+
 async def preflight(ctx: RunContext, session: BrowserSession) -> None:
     """Open the start page once. If it stays blank because its scripts cannot be fetched, every scenario would
-    test an empty page and report noise, so the run stops here with the reason instead."""
+    test an empty page and report noise, so the run stops here with the reason instead. Blank is decided from the
+    page itself, after giving a client-side app time to mount: a blocked font or stylesheet never stops a run."""
+    from .network import how_to_allow, why_blocked
+
     if not ctx.base_url.startswith("http"):
         return
     page = await session.acquire_page()
     failed: dict[str, str] = {}  # origin -> reason, for scripts and stylesheets only
+    scripts: set[str] = set()  # origins whose failed request was a script
 
     def on_failed(request: Any) -> None:
         reason = request.failure or ""
@@ -536,7 +546,10 @@ async def preflight(ctx: RunContext, session: BrowserSession) -> None:
             reason = "ERR_BLOCKED_BY_CLIENT (the network guard)"
         if request.resource_type in ("script", "stylesheet") and "ERR_ABORTED" not in reason:
             parts = urlsplit(request.url)
-            failed.setdefault(f"{parts.scheme}://{parts.netloc}", f"{reason} ({request.url})")
+            origin = f"{parts.scheme}://{parts.netloc}"
+            failed.setdefault(origin, f"{reason} ({request.url})")
+            if request.resource_type == "script":
+                scripts.add(origin)
 
     page.on("requestfailed", on_failed)
     try:
@@ -547,19 +560,25 @@ async def preflight(ctx: RunContext, session: BrowserSession) -> None:
             return
         await ctx.bar(page, status="running", step="opening the app")  # the bar is there from the first page
         await settle(page, quiet_ms=2000)
-        blank = await page.evaluate(
-            "() => !document.body || ((document.body.innerText || '').trim().length === 0 "
-            "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0)"
-        )
+        deadline = time.monotonic() + APP_MOUNT_S
+        blank = await page.evaluate(BLANK_JS)
+        while blank and time.monotonic() < deadline:
+            await page.wait_for_timeout(250)
+            blank = await page.evaluate(BLANK_JS)
     finally:
         page.remove_listener("requestfailed", on_failed)
         await session.release_page(page, blank=False)  # signing in checks this same page: no reload, no flash
     blocked = {o: why for o, why in failed.items() if "BLOCKED_BY_CLIENT" in why.upper()}
-    if blank and blocked and len(blocked) == len(failed):
+    if blocked:
+        hosts = [urlsplit(o).hostname or o for o in blocked]
+        source = ctx.spec.source if ctx.spec is not None else ""
+        ctx.log(f"pre-flight: requests to {', '.join(hosts)} were blocked ({why_blocked(source)})", "warning")
+    if blank and blocked and set(blocked) & scripts and len(blocked) == len(failed):
+        hosts = [urlsplit(o).hostname or o for o in blocked if o in scripts]
         raise AppDidNotRender(
-            f"the app does not render: {ctx.base_url} stays blank because its scripts/styles come from "
-            f"{', '.join(blocked)}, which the project file's network guard blocks. Add those hosts to "
-            "network.allow (or serve the files locally) and run again."
+            f"the app does not render: {ctx.base_url} is still empty after {APP_MOUNT_S:.0f}s and its scripts come "
+            f"from {', '.join(hosts)}, which were blocked: {why_blocked(source)}. To run them, "
+            f"{how_to_allow(hosts)} (or serve the files locally), and run again."
         )
     failed = {o: why for o, why in failed.items() if o not in blocked}
     if blank and failed:
@@ -606,6 +625,9 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
     status = "cancelled" if cancelled else ("failed" if failed_for_sure or blocking else "passed")
     return {
         "status": status,
+        # Two verdicts behind the one status: the scenarios' own checks, and what the audits found (critical/high).
+        "verdicts": {"scenarios": "failed" if failed_for_sure else "passed",
+                     "audit": "failed" if blocking else "passed", "blocking": blocking},
         **({"stopped": ctx.stop_info} if cancelled and ctx.stop_info else {}),
         "scenarios": {"total": len(results), "passed": sum(r["status"] == "passed" for r in results),
                       "failed": failed - skipped, **({"skipped": skipped} if skipped else {})},
@@ -618,7 +640,10 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         "pages": len(ctx.sitemap),
         "pages_behind_signin": ctx.behind_signin,
         "actions": dict(ctx.actions),
-        "notices": [{k: v for k, v in n.items() if k != "ts"} for n in list(ctx.notices.values())[:20]],
+        # A page that asked to sign in is no gap when a scenario then signed in by itself.
+        "notices": [{k: v for k, v in n.items() if k != "ts"} for n in list(ctx.notices.values())[:20]
+                    if not (ctx.scenario_signed_in and n["code"] == "signin-skipped")],
+        "signed_in_by_scenario": ctx.scenario_signed_in,
         "needs_model": sorted({n["needs_model"] for n in ctx.notices.values() if n["needs_model"]}),
         "signed_in": ctx.signed_in,
         "roles": declared_roles(ctx),
@@ -684,6 +709,9 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.progressed(force=True)
     started = time.time()
     page = await session.acquire_page(scenario.viewport)
+    # Answers the scenario declares (expect_request) are expected from its first step on, not only from that step.
+    ctx.expected_requests = [s.value for s in scenario.steps if s.action == "expect_request"]
+    ctx.responses.clear()
     monitor = PageMonitor(page, ctx)
     if session.carried:
         # The start page is still open from the pre-flight. A scenario that checks the open page first loads it
@@ -721,6 +749,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             working_since = ctx.progress.active()  # time spent waiting for a person or the agent is left out
             crashes = len(monitor.app_errors)
             ctx.next_step = scenario.steps[number] if number < len(scenario.steps) else None
+            ctx.current_step = f"step {number} ({step.label()})"
             try:
                 note = await _execute(page, step, ctx, monitor)
                 record["status"] = "healed" if note.startswith("healed") else "passed"
@@ -746,7 +775,19 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             ctx.step_times.setdefault(step.action, []).append(round(worked, 2))
             if record["status"] != "skipped":
                 ctx.progress.step_measured(step.action, worked)
-            await monitor.flush()
+            # A form refused with 400/409/422 just before a text check: whether that was the expected answer is
+            # only known once the check ran, so the finding waits for it.
+            hold = step.action in AFTER_SUBMIT or (ctx.next_step is not None and ctx.next_step.action in AFTER_SUBMIT)
+            if ctx.password_filled and step.action != "fill" and record["status"] != "failed":
+                await _signed_in_by_scenario(page, ctx)
+            await monitor.flush(hold_validation=hold and record["status"] != "failed")
+            if monitor.held:
+                if step.action in AFTER_SUBMIT and record["status"] != "failed":
+                    dropped = await monitor.judge_held(True)
+                    record["note"] = "; ".join(filter(None, [record["note"], "expected refusal, shown by this check: "
+                                                             + ", ".join(dropped)]))
+                elif not hold or record["status"] == "failed":
+                    await monitor.judge_held(False)
             if record["status"] == "failed":
                 ctx.forget_shot(page)
                 shot = await ctx.screenshot(page, "failure")
@@ -800,9 +841,12 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 pass
         ctx.page = None
         try:
+            await monitor.judge_held(False)
             await monitor.flush()
         except Exception:
             pass
+        ctx.expected_requests = []
+        ctx.current_step = ""
         monitor.detach()
         await _refresh_session(ctx, session, page)
         await session.release_page(page)
@@ -971,6 +1015,11 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             await human.hover(page, locator, ctx, timeout=timeout)  # type: ignore[arg-type]
         case "fill":
             note = await _fill_step(page, ctx, locator, step, "" if value is None else str(value), timeout) or note
+            try:
+                if (await locator.get_attribute("type") or "").lower() == "password":  # type: ignore[union-attr]
+                    ctx.password_filled = True  # the scenario is signing in by itself: see _signed_in_by_scenario
+            except Exception:
+                pass
         case "select":
             try:
                 await locator.select_option(label=str(value), timeout=timeout)  # type: ignore[union-attr]
@@ -1016,20 +1065,40 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 body = await page.evaluate("() => document.body ? document.body.innerText : ''")
                 return text.lower() in body.lower()
             if not await _wait_until(has_text, timeout):
-                raise StepFailed(f"expected to see the text “{text}” but it is not on the page" + _before(ctx, page))
+                raise StepFailed(f"expected to see the text “{text}” but it is not on the page after waiting "
+                                 f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer)"
+                                 + await _before(ctx, page))
+        case "expect_request":
+            from .checks.monitor import request_matches
+
+            spec = dict(value)
+            def seen() -> list[dict[str, Any]]:
+                return [r for r in ctx.responses if request_matches({**spec, "status": None}, r["method"], r["url"],
+                                                                    None)]
+            async def answered() -> bool:
+                return any(request_matches(spec, r["method"], r["url"], r["status"]) for r in seen())
+            if not await _wait_until(answered, timeout):
+                what = f"{spec.get('method') or 'a'} request to {spec['path']}" + (
+                    f" answering {' or '.join(map(str, spec['status']))}" if spec.get("status") else "")
+                got = seen()
+                found = ("; it answered " + ", ".join(f"{r['method']} {r['path']} {r['status']}" for r in got[-3:])
+                         if got else "; the page made no request to that path since the scenario started")
+                raise StepFailed(f"expected a {what}{found}")
+            match = next(r for r in seen() if request_matches(spec, r["method"], r["url"], r["status"]))
+            note = f"{match['method']} {match['path']} answered {match['status']}, as expected"
         case "expect_no_text":
             text = str(value)
             await page.wait_for_timeout(300)
             body = await page.evaluate("() => document.body ? document.body.innerText : ''")
             if text.lower() in body.lower():
-                raise StepFailed(f"the text “{text}” should not be on the page, but it is" + _before(ctx, page))
+                raise StepFailed(f"the text “{text}” should not be on the page, but it is" + await _before(ctx, page))
         case "expect_url":
             expected = str(value)
             async def url_ok() -> bool:
                 return _matches(page.url, expected)
             if not await _wait_until(url_ok, timeout):
                 raise StepFailed(f"expected the address to contain “{expected}” but it is {page.url}"
-                                 + _before(ctx, page))
+                                 + await _before(ctx, page))
         case "expect_title":
             expected = str(value)
             async def title_ok() -> bool:
@@ -1048,7 +1117,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                     return True
             if not await _wait_until(gone, timeout):
                 raise StepFailed(f"expected {target.describe()} to be hidden, but it is visible"  # type: ignore[union-attr]
-                                 + _before(ctx, page))
+                                 + await _before(ctx, page))
         case "expect_value":
             actual = await locator.input_value(timeout=timeout)  # type: ignore[union-attr]
             if actual != str(value):
@@ -1062,7 +1131,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             if not await _wait_until(count_ok, timeout):
                 counts = [await c.count() for c in candidates]
                 raise StepFailed(f"expected {wanted} matching elements but found {max(counts) if counts else 0}"
-                                 + _before(ctx, page))
+                                 + await _before(ctx, page))
         case "crawl":
             options = value if isinstance(value, dict) else {}
             # The page the scenario is on, exactly (with its query: /wp-admin/admin.php?page=x), and its session.
@@ -1156,12 +1225,50 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
     return note
 
 
-def _before(ctx: RunContext, page: Page) -> str:
-    """What LeanQA did on this page before a check failed, so its own actions are never taken for an app bug."""
+PAGE_GIST_JS = """() => {
+  const h = document.querySelector('h1, h2');
+  const text = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim();
+  return {title: document.title || '', heading: h ? h.innerText.trim() : '', text: text.slice(0, 400)};
+}"""
+
+
+async def _signed_in_by_scenario(page: Page, ctx: RunContext) -> None:
+    """After a scenario typed a password, a page with no password field left means it signed in by itself."""
+    try:
+        await settle(page)
+        still = await page.locator("input[type=password]:visible").count()
+    except Exception:
+        return
+    if not still:
+        ctx.password_filled = False
+        ctx.scenario_signed_in = True
+
+
+async def _before(ctx: RunContext, page: Page) -> str:
+    """What LeanQA did on this page before a check failed, so its own actions are never taken for an app bug, and
+    what the page shows now. A dialog LeanQA left open is only named when it is still there at the failure: a
+    loader that went away on its own did not cause it."""
     done = list(dict.fromkeys(ctx.page_actions))[-5:]
-    if not done:
+    left = [a for a in done if a.startswith("left the dialog «")]
+    if left:
+        open_now = [overlays._quote(o, 60) for o in await overlays.probe(page)]
+        done = [a for a in done if a not in left or any(f"«{q}»" in a for q in open_now)]
+    note = f". Before this check LeanQA {'; '.join(done)}" if done else ""
+    return note + f". The page is now {page.url}" + await _page_gist(page)
+
+
+async def _page_gist(page: Page) -> str:
+    """The page's title, first heading and the start of its text: what it showed instead of what was expected."""
+    try:
+        gist = await page.evaluate(PAGE_GIST_JS)
+    except Exception:
         return ""
-    return f". Before this check LeanQA {'; '.join(done)}. The page is now {page.url}"
+    parts = [p for p in (gist.get("title"), gist.get("heading")) if p]
+    text = gist.get("text") or ""
+    if not text:
+        return ", and shows no text"
+    shown = text if len(text) <= 160 else text[:159].rsplit(" ", 1)[0] + "…"
+    return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + f", showing «{shown}»"
 
 
 async def _fill_step(page: Page, ctx: RunContext, locator: Any, step: Step, text: str, timeout: int) -> str:

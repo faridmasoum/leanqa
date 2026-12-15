@@ -152,6 +152,13 @@ class RunContext:
     page_actions: list[str] = field(default_factory=list)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     expected_status: dict[str, set[int]] = field(default_factory=dict)  # url key -> statuses a scenario expects
+    # expect_request steps of the running scenario: responses that match one are the expected result, not issues
+    expected_requests: list[dict[str, Any]] = field(default_factory=list)
+    # The page's answers since the scenario started (method, path, status, time), for expect_request.
+    responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
+    password_filled: bool = False  # a scenario step typed into a password field (it may be signing in itself)
+    scenario_signed_in: bool = False  # ... and the password field went away after: the scenario signed in
+    current_step: str = ""  # 'step 3 (click Save)' while a scenario step runs: the page state a finding was taken in
     expected_error: bool = False  # the step expected an error page: no crash check, no audit of it
     last_status: int | None = None  # the HTTP status of the last address a step opened
     nonces: dict[str, str] = field(default_factory=dict)  # role -> the WordPress REST nonce of its session
@@ -179,7 +186,9 @@ class RunContext:
 
     @property
     def project_settings(self) -> dict[str, Any]:
-        return self.project.get("settings") or {}
+        """The project's settings with this run's own (``settings`` on test_website / run_project) on top."""
+        own = self.options.get("project_settings")
+        return {**(self.project.get("settings") or {}), **own} if own else (self.project.get("settings") or {})
 
     @property
     def scope(self) -> dict[str, Any]:
@@ -579,6 +588,12 @@ class RunContext:
         self._shots.pop((url_key(page.url), self.viewport), None)
 
     # --- issues -----------------------------------------------------------
+    def _step_label(self) -> str:
+        """Where in the run a finding was taken: the scenario step that had just run (the page as it was then)."""
+        if not self.current_step:
+            return ""
+        return f"{self.current_step} of “{self.scenario}”" if self.scenario else self.current_step
+
     async def add_issue(
         self,
         kind: str,
@@ -617,6 +632,11 @@ class RunContext:
                 pages.append(url)
             if self.role and self.role not in known["details"].setdefault("roles", []):
                 known["details"]["roles"].append(self.role)
+            where = self._step_label()
+            seen = known["details"].setdefault("seen_after", [known["details"]["after_step"]]
+                                               if known["details"].get("after_step") else [])
+            if where and where not in seen and len(seen) < 20:
+                seen.append(where)
             return None
         origin = await self._origin(kind, page, details, elements, highlight)
         details["origin"] = origin
@@ -631,6 +651,8 @@ class RunContext:
                 await self.screenshot(page, kind, highlight) if highlight else await self.page_shot(page)
             )
         details.setdefault("viewport", self.viewport)
+        if self._step_label():
+            details.setdefault("after_step", self._step_label())
         if self.role:
             details["roles"] = [self.role]
         rule = rule or (f"{kind}:{details['rule']}" if details.get("rule") else f"{kind}:{rule_of(title)}")

@@ -135,7 +135,11 @@ async def request_step(page: Page, ctx: RunContext, spec: dict[str, Any]) -> str
     if has_template(url):
         raise StepError(f"the address {url} still holds a placeholder; it was not requested")
     if ctx.guard is not None and not ctx.same_origin(url):
-        raise StepError(f"{urlsplit(url).netloc} is outside the machine and network.block_external is on")
+        from .network import how_to_allow, why_blocked
+
+        host = urlsplit(url).hostname or urlsplit(url).netloc
+        raise StepError(f"{host} was not requested: "
+                        f"{why_blocked(ctx.spec.source if ctx.spec is not None else '')}; {how_to_allow([host])}")
     headers = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
     anonymous = str(spec.get("as") or "session") == "anonymous"
     nonce_used = ""

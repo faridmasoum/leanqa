@@ -24,6 +24,10 @@ Assertions   - expect_text: "words"          - expect_no_text: "words"      - ex
              - expect_title: "words"         - expect_visible: TARGET       - expect_hidden: TARGET
              - expect_value: {target: TARGET, value: "x"}                   - expect_count: {target: TARGET, value: 3}
              - expect_status: 403 (or [401, 403])   the status of the last page opened or request sent
+             - expect_request: {path: /login, method: POST, status: 422}   the page made that request and got that
+               answer (status may be a list; path may hold *). Declared answers are expected from the scenario's
+               first step on, so a refused form is never reported as a failed request. Without this step, a
+               400/409/422 on a form is still not reported when the next expect_text or expect_visible passes.
 HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: {title: "QA"}, as: session,
                          expect_status: 201, expect_json: {status: open}, save: {item_id: "$.id"}}
                sent with the scenario's cookies (as: session, the default) or none (as: anonymous); json or form
@@ -41,6 +45,8 @@ Smart steps  - crawl: {max_pages: 25, depth: 3}   visit every reachable page and
                clicks only that page's controls; stay_under: "/admin/settings" (a path or query prefix such as
                "/wp-admin/admin.php?page=my-plugin", or "here") keeps links and clicks inside one area.
 (no AI)      - audit: [a11y, perf, layout, images, links, seo, security, i18n, visual]   audit the current page
+               as it is now, without reloading it (open dialogs, typed values and errors included); each finding
+               names the step it was taken after
              - fuzz_forms           empty / invalid / hostile / double submissions on every form
              - keyboard_nav         tab through the page like a keyboard-only user
              - not_found            how the site answers an unknown address

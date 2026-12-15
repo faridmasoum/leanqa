@@ -204,6 +204,6 @@ async def test_the_answer_lists_only_what_is_new_and_stays_short(core, demo_url)
     second = await core.start_run(project["id"], scenarios=scenario, options={"agent": True, "settings": settings})
     await core.wait_run(second["id"], timeout=120)
     report = run_report(core, second["id"], "http://127.0.0.1:7878")
-    assert "New: 0" in report and "No new issues." in report, report
+    assert "New: 0" in report and "No new issues" in report, report  # (a FAILED run says why: known blocking issues)
     assert "tokens" in report  # the run's own AI use is reported
     assert len(report) / 4 < 300, (len(report), report)  # about 4 characters per token

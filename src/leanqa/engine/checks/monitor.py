@@ -7,7 +7,9 @@ which the runner awaits after every step.
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -41,6 +43,7 @@ class PageMonitor:
         self.page = page
         self.ctx = ctx
         self.pending: list[Finding] = []
+        self.held: list[Finding] = []  # refused form requests waiting for the next check (flush, judge_held)
         self.muted = False
         self.requests: list[tuple[str, str]] = []  # (method, url) of non-GET requests, for form checks
         self.page_errors = 0
@@ -168,8 +171,13 @@ class PageMonitor:
             self.ctx.api_ok_sections.add(_section(self.page.url))
             if "authorization" in request.headers:
                 self.ctx.api_bearer = True  # the app sends its session as a token header
+        if request.resource_type in ("document", "xhr", "fetch"):
+            self.ctx.responses.append({"method": request.method, "url": response.url, "status": status,
+                                       "path": urlsplit(response.url).path or "/", "t": time.time()})
         if status < 400 or any(noise in response.url for noise in NOISE):
             return
+        if any(request_matches(e, request.method, response.url, status) for e in self.ctx.expected_requests):
+            return  # the scenario declared this answer (expect_request): it is the expected result
         if request.resource_type == "document" and request.frame == self.page.main_frame and \
                 status in self.ctx.expected_status.get(url_key(response.url), ()):
             return  # the scenario said this page must answer with this status (goto expect_status)
@@ -270,6 +278,8 @@ class PageMonitor:
         else:
             severity, title = "low", f"Request failed ({status}): {request.method} {_short(response.url)}"
         main_document = rtype == "document" and request.frame == self.page.main_frame
+        # A form's request refused with a validation status may be what the scenario checks next (the error text).
+        validation = status in (400, 409, 422) and request.method != "GET" and rtype in ("xhr", "fetch", "document")
         fingerprint = f"network|{request.method}|{status}|{response.url.split('?')[0]}"
         if main_document and status < 500:
             fingerprint = f"link|{url_key(response.url)}"  # same finding as the broken-link check
@@ -277,7 +287,8 @@ class PageMonitor:
             "network", severity, title,
             f"{request.method} {response.url} returned HTTP {status} ({rtype}).",
             response.url if main_document else self.page.url,
-            {"resource": response.url, "status": status, "method": request.method, "resource_type": rtype},
+            {"resource": response.url, "status": status, "method": request.method, "resource_type": rtype,
+             **({"validation_answer": True} if validation else {})},
             fingerprint=fingerprint,
         ))
 
@@ -426,9 +437,27 @@ class PageMonitor:
             if flat:
                 entry["errors"] = {str(k): str(v)[:200] for k, v in list(flat.items())[:10]}
 
-    async def flush(self) -> int:
+    async def flush(self, hold_validation: bool = False) -> int:
+        """Turn the findings so far into issues. With ``hold_validation``, a refused form request (400/409/422) is
+        kept back: the check that comes next may show it was the expected answer (see judge_held)."""
         await self.settle()  # API answers still being read add their findings first
         findings, self.pending = self.pending, []
+        if hold_validation:
+            self.held += [f for f in findings if f.details.get("validation_answer")]
+            findings = [f for f in findings if not f.details.get("validation_answer")]
+        return await self._store(findings)
+
+    async def judge_held(self, expected: bool) -> list[str]:
+        """The check after a refused form request has run. Passed (``expected``): the refusal was the answer the
+        scenario wanted, so it is dropped; returns what was dropped. Otherwise the findings are stored."""
+        held, self.held = self.held, []
+        if expected:
+            return [f"{f.details.get('method')} {urlsplit(str(f.details.get('resource'))).path} answered "
+                    f"{f.details.get('status')}" for f in held]
+        await self._store(held)
+        return []
+
+    async def _store(self, findings: list[Finding]) -> int:
         added = 0
         for finding in findings:
             issue = await self.ctx.add_issue(
@@ -438,6 +467,22 @@ class PageMonitor:
             )
             added += issue is not None
         return added
+
+
+def request_matches(expected: dict[str, Any], method: str, url: str, status: int | None) -> bool:
+    """A response matches an expect_request declaration: same path (a * matches any part), the method when given,
+    and one of the statuses when given (``status`` None: any status)."""
+    path = urlsplit(url).path or "/"
+    want = str(expected.get("path") or "")
+    want_path = urlsplit(want).path if want.startswith("http") else want.split("?")[0]
+    if not (path.rstrip("/") == want_path.rstrip("/") or fnmatch.fnmatch(path, want_path)):
+        return False
+    if expected.get("method") and str(expected["method"]).upper() != method.upper():
+        return False
+    wanted = expected.get("status")
+    if status is None or wanted is None:
+        return True
+    return status in (wanted if isinstance(wanted, list) else [wanted])
 
 
 STACK_URL = re.compile(r"(https?://[^\s)\"']+?)(?::\d+){0,2}(?=[\s)\"']|$)")

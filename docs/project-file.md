@@ -118,10 +118,14 @@ database server.
 
 ## Network
 
-With `network.block_external: true` (the default for any project with a file or `settings`), the test
-browser sends nothing to a host other than the app's own and the hosts in `allow` (`*.domain.com`
-wildcards work). Blocked requests are counted by host and listed in the report; they are not reported
-as broken resources. Forms whose action points at another host are not submitted.
+With `network.block_external: true` (the default for any project with a file or `settings`, so also
+for an unattended run without a file), the test browser sends nothing to a host other than the app's
+own and the hosts in `allow` (`*.domain.com` wildcards work). Blocked requests are counted by host and
+listed in the report with how to allow them (`settings={"network": {"allow": ["fonts.bunny.net"]}}`
+on the call, or `network.allow` here); they are not reported as broken resources. A blocked font or
+stylesheet never stops a run: a page counts as empty only when it still shows nothing after 10
+seconds, and a run stops before testing only when that empty start page's scripts were blocked. Forms
+whose action points at another host are not submitted.
 
 LeanQA sees only the browser. Mail, SMS, payments and queues sent by the server are the project's job:
 point them at local drivers in `app.env` (`MAIL_MAILER=log`, `QUEUE_CONNECTION=sync`, test payment

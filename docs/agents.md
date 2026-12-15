@@ -91,7 +91,9 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 |---|---|
 | `connect(project_path?, url?, capabilities?, context?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
 | `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. |
-| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
+| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
+| `validate_scenarios(scenarios)` | Check scenarios (YAML, step names, values) without opening a browser. |
+| `get_run_summary(run_id)` | A finished run as JSON: verdicts for scenarios and audit, failed scenarios, new findings on the changed pages and elsewhere. |
 | `wait_run(run_id, wait_seconds?)` | Wait for a run without spending tokens: returns when it finishes or needs input. |
 | `get_run(run_id, wait_seconds?)` | Status and report of a run; with `wait_seconds` it waits like `wait_run`. |
 | `list_issues(run_id, severity?, kind?, limit?, new_only?, group?, min_severity?)` | Issues of a run, worst first, one line per rule (with its pages) by default. `new_only`: only issues not in the baseline. |
@@ -134,14 +136,29 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 - `url`: where the app runs, for example `http://localhost:3000`. A deeper path starts the crawl there.
 - `goal`: plain words: "everything", "forms and validation", "accessibility on mobile", "broken
   links". Empty means the full check. Recognised goals cost no AI.
-- `scenarios`: journeys as YAML text or a list of objects (format: `get_scenario_format`). Writing
-  them yourself is exact and free; a journey given only in words needs a text model.
+- `scenarios`: journeys as YAML text, one object `{name, steps}`, or a list of objects or of YAML
+  strings (format: `get_scenario_format`; check them first with `validate_scenarios`). Writing them
+  yourself is exact and free; a journey given only in words needs a text model.
+- `settings`: for this run only. Takes the `leanqa.yml` keys and the project settings
+  (`{"headless": true}`, `{"step_timeout_ms": 15000}`); only `allow_destructive` is refused, since it
+  needs the user's consent through `update_project_settings`.
+- `changed_files` (with `project_path`): the files your change touched. Their pages are tested first,
+  and new issues are split into those on those pages and the rest (the shared layout).
+- `include_json`: also return the result as one `JSON:` line, the same as `get_run_summary`.
 - `project_path`: absolute path of the source folder, so LeanQA can use the routes and existing tests
   and start the app if it is not running.
 - `wait_seconds` (default 45, max `LEANQA_AGENT_WAIT_MAX_S`, 300): how long to wait before returning. If
   the run is still going, the report's `NEXT` line says how long to `wait_run`.
 - `approve_side_effects`: `true` only if the user agreed that LeanQA may submit test data into forms
   and start the app. Otherwise the run pauses and asks.
+
+The report's first line has two verdicts behind one status: `FAILED (audit: 2 blocking issues
+(critical/high); scenarios passed)` says the journeys passed and the audit found blocking issues.
+
+When `connect` is given a URL that already answers, LeanQA keeps no start command guessed from the
+folder: it does not start or stop that app. A new checkout of a repository that already has a
+baseline (another git worktree or clone) uses that baseline until it accepts its own. The HTTP
+endpoint is stateless: it issues no `Mcp-Session-Id` and needs none.
 
 ## Recommended workflow for an agent
 

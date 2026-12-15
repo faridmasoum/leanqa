@@ -109,8 +109,17 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_value: {target: TARGET, value: "x"}` | The field contains exactly `x`. |
 | `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
 | `expect_status: 403` | The last page opened (or `request` sent) answered this status, or one of a list. |
+| `expect_request: {path: /login, method: POST, status: 422}` | The page made that request and got that answer (`status` may be a list, `path` may hold `*`, `method` is optional). Declared answers are expected from the scenario's first step, so a form refused on purpose is not reported as a failed request. |
 
-Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms).
+Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms; per project or
+per run with the `step_timeout_ms` setting). A failed `expect_text` says how long it waited, what the page
+showed instead, and names a dialog LeanQA left open only when it is still open at that moment.
+
+A form request refused with 400, 409 or 422 is not reported as a failed request when the next
+`expect_text` or `expect_visible` passes: the scenario showed that the refusal was the expected answer.
+
+An `audit` step checks the page as it is at that step, without reloading it. Each finding names the
+step it was taken after (`get_issue`), and a finding seen again lists the steps and pages.
 
 After a `goto`, LeanQA closes only consent-type popups (cookie banners, newsletter and install prompts, rating
 requests). A product tour, a confirmation or an error dialog stays open, so a scenario can check it. Every dialog

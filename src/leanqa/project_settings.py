@@ -38,6 +38,8 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
     "max_clicks": (int, 200, "most controls clicked per run", None),
     "allow_destructive": (bool, False, "also click what looks destructive (delete, pay, sign out). Needs the "
                           "user's consent", None),
+    "seo_behind_signin": (bool, False, "also report search-engine findings (meta description, h1) on sign-in "
+                          "pages and pages seen signed in", None),
     "check_external_links": (bool, False, "also check links to other sites", None),
     "check_api": (bool, True, "check the app's own API calls (errors, leaks, answers without sign-in)", None),
     "visual_threshold": (float, 0.03, "share of pixels that may change before a visual difference is reported",

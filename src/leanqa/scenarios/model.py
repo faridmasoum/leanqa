@@ -48,6 +48,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "viewport": (False, True),
     "screenshot": (False, True),
     "expect_text": (False, True),
+    "expect_request": (False, True),
     "expect_no_text": (False, True),
     "expect_url": (False, True),
     "expect_title": (False, True),
@@ -211,6 +212,7 @@ class Step(BaseModel):
 STATUS_LIST = "an HTTP status (403) or a list of them ([401, 403])"
 REQUEST_KEYS = {"method", "path", "url", "json", "form", "headers", "as", "expect_status", "expect_json", "save",
                 "nonce"}
+EXPECT_REQUEST_KEYS = {"path", "status", "method"}
 PAY_KEYS = {"card", "expiry", "cvc", "name", "postal", "email", "expect", "frame"}
 
 
@@ -265,6 +267,18 @@ def _check_value(action: str, value: Any) -> Any:
         if "save" in value and not (isinstance(value["save"], dict)
                                     and all(str(p).startswith("$") for p in value["save"].values())):
             raise ValueError('request save maps names to JSON paths: save: {id: "$.id"}')
+    elif action == "expect_request":
+        if isinstance(value, str):
+            value = {"path": value}
+        if not isinstance(value, dict) or not str(value.get("path") or "").strip():
+            raise ValueError("expect_request needs {path, status, method?}: e.g. {path: /login, status: 422}")
+        unknown = set(value) - EXPECT_REQUEST_KEYS
+        if unknown:
+            raise ValueError(f"expect_request does not know {', '.join(sorted(unknown))}; it takes path, status "
+                             "and method")
+        value = {"path": str(value["path"]).strip(),
+                 **({"status": statuses(value["status"])} if value.get("status") is not None else {}),
+                 **({"method": str(value["method"]).upper()} if value.get("method") else {})}
     elif action == "stripe_test_pay":
         value = value or {}
         if not isinstance(value, dict):

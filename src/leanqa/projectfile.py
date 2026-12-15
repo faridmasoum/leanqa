@@ -323,6 +323,38 @@ def coerce_settings(raw: Any) -> dict[str, Any]:
     return raw
 
 
+def split_settings(raw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The ``settings`` argument of a run, split into leanqa.yml keys (merged onto the file) and project-setting
+    keys such as ``headless`` (for this run only, over the project's own values). Raises ProjectFileError for a
+    key that is neither, naming both lists."""
+    from . import project_settings
+
+    data = coerce_settings(raw)
+    file_keys = set(ProjectFile.model_fields) - {"source"}
+    for_file: dict[str, Any] = {}
+    for_run: dict[str, Any] = {}
+    for key, value in data.items():
+        # `audits` is both: a mapping in leanqa.yml (audits.api_access), a list of check names as a project setting
+        if key in file_keys and not (key == "audits" and isinstance(value, list | str)):
+            for_file[key] = value
+        elif key in project_settings.PROJECT_KEYS:
+            if key in project_settings.NEEDS_CONSENT:
+                raise ProjectFileError(f"{key} needs the user's consent, so it cannot be set per run: ask the user, "
+                                       "then update_project_settings")
+            for_run[key] = value
+        else:
+            raise ProjectFileError(
+                f"{key}: unknown setting. Per run, settings takes leanqa.yml keys ({', '.join(sorted(file_keys))}; "
+                "see get_project_file_format) and project settings ("
+                + ", ".join(k for k in project_settings.PROJECT_KEYS if k not in project_settings.NEEDS_CONSENT)
+                + "; see get_settings)")
+    try:
+        for_run = project_settings.clean(for_run)
+    except project_settings.SettingError as exc:
+        raise ProjectFileError(f"settings: {exc}") from None
+    return for_file, {k: v for k, v in for_run.items() if v is not None}
+
+
 def resolve(project_path: str = "", settings: Any = None) -> ProjectFile | None:
     """The effective declaration for a run: the project's file with ``settings`` on top. ``None`` when the project
     declares nothing (runs then behave as before: interactive)."""
