@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import ConsoleMessage, Page, Request, Response
 
 from ..context import RunContext, url_key
+from ..netwatch import NetWatch
 
 NOISE = ("favicon.ico",)
 UNREACHABLE = ("ERR_CONNECTION_REFUSED", "ERR_NAME_NOT_RESOLVED", "ERR_ADDRESS_UNREACHABLE", "ERR_CONNECTION_RESET",
@@ -59,6 +60,7 @@ class PageMonitor:
         }
         for event, handler in self._handlers.items():
             page.on(event, handler)  # type: ignore[call-overload]
+        NetWatch.of(page)  # counts requests in flight from the start, so fields and forms can wait for theirs
 
     def detach(self) -> None:
         """Stop listening: the tab is reused by the next scenario, which brings its own monitor."""

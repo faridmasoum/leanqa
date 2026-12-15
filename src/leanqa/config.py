@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     nav_timeout_ms: int = 30000
     slow_mo_ms: int = 0
     page_delay_ms: int = 500  # pause between pages and form submissions, so the app is not flooded
+    # The longest one form field waits for the requests it starts (a search that suggests entries, a country that
+    # loads its states) before LeanQA chooses a suggestion or moves on.
+    field_wait_ms: int = 5000
     record_video: bool = False
     trace: bool = False  # keep a Playwright trace for failed scenarios
     # Real input: the mouse moves to what it clicks and pages scroll with the wheel, as a person would. Some

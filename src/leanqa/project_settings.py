@@ -24,6 +24,8 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
                    "keyboard cannot disturb it (pausing gives it back)", None),
     "step_timeout_ms": (int, None, "how long one step waits for an element", None),
     "nav_timeout_ms": (int, None, "how long opening a page may take", None),
+    "field_wait_ms": (int, None, "how long one form field may wait for the requests it starts (a search that "
+                      "suggests entries, a country that loads its states)", None),
     "real_input": (bool, None, "move the real mouse and scroll with the wheel like a person (off: instant clicks)",
                    None),
     "click_links": (bool, None, "open pages by clicking their link like a person (off: open every page by its "
@@ -53,7 +55,7 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
 }
 # Overrides of a global setting: applied to the run's Settings (see LeanQA._run_task).
 GLOBAL_OVERRIDES = ("ai_mode", "ai_budget_usd", "agent_max_questions", "headless", "show_bar", "step_timeout_ms",
-                    "nav_timeout_ms", "real_input", "click_links", "lock_input")
+                    "nav_timeout_ms", "real_input", "click_links", "lock_input", "field_wait_ms")
 NEEDS_CONSENT = {"allow_destructive"}
 AUDIT_NAMES = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
 

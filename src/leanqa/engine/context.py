@@ -113,6 +113,7 @@ class RunContext:
     acted: set[str] = field(default_factory=set)  # controls already clicked in this run (see engine.interact)
     actions: dict[str, int] = field(default_factory=dict)  # what clicking did: clicked, dialogs, forms, skipped...
     action: str = ""  # the click being tested; findings made meanwhile say they followed it
+    next_step: Any = None  # the scenario step after the one running (a fill leaves a suggestion to a recorded click)
     forms_allowed: bool | None = None  # asked once per run
     forms_tested: set[str] = field(default_factory=set)  # form signatures already tested in this run
     found_pages: list[str] = field(default_factory=list)  # pages a completed step led to; the crawler queues them
