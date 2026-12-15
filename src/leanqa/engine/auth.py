@@ -700,8 +700,11 @@ async def _ask(ctx: RunContext, url: str, screen: LoginScreen, missing: list[str
                 await page.evaluate(js.HIGHLIGHT_ON, selector)
             except Exception:
                 pass
-        await ctx.bar(page, **{"scenario": "Waiting for you", "status": "waiting", "index": 0, "total": 0,
-                          "step": f"Type the {waiting} in the LeanQA panel (or the terminal)."})
+        by_agent = bool(ctx.options.get("agent"))
+        await ctx.bar(page, **{"scenario": "Waiting for the coding agent" if by_agent else "Waiting for you",
+                               "status": "waiting", "index": 0, "total": 0,
+                               "step": f"Waiting for the coding agent to give the {waiting}." if by_agent
+                               else f"Type the {waiting} in the LeanQA panel (or the terminal)."})
     try:
         return await ctx.ask_credentials(url, fields, note)
     finally:

@@ -217,7 +217,9 @@ The agent's workflow:
 2. every report ends with `STATE`, `PROGRESS` (percent and time left) and `NEXT`; `wait_run` holds until
    the run finishes or needs the agent, so waiting costs no tokens (`leanqa wait RUN_ID` from a shell);
 3. LeanQA hands the agent only what it cannot do itself (a test account, a code in the database), as a
-   `REQUEST #id` answered with `answer_request`;
+   `REQUEST #id` answered with `answer_request`. A run an agent started does not interrupt you: no
+   desktop notification, no prompt popping up in the panel. Its requests stay listed there, so you can
+   still answer one yourself;
 4. `get_issue(id)` for details, fix the code and run again.
 
 **Load and stress tests over MCP.** `start_load_test(project_id, kind="stress", users=100, paths=[...])`
@@ -351,6 +353,8 @@ Everything is optional. The most useful settings (environment variables or `.env
 | `LEANQA_MAX_PARALLEL` | `2` | Runs that may use a browser at the same time. |
 | `LEANQA_REAL_INPUT` | `true` | Move the mouse and scroll with the wheel like a person (`false`: instant clicks). |
 | `LEANQA_CLICK_LINKS` | `true` | Open pages by clicking their link (`false`: open every page by its address). |
+| `LEANQA_LOCK_INPUT` | `true` | Keep the visible test window watch-only during a run (`false`: your mouse and keyboard reach it). |
+| `LEANQA_NOTIFY` | `true` | Desktop notification when a run you started waits for you (runs an agent started never notify). |
 | `LEANQA_AGENT_MAX_QUESTIONS` | `8` | Requests to the coding agent per run (20 when no model is configured). |
 
 Each project can override most of these for itself, in its Settings tab or through MCP
@@ -375,6 +379,9 @@ HTTP API: [docs/api.md](docs/api.md).
 - **Destructive forms are skipped** (delete, pay, checkout, ...) unless the project allows them.
 - **Browser prompts never block a test.** Camera and microphone (with fake devices), geolocation,
   clipboard and notifications are pre-granted inside the test browser only.
+- **The test window is watch-only during a run.** Your mouse, wheel and keyboard do not reach its tab,
+  so they cannot disturb the test; the page looks the same. Pause the run in the panel to use it; it is
+  yours again when the run ends (`LEANQA_LOCK_INPUT=false` turns this off).
 - **Local only.** The server listens on 127.0.0.1, checks the `Host` header (DNS-rebinding protection)
   and refuses state-changing requests from other websites, because it can start processes. There is
   no login: do not expose the port to a network. See [SECURITY.md](SECURITY.md).
@@ -391,10 +398,11 @@ HTTP API: [docs/api.md](docs/api.md).
 - **A testing bar in the page.** While a run uses the window, a bar along the bottom shows the
   progress, the scenario and step, and the time left, with Pause / Resume, Cancel and Hide buttons.
   The buttons only take clicks after you move the mouse over the bar, so they never catch the test's
-  own clicks. Hide it (or turn off Settings → “Show the testing bar”) to see progress only in the
-  panel. Closing the window during a run pauses the run instead of opening a new window. The coding
-  agent that started the run is told about each of these (see “Everything a person does is reported”)
-  and asked to do nothing on its own; the run waits for you.
+  own clicks. While the window is watch-only the bar says “view only” instead: pause or cancel in the
+  panel, and its buttons work again while the run is paused. Hide it (or turn off Settings → “Show the
+  testing bar”) to see progress only in the panel. Closing the window during a run pauses the run
+  instead of opening a new window. The coding agent that started the run is told about each of these
+  (see “Everything a person does is reported”) and asked to do nothing on its own; the run waits for you.
 
 ## Limitations
 
@@ -431,7 +439,8 @@ or phone number and a one-time code), it recognises the screen, signs in, and te
 On an app running on your machine it first tries the accounts and the fixed development code written
 in your seeders, config and tests. Details it still does not know are asked for while the run is going:
 the panel opens the prompt by itself with a desktop notification, the terminal prompts, or agents get
-`answer_signin`. Put them in the project's settings (or `LEANQA_SIGNIN_USER` /
+`answer_signin` (a run an agent started does not notify you: the agent answers). Put them in the
+project's settings (or `LEANQA_SIGNIN_USER` /
 `LEANQA_SIGNIN_PASSWORD`) to never be asked. Use a test account. See
 [docs/scenarios.md](docs/scenarios.md#signing-in).
 

@@ -29,7 +29,7 @@ from playwright.async_api import Browser, BrowserContext, CDPSession, Page, Play
 
 from ..config import Settings
 from ..scenarios.model import VIEWPORTS
-from . import js
+from . import inputlock, js
 
 EXTENSION_DIR = Path(__file__).resolve().parent.parent / "extension"
 
@@ -68,6 +68,11 @@ _KEEP_STORAGE = """((stores, gen) => { try {
 } catch (e) {} })"""
 
 
+def watch_only(settings: Settings) -> bool:
+    """Whether a run keeps its window watch-only: only a window a person can see and touch is locked."""
+    return settings.lock_input and (bool(settings.cdp_url) or not settings.headless)
+
+
 def extension_available() -> bool:
     return (EXTENSION_DIR / "manifest.json").is_file()
 
@@ -92,6 +97,7 @@ class BrowserSession:
     _keep_origins: set[str] = field(default_factory=set)
     window: SharedWindow | None = None  # the project's kept window, when this session runs in it
     carried: bool = False  # the tab still shows the page the previous piece of work left (release_page(blank=False))
+    lock_input: bool = False  # keep the working tab watch-only while the run uses it (engine.inputlock)
 
     # --- the working tab --------------------------------------------------
     async def acquire_page(self, viewport: str = "desktop") -> Page:
@@ -104,6 +110,8 @@ class BrowserSession:
             for extra in reusable[1:]:
                 await _close_quietly(extra)
             await self._emulate()
+        if self.lock_input:
+            await inputlock.lock(self.page)
         if not self._listening:
             self.context.on("page", self._on_new_tab)
             self._listening = True
@@ -260,6 +268,7 @@ class BrowserSession:
             await self._mark_keep()
 
     async def close(self) -> None:
+        await inputlock.unlock(self.page)  # the run is over: the window is the person's again
         try:
             self.context.remove_listener("page", self._on_new_tab)
         except Exception:
@@ -405,7 +414,8 @@ class BrowserManager:
                     window.key = key
                 session = BrowserSession(window.context, self, owns_context=False,
                                          with_extension=self._use_extension(settings), locale=locale,
-                                         timezone=timezone, window=window)
+                                         timezone=timezone, window=window,
+                                         lock_input=watch_only(settings))
                 self._sessions.add(id(session))
                 window.owner = id(session)
                 window.used_at = time.time()

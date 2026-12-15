@@ -6,6 +6,10 @@
  * aria-hidden and ignores the pointer, so it changes neither the layout, nor the accessibility tree, nor what the
  * tests click. Its buttons only take clicks after a person has moved the mouse over the bar for a moment: the test
  * moves the mouse once and clicks at once, so its clicks still go to the page underneath.
+ *
+ * While the run keeps the window watch-only (setting lock_input), the browser drops the person's mouse and keyboard
+ * in this tab, so the buttons cannot be used either: the bar then says so and points to the panel. Pausing the run
+ * (in the panel, or by the agent) gives the window back, and Resume / Cancel work here again.
  */
 (() => {
   "use strict";
@@ -58,9 +62,10 @@
     .armed button { opacity: 1; }
     .armed button:hover { background: rgba(71, 85, 105, 0.95); }
     button.danger.confirm { background: #b91c1c; border-color: #ef4444; }
-    button[hidden] { display: none; }
+    button[hidden], .controls[hidden], .hint[hidden] { display: none; }
     .hint { flex: none; color: #64748b; font-size: 10px; white-space: nowrap; }
     .armed .hint { display: none; }
+    .locked .hint { color: #cbd5e1; font-size: 11px; }
   `;
 
   let host = null;
@@ -131,7 +136,7 @@
   }
 
   function press(action, node) {
-    if (!state || !armed()) return;
+    if (!state || !armed() || (parts && parts.bar.classList.contains("locked"))) return;
     if (action === "cancel" && Date.now() > confirmUntil) {
       confirmUntil = Date.now() + CONFIRM_MS; // a second click within a few seconds cancels; no browser dialog
       node.classList.add("confirm");
@@ -251,10 +256,15 @@
     const eta = Number(state.eta_s);
     parts.eta.textContent = status !== "paused" && Number.isFinite(eta) && state.eta_s !== null && eta > 0
       ? `about ${duration(eta)} left` : "";
-    // Buttons only for a live run the server can be reached for.
-    const controls = live && !!state.api && status !== "finished";
+    // Buttons only for a live run the server can be reached for, and not while the window is watch-only (the
+    // browser drops the person's clicks then, these included).
+    const locked = !!state.locked && status !== "paused" && status !== "finished";
+    const controls = live && !!state.api && status !== "finished" && !locked;
     parts.controls.hidden = !controls;
-    parts.hint.hidden = !controls;
+    parts.hint.hidden = !controls && !locked;
+    parts.hint.textContent = locked ? "view only · pause or cancel in the LeanQA panel"
+      : "move the mouse here to use the buttons";
+    parts.bar.classList.toggle("locked", locked);
     parts.pause.hidden = status === "paused";
     parts.resume.hidden = status !== "paused";
     applyArmed();
@@ -288,6 +298,7 @@
         scenario_index: int(data.scenario_index), scenario_total: int(data.scenario_total),
         percent: data.percent === undefined || data.percent === null ? (sameRun ? state.percent : undefined) : int(data.percent),
         eta_s: data.eta_s === undefined ? null : data.eta_s, paused: text(data.paused, 40),
+        locked: data.locked === undefined ? (sameRun && !!state.locked) : data.locked === true,
         hiddenByPerson: sameRun && !!state.hiddenByPerson, at: now,
       };
       // A message with only progress keeps the scenario and step it does not repeat.

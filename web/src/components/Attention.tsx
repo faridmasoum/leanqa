@@ -1,17 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Bell, BellOff, Volume2, VolumeX } from "lucide-react";
 import { useApp } from "../context";
-import { PermissionCard, QuestionCard, SignInCard } from "./Prompts";
+import { PermissionCard, SignInCard } from "./Prompts";
 import { Dialog } from "./ui";
 
 const SOUND_KEY = "leanqa.attention.sound";
 
 /** A run is waiting for the person: the prompt opens by itself on whatever page is showing, with the cursor in its
  * first field; the tab title blinks, a short tone plays, and a browser notification appears when the panel is in a
- * background tab. Closing the dialog keeps the request under the bell. */
+ * background tab. Closing the dialog keeps the request under the bell.
+ *
+ * Requests of runs a coding agent started are not announced here: that agent gets them and answers them. They stay
+ * listed under the bell, on the run's page and on the Agents page, where a person can still answer instead. */
 export function Attention() {
-  const { signins, permissions, questions } = useApp();
+  const app = useApp();
+  const signins = useMemo(() => app.signins.filter((r) => !r.agent), [app.signins]);
+  const permissions = useMemo(() => app.permissions.filter((p) => !p.agent), [app.permissions]);
   const navigate = useNavigate();
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
   const [sound, setSound] = useState(() => localStorage.getItem(SOUND_KEY) !== "off");
@@ -22,9 +27,8 @@ export function Attention() {
 
   const signin = signins.find((r) => !dismissed.has(r.id));
   const ask = signin ? null : permissions.find((p) => !dismissed.has(p.id));
-  const question = signin || ask ? null : questions.find((q) => !dismissed.has(q.id));
-  const current = signin?.id ?? ask?.id ?? question?.id ?? null;
-  const waiting = signins.length + permissions.length + questions.length;
+  const current = signin?.id ?? ask?.id ?? null;
+  const waiting = signins.length + permissions.length;
 
   const headline = signin
     ? signin.fields.every((f) => f.kind === "otp")
@@ -32,9 +36,7 @@ export function Attention() {
       : "Sign-in details needed"
     : ask
       ? "Permission needed"
-      : question
-        ? "Answer needed"
-        : "";
+      : "";
 
   // Ask for notification permission on the first click anywhere: browsers only allow it after a gesture.
   useEffect(() => {
@@ -51,7 +53,6 @@ export function Attention() {
     const all = [
       ...signins.map((r) => ({ id: r.id, run: r.run_id, title: "LeanQA is waiting for you", body: `${r.project_name ? r.project_name + ": " : ""}type the ${r.fields.map((f) => f.label.toLowerCase()).join(" and ")}` })),
       ...permissions.map((p) => ({ id: p.id, run: p.run_id, title: "LeanQA needs your permission", body: p.detail })),
-      ...questions.map((q) => ({ id: q.id, run: q.run_id, title: "LeanQA has a question", body: q.question })),
     ];
     for (const item of all) {
       if (announced.current.has(item.id)) continue;
@@ -70,7 +71,7 @@ export function Attention() {
         }
       }
     }
-  }, [signins, permissions, questions, sound, permission, navigate]);
+  }, [signins, permissions, sound, permission, navigate]);
 
   // The tab title blinks while something waits, so the panel is found among other tabs.
   useEffect(() => {
@@ -126,7 +127,6 @@ export function Attention() {
     >
       {signin && <SignInCard key={signin.id} request={signin} focusFirst />}
       {ask && <PermissionCard key={ask.id} permission={ask} />}
-      {question && <QuestionCard key={question.id} question={question} />}
     </Dialog>
   );
 }

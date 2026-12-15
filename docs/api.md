@@ -147,9 +147,10 @@ picture changes. The socket closes when the run ends. Works headless and inside 
 ## Messages from the engine to the browser extension
 
 The page under test receives `window.postMessage({source: "leanqa", type: "hud", run, api, project, scenario,
-step, index, total, status, percent, phase, scenario_index, scenario_total, eta_s, paused, hidden})` before and after
+step, index, total, status, percent, phase, scenario_index, scenario_total, eta_s, paused, hidden, locked})` before and after
 every step, on every page a crawl opens, and when the run pauses, resumes or ends (`status`: `running | passed |
 healed | failed | skipped | waiting | paused | finished`). The companion extension draws the testing bar from it;
-`hidden` is `true` when the `show_bar` setting is off. The bar's buttons call `pause`, `resume` and `cancel` above
+`hidden` is `true` when the `show_bar` setting is off; `locked` is `true` while the window is watch-only (setting
+`lock_input`), when the browser drops the person's clicks, the bar's included, so the bar points to the panel. The bar's buttons call `pause`, `resume` and `cancel` above
 with `{by: "bar"}`, and Hide calls `POST /api/runs/{id}/hide-bar` (which sets `show_bar` to `false`), only on
 `127.0.0.1` / `localhost`.

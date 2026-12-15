@@ -486,6 +486,8 @@ function SettingsTab({ project, onChange }: { project: Project; onChange: (p: Pr
             help="Off: every page is opened by its address." />
           <TriState id="headless" label="Hide the Chrome window" value={s.headless} onChange={(v) => update("headless", v)} />
           <TriState id="show-bar" label="Show the testing bar on the site" value={s.show_bar} onChange={(v) => update("show_bar", v)} />
+          <TriState id="lock-input" label="Keep the test window watch-only during a run" value={s.lock_input} onChange={(v) => update("lock_input", v)}
+            help="Your mouse and keyboard do not reach the test's tab; pausing the run gives it back." />
           <TriState id="check-api" label="Check the app's API calls" value={s.check_api} onChange={(v) => update("check_api", v)}
             help="Errors, leaked stack traces or secrets, and data served without sign-in." />
           <div>

@@ -16,7 +16,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from ..config import Settings
 from ..db import Database, new_id
-from . import js
+from . import inputlock, js
 from .progress import Progress
 
 if TYPE_CHECKING:
@@ -312,6 +312,7 @@ class RunContext:
                                  + ("; the window opens again on resume" if closed else ""))
             if self.on_pause is not None:
                 self.on_pause(self.paused)
+            inputlock.hold(self._session_page(), True)  # paused: the person may use the test window
             self._bar_soon(status="paused")
         return self.paused
 
@@ -333,6 +334,7 @@ class RunContext:
             "percent": snap["percent"], "phase": snap["phase"], "scenario_index": snap["scenario_index"],
             "scenario_total": snap["scenario_total"], "eta_s": snap["eta_s"],
             "paused": (self.paused or {}).get("by", ""), "hidden": not self.settings.show_bar,
+            "locked": inputlock.is_locked(page),
             **self.redact(self.bar_state),
         }
         try:
@@ -358,6 +360,9 @@ class RunContext:
         except Exception:
             pass
 
+    def _session_page(self) -> Page | None:
+        return self.session.page if self.session is not None else self.page
+
     def _bar_soon(self, **update: Any) -> None:
         """From synchronous code (pause, resume): update the bar without waiting for it."""
         try:
@@ -377,6 +382,7 @@ class RunContext:
             self.user_action("resumed", by, f"after {held:.0f}s on hold", "the run continues where it stopped")
         if self.on_pause is not None:
             self.on_pause(None)
+        inputlock.hold(self._session_page(), False)  # watch-only again
         self._bar_soon(status="running")
         return True
 

@@ -88,3 +88,35 @@ async def test_hidden_bar_is_not_in_the_page_and_stays_hidden_for_the_run():
             assert state["run"] == "" and state["api"] == ""
         finally:
             await browser.close()
+
+
+async def _person_clicks_along_the_bar(page) -> int:
+    for x in range(600, 1000, 40):
+        await page.mouse.move(x, 588)
+        await page.wait_for_timeout(30)
+    for x in range(700, 995, 6):
+        await page.mouse.move(x, 588)
+        await page.mouse.down()
+        await page.mouse.up()
+        if await page.evaluate("window.controls.length"):
+            break
+    return await page.evaluate("window.controls.length")
+
+
+async def test_a_watch_only_window_s_bar_offers_no_buttons_until_the_run_pauses():
+    async with async_playwright() as pw:
+        browser, page = await _page(pw)
+        try:
+            state = await page.evaluate("""() => LeanQAHud.update({run: 'abc123def456', api: 'http://127.0.0.1:7878',
+                scenario: 'Checkout', status: 'running', percent: 10, locked: true})""")
+            assert state["locked"] is True
+            # A message with progress only keeps the lock.
+            assert (await page.evaluate("() => LeanQAHud.update({run: 'abc123def456', percent: 20})"))["locked"]
+            assert await _person_clicks_along_the_bar(page) == 0
+            # Paused: the window is the person's again and Resume works.
+            await page.evaluate("""() => LeanQAHud.update({run: 'abc123def456', api: 'http://127.0.0.1:7878',
+                scenario: 'Checkout', status: 'paused', paused: 'user:panel', percent: 20, locked: false})""")
+            assert await _person_clicks_along_the_bar(page) == 1
+            assert (await page.evaluate("window.controls"))[0]["action"] == "resume"
+        finally:
+            await browser.close()

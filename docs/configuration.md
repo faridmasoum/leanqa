@@ -24,7 +24,7 @@ Command-line options (`--port`, `--ai`, `--headed`, ...) apply to that command o
 | `LEANQA_ALLOWED_HOSTS` | (empty) | Extra host names allowed to reach the server, comma separated (for example a name you gave the machine on your LAN). `*` allows any host. |
 | `LEANQA_PROJECTS_ROOT` | (none) | Restricts the panel's folder picker to this folder (set to `/projects` in Docker). |
 | `LEANQA_OPEN_BROWSER` | `true` | Open the panel in your browser when `leanqa up` starts. |
-| `LEANQA_NOTIFY` | `true` | Show a desktop notification (macOS, Linux, Windows) when a run waits for you: sign-in details, a permission, a question. The panel also opens the prompt by itself, puts the cursor in it, blinks its tab title and plays a short tone (switch off in the prompt). |
+| `LEANQA_NOTIFY` | `true` | Show a desktop notification (macOS, Linux, Windows) when a run waits for you: sign-in details, a permission, a question. The panel also opens the prompt by itself, puts the cursor in it, blinks its tab title and plays a short tone (switch off in the prompt). Runs a coding agent started stay quiet: their requests go to that agent, and the panel only lists them (under the bell and on the run's page), where you can still answer instead. |
 
 ### Browser
 
@@ -33,6 +33,7 @@ Command-line options (`--port`, `--ai`, `--headed`, ...) apply to that command o
 | `LEANQA_HEADLESS` | `false` | **panel.** `true` hides the browser window. The panel's live view works either way. `leanqa run` is headless unless you pass `--headed`. |
 | `LEANQA_EXTENSION` | `true` | **panel.** Load the companion extension (testing bar + recorder) into the test browser. |
 | `LEANQA_SHOW_BAR` | `true` | **panel.** The testing bar in the tested page (progress, Pause / Cancel / Hide). `false`: progress only in the panel. |
+| `LEANQA_LOCK_INPUT` | `true` | **panel.** Keep the visible test window watch-only during a run: your mouse, wheel and keyboard do not reach its tab, so they cannot disturb the test (the page looks the same). Pausing the run gives the window back until it resumes; it is yours again when the run ends. While locked, the testing bar's buttons cannot be clicked either: pause or cancel in the panel. |
 | `LEANQA_MAX_PARALLEL` | `2` | **panel.** How many runs may use a browser at the same time. More runs wait in the queue. |
 | `LEANQA_STEP_TIMEOUT_MS` | `8000` | **panel.** How long a step waits for an element or an assertion. |
 | `LEANQA_NAV_TIMEOUT_MS` | `30000` | How long a page load may take. |
@@ -97,7 +98,7 @@ Each project has its own settings, edited in the panel (project page) or with
 | `real_input` | (global) | Move the mouse and scroll with the wheel like a person. Off: instant clicks and script scrolling. |
 | `click_links` | (global) | Open pages by clicking their link. Off: open every page by its address. |
 | `ai_mode`, `ai_budget_usd`, `agent_max_questions` | (global) | AI use for this project only. |
-| `headless`, `show_bar`, `step_timeout_ms`, `nav_timeout_ms` | (global) | Browser behaviour for this project only. |
+| `headless`, `show_bar`, `lock_input`, `step_timeout_ms`, `nav_timeout_ms` | (global) | Browser behaviour for this project only. |
 
 Values are checked when saved: an unknown key or a wrong value is refused with the allowed values.
 Coding agents read and change them with `get_settings` and `update_project_settings` (MCP); other
