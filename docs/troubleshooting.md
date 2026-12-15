@@ -123,9 +123,20 @@ to LeanQA; this is refused on purpose.
 Use `http://host.docker.internal:PORT`, keep the `extra_hosts` line of `docker-compose.yml`, and make
 the app listen on `0.0.0.0` rather than `127.0.0.1`. Details: [docker.md](docker.md).
 
-## "LeanQA was stopped during this run"
+## A run is "interrupted"
 
-LeanQA was closed while a run was active. Runs do not survive a restart; start the run again.
+The LeanQA server stopped while the run was active (closed, killed, restarted), or the browser could not be started
+(tried twice). The finished scenarios are kept and the report lists the remaining ones; `resume_run(run_id)` (MCP),
+`POST /api/runs/{id}/resume` or the Resume button in the panel runs only those, in the same run. The server writes
+each start and stop to `server.log` in LeanQA's data folder, including a line when the previous server was killed
+or crashed.
+
+## "LeanQA is already running for this data folder"
+
+Only one server runs per data folder, because two servers on one database would both write to the same runs. A
+second `leanqa up` names the process that holds it (pid, port, start time) and exits. Stop that one, or give the
+second server its own `LEANQA_HOME`. "Port N is already in use" means another program listens there: `lsof -i :N`
+names it.
 
 ## "Signing in looked successful, but the app still treats the browser as signed out"
 

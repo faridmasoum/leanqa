@@ -59,7 +59,7 @@ later run, so it is never asked again.
 Every report (`test_website`, `run_project`, `wait_run`, `get_run`) carries:
 
 ```text
-STATE: running | needs_agent | needs_user | paused | done
+STATE: running | needs_agent | needs_user | paused | interrupted | done
 PROGRESS: 42% (scenario 3/7 “Checkout”, step 5/12), 2 issues so far, about 80s left, 35s elapsed
 NEXT: wait_run('3fa9c1', wait_seconds=90)
 ```
@@ -70,7 +70,11 @@ NEXT: wait_run('3fa9c1', wait_seconds=90)
 | `needs_agent` | waiting_agent | answer each `REQUEST #id`, then `wait_run` |
 | `needs_user` | waiting_permission, waiting_signin | ask the user, relay with `answer_permission` / `answer_signin` |
 | `paused` | paused | nothing: a person paused it (test bar, panel, closed window) and resumes it. Reported once, with `PAUSED BY` and where the run stopped; later `wait_run` calls hold quietly. `resume_run` / `cancel_run` only on the user's word |
-| `done` | passed, failed, cancelled, error | read issues, fix, run again. A run a person cancelled says `CANCELLED BY` and how far it got |
+| `interrupted` | interrupted | the run stopped from the inside (the server stopped or restarted, the browser did not start). `Reason:` says why, the report lists the finished and the remaining scenarios; `resume_run(run_id)` runs only the remaining ones in the same run |
+| `done` | passed, failed, cancelled | read issues, fix, run again. A run a person cancelled says `CANCELLED BY` and how far it got |
+
+A run ends with one outcome word, the same in every report, export and exit code: `passed | failed |
+interrupted | cancelled`. Older runs stored as `error` are shown as `interrupted`.
 
 `PROGRESS` is computed in Python (`src/leanqa/engine/progress.py`):
 
@@ -79,8 +83,9 @@ NEXT: wait_run('3fa9c1', wait_seconds=90)
 - Starting the app and signing in take the first 5%. The percentage only goes up, and reaches 100 only
   when the run is over.
 - The time left comes from how long the same scenarios took in the project's runs of the last 30 days,
-  otherwise from the pace of the current run. Before anything can be measured it is left out rather
-  than guessed.
+  scaled by how this run's finished scenarios compare with their earlier times (a slower site or machine
+  makes every remaining estimate longer). Scenarios without history use the measured time of each kind
+  of step in this run. Before anything can be measured it is left out rather than guessed.
 - Time spent waiting for the agent or the user is not counted.
 
 ## Step 3: waiting without tokens
@@ -101,6 +106,7 @@ until the run finishes or needs input, prints the report, and exits with:
 | 2 | the run waits for the agent or the user: read the report |
 | 3 | `--timeout` passed (default 3600 seconds) |
 | 4 | the server is not reachable, or the run does not exist |
+| 5 | the run was interrupted (the server stopped, the browser did not start): `resume_run` finishes it |
 
 Progress lines go to stderr while it waits (`--quiet` turns them off); the report goes to stdout.
 

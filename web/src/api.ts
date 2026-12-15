@@ -7,7 +7,7 @@ export type IssueKind =
 export type IssueStatus = "open" | "ignored" | "fixed";
 export type RunStatus =
   | "queued" | "starting" | "running" | "waiting_permission" | "waiting_agent" | "waiting_signin" | "paused"
-  | "passed" | "failed" | "cancelled" | "error";
+  | "passed" | "failed" | "cancelled" | "interrupted";
 export type StepStatus = "running" | "passed" | "healed" | "failed" | "skipped";
 export type ScenarioSource = "project-test" | "smart" | "ai" | "agent" | "manual";
 
@@ -230,6 +230,16 @@ export interface Issue {
   fingerprint: string;
   status: IssueStatus;
   created_at: number;
+  /** own: the project under test; third_party: other plugins, the theme, trackers; site: the site as a whole. */
+  origin?: IssueOrigin;
+  third_party?: boolean;
+}
+
+export type IssueOrigin = "own" | "third_party" | "site";
+
+export function issueOrigin(issue: Issue): IssueOrigin {
+  const value = issue.origin ?? (issue.details?.origin as IssueOrigin | undefined);
+  return value === "third_party" || value === "site" ? value : "own";
 }
 
 export interface Permission {

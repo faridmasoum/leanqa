@@ -5,7 +5,7 @@ import {
   MinusCircle, Pause, Play, Sparkles, Square, Trash2, TriangleAlert, Wand2, XCircle,
 } from "lucide-react";
 import {
-  api, artifactUrl, errorMessage, isActive, SEVERITIES, type Issue, type LiveEvent, type Notice, type Permission, type Question, type SignInRequest,
+  api, artifactUrl, errorMessage, isActive, issueOrigin, SEVERITIES, type Issue, type IssueOrigin, type LiveEvent, type Notice, type Permission, type Question, type SignInRequest,
   type Result, type RunDetail, type RunProgress, type StepStatus,
 } from "../api";
 import { IssueDrawer, IssueRow, sortIssues } from "../components/Issues";
@@ -33,7 +33,10 @@ type ScenarioView = {
 };
 
 const eventKey = (e: LiveEvent) => `${e.type}|${e.ts}`;
-const TERMINAL_SCENARIO = ["passed", "failed", "error", "skipped", "cancelled", "healed"];
+const ORIGINS: [IssueOrigin | "all", string][] = [
+  ["own", "The project's"], ["third_party", "Third-party"], ["site", "Site"], ["all", "All"],
+];
+const TERMINAL_SCENARIO = ["passed", "failed", "interrupted", "skipped", "cancelled", "healed"];
 
 function deriveScenarios(planned: string[], events: LiveEvent[], results: Result[]): ScenarioView[] {
   const list: ScenarioView[] = planned.map((name, i) => ({ key: `p${i}`, name, index: i + 1, source: "", status: "pending", steps: [] }));
@@ -87,7 +90,7 @@ function StepIcon({ status }: { status: string }) {
     case "running": return <Loader2 className={cx(cls, "animate-spin text-sky-600 dark:text-sky-400")} aria-label="running" />;
     case "passed": return <CheckCircle2 className={cx(cls, "text-emerald-600 dark:text-emerald-400")} aria-label="passed" />;
     case "healed": return <Wand2 className={cx(cls, "text-violet-600 dark:text-violet-400")} aria-label="healed" />;
-    case "failed": case "error": return <XCircle className={cx(cls, "text-red-600 dark:text-red-400")} aria-label={status} />;
+    case "failed": case "interrupted": return <XCircle className={cx(cls, "text-red-600 dark:text-red-400")} aria-label={status} />;
     case "skipped": case "cancelled": return <MinusCircle className={cx(cls, "text-gray-400")} aria-label={status} />;
     case "pending": return <CircleDashed className={cx(cls, "text-gray-400")} aria-label="waiting" />;
     default: return <Circle className={cx(cls, "text-gray-400")} aria-label={status} />;
@@ -95,7 +98,7 @@ function StepIcon({ status }: { status: string }) {
 }
 
 const SCENARIO_STATUS_TEXT: Record<string, string> = {
-  pending: "waiting", running: "running", passed: "passed", failed: "failed", healed: "healed", skipped: "skipped", error: "error", cancelled: "cancelled",
+  pending: "waiting", running: "running", passed: "passed", failed: "failed", healed: "healed", skipped: "skipped", interrupted: "interrupted", cancelled: "cancelled",
 };
 
 function ScenarioCard({ scenario, open, onToggle, runOver }: { scenario: ScenarioView; open: boolean; onToggle: () => void; runOver: boolean }) {
@@ -297,6 +300,8 @@ export default function RunViewPage() {
   const [signins, setSignins] = useState<SignInRequest[]>([]);
   const [newIssueIds, setNewIssueIds] = useState<Set<string>>(new Set());
   const [selectedIssue, setSelectedIssue] = useState<Issue | null>(null);
+  const [originFilter, setOriginFilter] = useState<IssueOrigin | "all">("own");
+  const shownIssues = originFilter === "all" ? issues : issues.filter((i) => issueOrigin(i) === originFilter);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [liveProgress, setLiveProgress] = useState<RunProgress | null>(null);
@@ -508,6 +513,12 @@ export default function RunViewPage() {
               </>
             ) : (
               <>
+                {run.status === "interrupted" && (
+                  <button type="button" className="btn-primary btn-sm" onClick={() => resume.run()} disabled={resume.pending}
+                    title="Run only the scenarios that did not finish, in this run">
+                    {resume.pending ? <Spinner /> : <Play className="h-4 w-4" aria-hidden="true" />} Resume
+                  </button>
+                )}
                 <span className="text-xs text-muted">Report:</span>
                 {(["html", "xml", "json"] as const).map((fmt) => (
                   <a key={fmt} className="btn-secondary btn-sm" href={api.reportUrl(run.id, fmt)} download={fmt !== "html" ? `leanqa-${run.id}.${fmt}` : undefined} target={fmt === "html" ? "_blank" : undefined} rel="noreferrer">
@@ -531,7 +542,7 @@ export default function RunViewPage() {
             aria-valuenow={Math.round(progress * 100)}
           >
             <div
-              className={cx("h-full rounded-full transition-all", run.status === "failed" || run.status === "error" ? "bg-red-500" : run.status === "passed" ? "bg-emerald-500" : paused ? "bg-amber-500" : "bg-sky-500")}
+              className={cx("h-full rounded-full transition-all", run.status === "failed" ? "bg-red-500" : run.status === "interrupted" ? "bg-amber-500" : run.status === "passed" ? "bg-emerald-500" : paused ? "bg-amber-500" : "bg-sky-500")}
               style={{ width: `${Math.max(2, progress * 100)}%` }}
             />
           </div>
@@ -621,14 +632,28 @@ export default function RunViewPage() {
         <div className={cx("space-y-4", isLoad ? "lg:col-span-5 lg:grid lg:grid-cols-2 lg:gap-4 lg:space-y-0" : "lg:col-span-2")}>
           <section className="card" aria-labelledby="iss-h">
             <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
-              <h2 id="iss-h" className="text-sm font-semibold">Issues <span className="font-normal text-muted">({issues.length})</span></h2>
+              <h2 id="iss-h" className="text-sm font-semibold">Issues <span className="font-normal text-muted">({shownIssues.length})</span></h2>
               {issues.length > 0 && <Link to={`/issues?run_id=${run.id}`} className="kbd-link text-xs">Open in Issues</Link>}
             </div>
-            {issues.length === 0 ? (
-              <p className="p-4 text-sm text-faint">{active ? "None so far. Issues appear here the moment they are found." : "No issues were found in this run."}</p>
+            {issues.some((i) => issueOrigin(i) !== "own") && (
+              <div className="flex flex-wrap gap-1 border-b border-line px-4 py-2" role="group" aria-label="Whose issues">
+                {ORIGINS.map(([value, label]) => {
+                  const count = value === "all" ? issues.length : issues.filter((i) => issueOrigin(i) === value).length;
+                  return (
+                    <button key={value} type="button" aria-pressed={originFilter === value}
+                      className={cx("btn-sm", originFilter === value ? "btn-secondary" : "btn-ghost")}
+                      onClick={() => setOriginFilter(value)}>
+                      {label} <span className="tabular-nums text-muted">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {shownIssues.length === 0 ? (
+              <p className="p-4 text-sm text-faint">{active ? "None so far. Issues appear here the moment they are found." : issues.length ? "None of the project's own: the rest are under the other tabs." : "No issues were found in this run."}</p>
             ) : (
               <ul className="max-h-[32rem] divide-y divide-line overflow-y-auto" aria-live="polite" data-testid="run-issues">
-                {issues.map((i) => <IssueRow key={i.id} issue={i} onOpen={setSelectedIssue} isNew={active && newIssueIds.has(i.id)} />)}
+                {shownIssues.map((i) => <IssueRow key={i.id} issue={i} onOpen={setSelectedIssue} isNew={active && newIssueIds.has(i.id)} />)}
               </ul>
             )}
           </section>

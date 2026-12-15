@@ -342,6 +342,9 @@ async def report_stuck(page: Page, ctx: RunContext, outcome: Unlock, where: str,
     if why:
         ctx.log(f"in {where}, «{label}» stays disabled, and the page says why ({why[:100]}); not reported")
         return
+    if gate.get("selector") and await opens_when_changed(page, gate):
+        ctx.log(f"in {where}, «{label}» becomes usable once a field is changed by typing; not reported")
+        return
     tried = "\n".join(f"- {t}" for t in outcome.tried[:20]) or "- nothing in the box could be acted on"
     await ctx.add_issue(
         "interaction", "medium", f"«{label[:80]}» never becomes usable",
@@ -353,4 +356,62 @@ async def report_stuck(page: Page, ctx: RunContext, outcome: Unlock, where: str,
     )
 
 
-__all__ = ["Unlock", "gates", "is_open", "satisfy", "report_stuck"]
+DIRTY_FIELDS = r"""
+(sel) => {
+  const gate = document.querySelector(sel);
+  if (!gate) return [];
+  const box = gate.closest('form') || gate.closest('[role=dialog], dialog, section, .wrap, main') || document.body;
+  const out = [];
+  let n = 0;
+  for (const el of box.querySelectorAll('input, textarea, select')) {
+    if (out.length >= 4) break;
+    if (el.disabled || el.readOnly || !window.__leanqa.visible(el)) continue;
+    const type = (el.getAttribute('type') || el.tagName).toLowerCase();
+    if (['hidden', 'submit', 'button', 'file', 'password', 'image', 'reset'].includes(type)) continue;
+    const kind = el.tagName === 'SELECT' ? 'select' : (type === 'checkbox' || type === 'radio') ? 'toggle' : 'text';
+    if (kind === 'select' && el.options.length < 2) continue;
+    el.setAttribute('data-leanqa-dirty', String(n));
+    out.push({ selector: `[data-leanqa-dirty="${n++}"]`, kind, value: el.value, checked: !!el.checked });
+  }
+  return out;
+}
+"""
+
+
+async def opens_when_changed(page: Page, gate: dict[str, Any]) -> bool:
+    """A "Save changes" button that waits for a change: change one field like a person (keys, a click, another
+    option), see whether the button becomes usable, then put the field back. True when it did."""
+    try:
+        fields = await page.evaluate(DIRTY_FIELDS, gate["selector"])
+    except Exception:
+        return False
+    for item in fields:
+        locator = page.locator(item["selector"]).first
+        try:
+            if item["kind"] == "text":
+                await locator.click(timeout=2000)
+                await page.keyboard.press("End")
+                await page.keyboard.type("1")
+                opened = await is_open(page, gate)
+                await page.keyboard.press("Backspace")
+            elif item["kind"] == "toggle":
+                await locator.click(timeout=2000)
+                opened = await is_open(page, gate)
+                if not item["checked"] or await locator.get_attribute("type") != "radio":
+                    await locator.click(timeout=2000)
+            else:
+                options = await locator.evaluate("(el) => Array.from(el.options).map((o) => o.value)")
+                other = next((o for o in options if o != item["value"]), None)
+                if other is None:
+                    continue
+                await locator.select_option(other, timeout=2000)
+                opened = await is_open(page, gate)
+                await locator.select_option(item["value"], timeout=2000)
+        except Exception:
+            continue
+        if opened:
+            return True
+    return False
+
+
+__all__ = ["Unlock", "gates", "is_open", "satisfy", "report_stuck", "opens_when_changed"]

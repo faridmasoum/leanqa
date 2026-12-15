@@ -82,7 +82,7 @@ async def test_run_stops_when_the_asset_server_is_down(core):
     for url in serve({"/": ("text/html", page)}):
         project = await core.create_project(base_url=url)
         detail = await run(core, project["id"], "name: Explore\nsteps:\n  - crawl: {max_pages: 3}\n")
-    assert detail["status"] == "error"
+    assert detail["status"] == "interrupted"
     assert dead in detail["error"] and "npm run dev" in detail["error"]
     assert detail["issues"] == []
 
@@ -94,7 +94,7 @@ async def test_browser_preflight_catches_scripts_added_at_runtime(core):
     for url in serve({"/": ("text/html", page)}):
         project = await core.create_project(base_url=url)
         detail = await run(core, project["id"], "name: Explore\nsteps:\n  - crawl: {max_pages: 3}\n")
-    assert detail["status"] == "error"
+    assert detail["status"] == "interrupted"
     assert "does not render" in detail["error"] and dead in detail["error"]
 
 
@@ -140,11 +140,11 @@ async def test_command_for_the_asset_server_is_found_when_the_stored_analysis_is
                 asked = event["permission"]["detail"]
                 core.answer_permission(event["permission"]["id"], allow=False)
                 break
-            if event["type"] == "run.status" and event["run_id"] == started["id"] and event["status"] == "error":
+            if event["type"] == "run.status" and event["run_id"] == started["id"] and event["status"] == "interrupted":
                 break
         await core.wait_run(started["id"], timeout=60)
         detail = core.run_detail(started["id"])
     assert "npm run dev" in asked
-    assert detail["status"] == "error" and "permission to run `npm run dev` was denied" in detail["error"]
+    assert detail["status"] == "interrupted" and "permission to run `npm run dev` was denied" in detail["error"]
     stored = core.project(project["id"])["analysis"]["runtime"]["asset_servers"]
     assert any(s.get("command") == "npm run dev" for s in stored)

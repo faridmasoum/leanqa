@@ -6,8 +6,16 @@ role names an account declared in the project file (signin.roles, see get_projec
 signed in as that role. Without a role it runs signed out (and crawls run once more for every declared role).
 Each step is a single-key mapping. TARGET is {role, name} | {label} | {placeholder} | {text} | {testid} |
 {css} | {xpath} (prefer role/label/text; they survive redesigns). Paths are relative to the project URL.
+A TARGET may add frame: "part of the frame's address or name" (e.g. {label: Card number, frame: js.stripe.com})
+to look only inside that iframe; without it, a field not found on the page is looked for in every iframe.
 
 Navigation   - goto: /path          - back / forward / reload        - viewport: mobile
+             - goto: {path: /wp-admin/options.php, expect_status: 403}   (or [401, 403]): the page must answer
+               that status; the 4xx is then the expected result, not an error, and the page is not audited
+             goto keeps the query string and #hash exactly. After it, only consent-type popups are closed (cookie
+             banners, newsletter, install prompts); a product tour, confirm or error dialog stays open so the
+             scenario can check it. Every dialog LeanQA closed is in the step's note and in a failed check's
+             message ("Before this check LeanQA ...").
 Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - check: TARGET   - uncheck: TARGET
              - fill: {target: TARGET, value: "text"}     - select: {target: TARGET, value: "Option"}
              - upload: {target: TARGET, value: path/to/file}                - press: Enter
@@ -15,6 +23,18 @@ Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - che
 Assertions   - expect_text: "words"          - expect_no_text: "words"      - expect_url: /part (or re:REGEX)
              - expect_title: "words"         - expect_visible: TARGET       - expect_hidden: TARGET
              - expect_value: {target: TARGET, value: "x"}                   - expect_count: {target: TARGET, value: 3}
+             - expect_status: 403 (or [401, 403])   the status of the last page opened or request sent
+HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: {title: "QA"}, as: session,
+                         expect_status: 201, expect_json: {status: open}, save: {item_id: "$.id"}}
+               sent with the scenario's cookies (as: session, the default) or none (as: anonymous); json or form
+               body, headers. expect_json: every key given must match (a subset). save stores values by JSON path
+               ($.a.b[0]) as scenario variables, used later as ${item_id} in paths, values and targets. On
+               /wp-json/ the WordPress nonce (X-WP-Nonce) is added for the signed-in role (nonce: false sends none).
+Payments     - stripe_test_pay: {card: "4242424242424242", expiry: "12/34", cvc: "123", name: QA, postal: "10001",
+                                 expect: success}   fills Stripe card fields inside their iframes and pays.
+               Only Stripe test cards, and only on a page that shows test mode (cs_test_ in the address or a
+               "Sandbox"/"Test mode" badge): anything else is refused before a digit is typed. A decline ("Your card
+               was declined") is reported as the result; expect: declined (card 4000000000000002) passes on it.
 Smart steps  - crawl: {max_pages: 25, depth: 3}   visit every reachable page and audit each one
              - crawl: {interact: true}           ...and click its buttons, tabs, menus and dialogs one by one
                A crawl starts at the page the scenario is on (with its query) and keeps the session. max_pages: 1
@@ -35,6 +55,10 @@ Every page a scenario visits is audited automatically (console errors, failed re
 layout, images, links, SEO, security headers, text/encoding), so scenarios only need to describe the flow.
 A step fails, even when its own check passed, if the app's own code throws an uncaught exception meanwhile, or if
 a page it opens is left with an empty main area. (Crawls and other smart steps report such errors as issues.)
+
+Imported tests (Playwright, Cypress): a leading ${base}, ${baseUrl}, ${BASE_URL} or ${process.env.BASE_URL}
+becomes a relative path; any other template (${id}, {{ url }}) rejects the test, and list_scenarios says why. An
+address that still holds ${, {{ or %7B is never opened.
 
 Secrets: never write a password into a scenario: it is stored with it. Write ${NAME}, e.g.
   - fill: {target: {label: Password}, value: "${QA_ADMIN_PASSWORD}"}

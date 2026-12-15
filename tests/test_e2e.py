@@ -122,7 +122,7 @@ async def test_starts_the_app_only_after_permission(core, tmp_path):
             core.answer_permission(event["permission"]["id"], allow=False)
             break
     detail = await core.wait_run(started["id"], timeout=30)
-    assert detail["status"] == "error" and "permission" in detail["error"]
+    assert detail["status"] == "interrupted" and "permission" in detail["error"]
     assert not await core.reachable(project["base_url"])
 
     # allowed and remembered: the app is started, tested, and stopped again
@@ -167,7 +167,7 @@ async def test_a_start_command_that_dies_says_why(core, tmp_path):
             core.answer_permission(event["permission"]["id"], allow=True)
             break
     detail = await core.wait_run(started["id"], timeout=30)
-    assert detail["status"] == "error"
+    assert detail["status"] == "interrupted"
     assert "exited with code 1" in detail["error"] and "Error: boom" in detail["error"], detail["error"]
     logs = "\n".join(row["data"] for row in core.db.query("SELECT data FROM events WHERE run_id = ?", [started["id"]]))
     assert "env 1 1" in logs  # CI stays set, and the Laravel plugin's CI check is bypassed

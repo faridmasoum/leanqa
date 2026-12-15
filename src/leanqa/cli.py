@@ -36,19 +36,35 @@ def up(
     import uvicorn
 
     from .server.app import create_app
+    from .serverlock import ServerLock, ServerRunning, port_free
 
     settings = get_settings()
     if host:
         settings.host = host
     if port:
         settings.port = port
+    lock = ServerLock(settings.home)
+    try:
+        lock.acquire(port=settings.port, host=settings.host)
+    except ServerRunning as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1) from None
+    if not port_free(settings.host, settings.port):
+        lock.release("not started: port in use")
+        console.print(f"[red]Port {settings.port} is already in use by another program (perhaps a LeanQA with "
+                      f"another data folder). Choose another with --port, or find it with "
+                      f"`lsof -i :{settings.port}`.[/]")
+        raise typer.Exit(1)
     shown_host = "localhost" if settings.host in ("0.0.0.0", "::") else settings.host
     url = f"http://{shown_host}:{settings.port}"
     console.print(f"[bold green]LeanQA {__version__}[/]  panel: [link={url}]{url}[/link]   MCP for agents: {url}/mcp")
     console.print(f"[dim]data: {settings.home}   stop with Ctrl+C[/]")
     if settings.open_browser and not no_open and not Path("/.dockerenv").exists():
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="warning")
+    try:
+        uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="warning")
+    finally:
+        lock.release()
 
 
 @app.command()
@@ -110,7 +126,7 @@ def fail_exit(status: str, new_issues: list[dict[str, Any]], fail_on: str) -> in
     """The exit code for scripts: 2 the run did not finish, 1 a new issue at ``fail_on`` or worse, else 0."""
     from .engine.context import SEVERITIES
 
-    if status in ("error", "cancelled"):
+    if status in ("interrupted", "cancelled"):
         return 2
     worst = SEVERITIES.index(fail_on)
     return 1 if any(SEVERITIES.index(i["severity"]) <= worst for i in new_issues if i["severity"] in SEVERITIES) else 0
@@ -221,7 +237,8 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
 
     if as_json:
         print(json.dumps({"status": detail["status"], "summary": detail["summary"], "error": detail["error"],
-                          "issues": [{k: i[k] for k in ("id", "severity", "kind", "title", "url", "screenshot")}
+                          "issues": [{**{k: i[k] for k in ("id", "severity", "kind", "title", "url", "screenshot")},
+                                      "origin": i["origin"], "third_party": i["third_party"]}
                                      for i in detail["issues"]]}, ensure_ascii=False, indent=2))
     else:
         _print_summary(detail, report)
@@ -231,7 +248,9 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
                              f"{escape(target)}` accepts these)"))
     threshold = fail_on or spec_fail
     if threshold:
-        own = [i for i in compare["new"] if not (i.get("details") or {}).get("third_party")]
+        from .engine.context import issue_origin
+
+        own = [i for i in compare["new"] if issue_origin(i) == "own"]
         return fail_exit(detail["status"], own, threshold)
     return 0 if detail["status"] == "passed" else 1
 
@@ -352,7 +371,7 @@ async def _load(target: str, project_id: str | None, spec: dict[str, Any], profi
             console.print(f"[{SEVERITY_STYLE[issue['severity']]}]{issue['severity']:8}[/] {escape(issue['title'])}")
         if detail.get("error"):
             console.print(f"[red]{escape(detail['error'])}[/]")
-    if detail["status"] in ("error", "cancelled"):
+    if detail["status"] in ("interrupted", "cancelled"):
         return 2
     return 0 if detail["status"] == "passed" else 1
 
@@ -560,7 +579,7 @@ def wait(
 ) -> None:
     """Block until a run finishes or needs input, then print its report. For agents: run it in the background
     and spend no tokens while the run works. Exit code: 0 passed, 1 problems found, 2 waiting for the agent or the
-    user, 3 timed out, 4 server not reachable."""
+    user, 3 timed out, 4 server not reachable, 5 interrupted (resume_run finishes it)."""
     raise typer.Exit(asyncio.run(_wait_run(run_id, server, timeout, quiet)))
 
 
@@ -598,6 +617,8 @@ async def _wait_run(run_id: str, server: str | None, timeout: int, quiet: bool) 
                 return 3
             if state.startswith(("needs_agent", "needs_user")):
                 return 2
+            if state.startswith("interrupted"):
+                return 5
             return 0 if lines and lines[0].split(":", 1)[-1].strip().upper().startswith("PASSED") else 1
 
 

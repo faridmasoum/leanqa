@@ -7,7 +7,7 @@ request. The agent answers with ``answer_request`` and the run continues. Betwee
 
 Every report an agent reads carries three fixed lines it can rely on::
 
-    STATE: running | needs_agent | needs_user | paused | done
+    STATE: running | needs_agent | needs_user | paused | interrupted | done
     PROGRESS: 42% (scenario 3/7 "Checkout", step 5/12), 2 issues so far, about 80s left
     NEXT: what to call now
 """
@@ -43,7 +43,9 @@ REQUEST_KINDS: dict[str, tuple[str | None, str]] = {
 ALTERNATIVES = {"test_account": ("read_code", "db_query", "seed")}
 SIDE_EFFECTS = ("seed", "command")  # these change the app's data: the user's consent is asked first
 
-STATES = ("running", "needs_agent", "needs_user", "paused", "done")
+STATES = ("running", "needs_agent", "needs_user", "paused", "interrupted", "done")
+# How a run ended, the one word used in every report and export.
+OUTCOMES = ("passed", "failed", "interrupted", "cancelled")
 WAITING_FOR_USER = ("waiting_permission", "waiting_signin")
 WAITING = ("waiting_agent", *WAITING_FOR_USER)
 
@@ -73,6 +75,8 @@ def state_of(status: str) -> str:
         return "paused"
     if status in ("queued", "starting", "running"):
         return "running"
+    if status in ("interrupted", "error"):
+        return "interrupted"
     return "done"
 
 

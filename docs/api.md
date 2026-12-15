@@ -25,7 +25,11 @@ state-changing requests from other websites, because it is able to start process
 `source` is `project-test | smart | ai | agent | manual`.
 
 **Run** `{id, project_id, status, options, summary, error, created_at, started_at, finished_at}`
-- `status`: `queued | starting | running | waiting_permission | waiting_agent | passed | failed | cancelled | error`.
+- `status`: `queued | starting | running | waiting_permission | waiting_agent | paused | passed | failed | interrupted | cancelled`.
+  A run ends with one of `passed | failed | interrupted | cancelled`. `interrupted` (with `reason`) means it stopped
+  from the inside: the server stopped, or the browser could not start; finished results are kept, and
+  `POST /api/runs/{id}/resume` runs only the unfinished scenarios. Rows written as `error` by older versions are
+  read as `interrupted`.
 - `summary` (when finished): `{status, scenarios: {total, passed, failed}, issues: {total, by_severity, by_kind},
   pages, duration_ms, ai: {calls, cached, cost_usd, tokens_in, tokens_out}}`.
 - `options.scenarios`: names of the scenarios in the run.

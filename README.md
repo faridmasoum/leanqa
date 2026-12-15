@@ -235,9 +235,14 @@ without consent, and never to a sign-out or token-carrying link. `get_load_test_
 redacted from reports, events and screenshots' labels.
 
 **WordPress.** A plugin or theme folder is recognised as such: no `npm start`, admin pages from
-`add_menu_page` / `add_submenu_page`, REST routes from `register_rest_route` listed under `/wp-json/`,
-`signin.preset: wordpress`, and `scope.scripts` so other plugins' errors are grouped apart and kept out of
-the result.
+`add_menu_page` / `add_submenu_page`, REST routes from `register_rest_route`, completed from the live site's
+REST index and admin menu (routes and screens registered in loops too), `signin.preset: wordpress`, and an
+access matrix over the plugin's REST routes (`api_access`: signed out, lower roles, missing or wrong nonce).
+A captcha on sign-in is reported as such and that role's scenarios are skipped.
+
+**Only the project's own issues count.** `scope.scripts` (the project's scripts) and `scope.selectors` (what it
+draws) decide what is the project's: every issue carries `origin` (`own`, `third_party` or `site`) in every
+export, and only `own` issues decide pass/fail. Other plugins, the theme and trackers are grouped apart.
 
 **Testing one part, exactly.** When a user asks to test only a page, a feature or a component, the agent
 passes `paths`, `checks`, `selector` and `follow_links`:
@@ -295,7 +300,10 @@ Every page the journey reaches is audited automatically. When a target stops mat
 redesign, LeanQA **heals** it locally by fuzzy-matching the page's interactive elements, remembers the
 heal for next time, and tells you to update the scenario. You can also record scenarios with the
 companion extension, and export all of them as a plain pytest + Playwright file
-(`GET /api/projects/{id}/export.py`), so there is no lock-in. Full format: [docs/scenarios.md](docs/scenarios.md).
+(`GET /api/projects/{id}/export.py`), so there is no lock-in. Beyond clicks, a scenario can expect a status
+(`goto: {path: /settings, expect_status: 403}`), send HTTP requests with the role's session and save values from
+the answer (`request`), fill fields inside iframes (`frame:`), and pay with Stripe test cards on test-mode pages
+(`stripe_test_pay`). Full format: [docs/scenarios.md](docs/scenarios.md).
 
 ## Works with your stack
 
@@ -377,6 +385,9 @@ HTTP API: [docs/api.md](docs/api.md).
 - **A crashed page fails its step.** An uncaught error from the app's own scripts, or an empty main area
   after a page load, fails the scenario even when the step's own check passed.
 - **Destructive forms are skipped** (delete, pay, checkout, ...) unless the project allows them.
+- **Runs survive a server restart.** One server runs per data folder (a lock file). A run that was active when
+  the server stopped is `interrupted`, keeps its finished scenarios, and `resume_run` runs only the rest. A run
+  ends with one word everywhere: `passed`, `failed`, `interrupted` or `cancelled`.
 - **Browser prompts never block a test.** Camera and microphone (with fake devices), geolocation,
   clipboard and notifications are pre-granted inside the test browser only.
 - **The test window is watch-only during a run.** Your mouse, wheel and keyboard do not reach its tab,

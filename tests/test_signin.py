@@ -114,7 +114,7 @@ async def test_sign_in_runs_once_and_every_scenario_is_signed_in(core):
                            "name: Page B\nsteps:\n  - goto: /app/b\n  - expect_text: Page /app/b\n",
                            "name: Page C\nsteps:\n  - goto: /app/c\n  - expect_text: Page /app/c\n")
         logins = hits["login"]
-    assert detail["status"] != "error", detail["error"]
+    assert detail["status"] != "interrupted", detail["error"]
     assert logins == 1
     assert all(r["status"] == "passed" for r in detail["results"]), [(r["name"], r["error"]) for r in detail["results"]]
     assert detail["summary"]["signed_in"] is True
@@ -126,5 +126,5 @@ async def test_failed_sign_in_stops_the_run_with_the_step(core):
     for url, _hits in site():
         project = await core.create_project(base_url=url, settings={"signin_steps": bad})
         detail = await run(core, project["id"], EXPLORE)
-    assert detail["status"] == "error"
+    assert detail["status"] == "interrupted"
     assert "signing in failed at step 2" in detail["error"]

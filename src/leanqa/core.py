@@ -32,7 +32,7 @@ from .analyzer.runtime import asset_refs, origin_of
 from .config import Settings, get_settings
 from .db import Database, get_db, new_id
 from .engine.browser import BrowserManager
-from .engine.context import SEVERITIES, RunContext
+from .engine.context import SEVERITIES, RunContext, issue_origin
 from .engine.network import NetworkGuard
 from .engine.progress import Progress
 from .engine.runner import execute_run, expand_for_roles
@@ -202,13 +202,85 @@ class LeanQA:
         self._run_secrets: dict[str, dict[str, str]] = {}
         self._managed: dict[str, dict[str, Any]] = {}  # run id -> an app started from the project file (see app:)
         self.docker = launcher.Docker()
-        # Runs that were active when the process last stopped can never finish.
-        self.db.execute(
-            f"UPDATE runs SET status = 'error', error = 'LeanQA was stopped during this run' "
-            f"WHERE status IN ({', '.join('?' for _ in ACTIVE)})", ACTIVE,
-        )
-        self.db.execute("UPDATE permissions SET status = 'denied' WHERE status = 'pending'")
-        self.db.execute("UPDATE questions SET status = 'expired' WHERE status = 'pending'")
+        # Who runs a run: other processes on the same data folder (leanqa run, leanqa mcp) leave it alone.
+        self.owner = f"{os.getpid()}:{new_id()}"
+        self._stopping = False  # set by shutdown(): runs stopped then are interrupted, not cancelled
+        self._sweep_orphans()
+
+    # --- runs left behind by a process that ended -----------------------------------
+    @staticmethod
+    def _owner_alive(owner: str) -> bool:
+        from .serverlock import pid_alive
+
+        pid = owner.split(":", 1)[0] if owner else ""
+        if not pid.isdigit():
+            return False
+        return int(pid) == os.getpid() or pid_alive(int(pid))
+
+    def _sweep_orphans(self) -> None:
+        """A run whose process ended can never finish: it is ``interrupted``, keeps what finished, and
+        ``resume_run`` runs the rest. Runs of a process that is still alive (another LeanQA on this folder) are
+        not touched."""
+        marks = ", ".join("?" for _ in ACTIVE)
+        for row in self.db.query(f"SELECT id, project_id, owner FROM runs WHERE status IN ({marks})", ACTIVE):
+            if self._owner_alive(row.get("owner") or ""):
+                continue
+            reason = "LeanQA stopped during this run (its process ended)"
+            self.db.update("runs", row["id"], {"status": "interrupted", "reason": reason, "error": "",
+                                               "finished_at": time.time(),
+                                               "summary": self._stored_summary(row["id"], "interrupted")})
+            self.db.add_event(row["id"], {"type": "run.status", "run_id": row["id"], "project_id": row["project_id"],
+                                          "status": "interrupted", "ts": time.time()})
+        # Runs from before "interrupted" existed.
+        self.db.execute("UPDATE runs SET status = 'interrupted', reason = CASE WHEN reason = '' THEN error ELSE "
+                        "reason END WHERE status = 'error'")
+        self.db.execute(f"UPDATE permissions SET status = 'denied' WHERE status = 'pending' AND (run_id = '' OR "
+                        f"run_id NOT IN (SELECT id FROM runs WHERE status IN ({marks})))", ACTIVE)
+        self.db.execute(f"UPDATE questions SET status = 'expired' WHERE status = 'pending' AND run_id NOT IN "
+                        f"(SELECT id FROM runs WHERE status IN ({marks}))", ACTIVE)
+
+    def _stored_summary(self, run_id: str, status: str) -> dict[str, Any]:
+        """A run's summary from what it stored, for a run that ended without writing its own."""
+        run = self.db.get("runs", run_id) or {}
+        if (run.get("summary") or {}).get("scenarios"):
+            return {**run["summary"], "status": status}
+        results = self.db.query("SELECT status FROM results WHERE run_id = ?", [run_id])
+        by_severity: dict[str, int] = {}
+        third = 0
+        for issue in self.db.query("SELECT severity, details FROM issues WHERE run_id = ?", [run_id]):
+            if (issue.get("details") or {}).get("third_party"):
+                third += 1
+                continue
+            by_severity[issue["severity"]] = by_severity.get(issue["severity"], 0) + 1
+        usage = self.db.one("SELECT COUNT(*) AS calls, COALESCE(SUM(cached), 0) AS hits, COALESCE(SUM(cost_usd), 0) "
+                            "AS cost, COALESCE(SUM(tier = 'agent'), 0) AS agent, COALESCE(SUM(tokens_in), 0) AS ti, "
+                            "COALESCE(SUM(tokens_out), 0) AS tout FROM ai_usage WHERE run_id = ?", [run_id]) or {}
+        skipped = sum(r["status"] == "skipped" for r in results)
+        started = run.get("started_at") or run.get("created_at") or time.time()
+        return {"status": status, "partial": True,
+                "scenarios": {"total": len(results), "passed": sum(r["status"] == "passed" for r in results),
+                              "failed": sum(r["status"] == "failed" for r in results),
+                              **({"skipped": skipped} if skipped else {})},
+                "issues": {"total": sum(by_severity.values()), "by_severity": by_severity, "by_kind": {},
+                           **({"third_party": {"total": third, "by_source": {"other": third}}} if third else {})},
+                "pages": 0, "duration_ms": int((time.time() - started) * 1000),
+                "ai": {"calls": int(usage.get("calls") or 0), "cached": int(usage.get("hits") or 0),
+                       "agent": int(usage.get("agent") or 0), "cost_usd": round(float(usage.get("cost") or 0), 6),
+                       "tokens_in": int(usage.get("ti") or 0), "tokens_out": int(usage.get("tout") or 0)}}
+
+    def remaining(self, run_id: str) -> list[dict[str, Any]]:
+        """The planned scenarios of a run that have no result yet, in run order."""
+        run = self.run(run_id)
+        done: dict[str, int] = {}
+        for row in self.db.query("SELECT name FROM results WHERE run_id = ? AND status != 'cancelled'", [run_id]):
+            done[row["name"]] = done.get(row["name"], 0) + 1
+        left = []
+        for item in run.get("plan") or []:
+            if done.get(item["name"], 0) > 0:
+                done[item["name"]] -= 1
+            else:
+                left.append(item)
+        return left
 
     # --- settings -----------------------------------------------------------
     @property
@@ -400,6 +472,11 @@ class LeanQA:
         if not keep_custom:
             self.db.execute("DELETE FROM scenarios WHERE project_id = ?", [project_id])
             existing = {}
+        rejected = {(r["origin"], r["name"]) for r in ((project.get("analysis") or {}).get("tests") or {})
+                    .get("rejected") or []}
+        for (source, origin, name), row in list(existing.items()):  # an imported test that can no longer be read
+            if source == "project-test" and (origin, name) in rejected:
+                self.db.delete("scenarios", row["id"])
         base = time.time()
         for offset, item in enumerate(generator.default_scenarios(project.get("analysis") or {})):
             known = existing.get((item["source"], item["origin"], item["name"]))
@@ -446,6 +523,9 @@ class LeanQA:
         run["issues"] = self.db.query(
             "SELECT * FROM issues WHERE run_id = ? ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
             "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, created_at", [run_id])
+        for issue in run["issues"]:
+            issue["origin"] = issue_origin(issue)
+            issue["third_party"] = issue["origin"] == "third_party"
         run["questions"] = self.db.query("SELECT * FROM questions WHERE run_id = ? AND status = 'pending'", [run_id])
         run["permissions"] = self.db.query("SELECT * FROM permissions WHERE run_id = ? AND status = 'pending'", [run_id])
         run["signin_requests"] = self.signin_requests(run_id)
@@ -526,7 +606,9 @@ class LeanQA:
             raise ValueError("there is nothing to run: no enabled scenarios")
         items = expand_for_roles(items, spec)
         options["scenarios"] = [s.name for _, _, s in items]
-        run = self.db.insert("runs", {"project_id": project_id, "status": "queued", "options": options})
+        plan = [{"id": sid, "source": source, "name": s.name, "yaml": s.to_yaml()} for sid, source, s in items]
+        run = self.db.insert("runs", {"project_id": project_id, "status": "queued", "options": options,
+                                      "owner": self.owner, "plan": plan})
         if secrets:
             self._run_secrets[run["id"]] = {str(k): str(v) for k, v in secrets.items() if v is not None}
         self._publish_status(run["id"], project_id, "queued")
@@ -564,7 +646,8 @@ class LeanQA:
                                    "scenarios": [f"Load test ({spec.kind})"]}
         if spec_file is not None:
             options["spec"] = {**spec_file.model_dump(), "source": spec_file.source}
-        run = self.db.insert("runs", {"project_id": project_id, "status": "queued", "options": options})
+        run = self.db.insert("runs", {"project_id": project_id, "status": "queued", "options": options,
+                                      "owner": self.owner})
         if secrets:
             self._run_secrets[run["id"]] = {str(k): str(v) for k, v in secrets.items() if v is not None}
         self._publish_status(run["id"], project_id, "queued")
@@ -631,11 +714,35 @@ class LeanQA:
             raise NotFound(f"run {run_id} is not running")
         return ctx.request_pause(by, reason)
 
-    def resume_run(self, run_id: str, by: str = "user") -> bool:
+    def resume_run(self, run_id: str, by: str = "user", secrets: dict[str, str] | None = None) -> bool:
+        """Continue a paused run, or run what is left of an interrupted one (in the same run, keeping what
+        finished). Returns False when there is nothing to resume."""
         ctx = self.contexts.get(run_id)
-        if ctx is None:
-            raise NotFound(f"run {run_id} is not running")
-        return ctx.resume(by)
+        if ctx is not None:
+            return ctx.resume(by)
+        run = self.run(run_id)
+        if run["status"] != "interrupted":
+            if run["status"] in ACTIVE:
+                raise NotFound(f"run {run_id} is run by another LeanQA process; resume it there")
+            return False
+        options = dict(run.get("options") or {})
+        if options.get("kind") == "load":
+            raise ValueError("a load test cannot be resumed; start it again")
+        left = self.remaining(run_id)
+        if not left:
+            return False
+        items = [(item.get("id") or "", item.get("source") or "agent", Scenario.from_yaml(item["yaml"]))
+                 for item in left]
+        project = self.project(run["project_id"])
+        options["resumed"] = int(options.get("resumed") or 0) + 1
+        self.db.execute("DELETE FROM results WHERE run_id = ? AND status = 'cancelled'", [run_id])
+        self.db.update("runs", run_id, {"status": "queued", "owner": self.owner, "options": options, "reason": "",
+                                        "error": "", "finished_at": None})
+        if secrets:
+            self._run_secrets[run_id] = {str(k): str(v) for k, v in secrets.items() if v is not None}
+        self._publish_status(run_id, run["project_id"], "queued")
+        self._tasks[run_id] = asyncio.create_task(self._run_task(run_id, project, items, options))
+        return True
 
     def note_user_action(self, run_id: str, kind: str, by: str, detail: str = "", effect: str = "") -> None:
         """A person did something about a run from outside it (the panel): kept with the run's other actions."""
@@ -763,7 +870,8 @@ class LeanQA:
                 if status in PROGRESS_PHASES:
                     ctx.progress.set_phase(PROGRESS_PHASES[status])
         self.db.update("runs", run_id, {"status": status, **values})
-        self._publish_status(run_id, project_id, status, **{k: v for k, v in values.items() if k in ("summary", "error")})
+        self._publish_status(run_id, project_id, status,
+                             **{k: v for k, v in values.items() if k in ("summary", "error", "reason")})
 
     async def _run_task(self, run_id: str, project: dict[str, Any], items: list[tuple[str, str, Scenario]],
                         options: dict[str, Any]) -> None:
@@ -830,15 +938,23 @@ class LeanQA:
 
                     summary = await execute_load(ctx, self.browser)
                 else:
-                    summary = await execute_run(ctx, items, self.browser)
-                self._set_status(run_id, project_id, summary["status"], summary=summary, finished_at=time.time())
+                    earlier = self._earlier_results(ctx) if options.get("resumed") else []
+                    summary = await execute_run(ctx, items, self.browser, earlier=earlier)
+                if self._stopping and summary["status"] == "cancelled":
+                    self._interrupted(ctx, "the LeanQA server stopped during this run")
+                else:
+                    self._set_status(run_id, project_id, summary["status"], summary=summary, finished_at=time.time())
         except asyncio.CancelledError:
-            self._set_status(run_id, project_id, "cancelled", finished_at=time.time())
+            if self._stopping:
+                self._interrupted(ctx, "the LeanQA server stopped during this run")
+            else:
+                self._set_status(run_id, project_id, "cancelled", finished_at=time.time(),
+                                 summary=self._stored_summary(run_id, "cancelled"))
         except Exception as exc:
             text = ANSI_ESCAPE.sub("", str(exc)).strip()
             message = ctx.redact(text[:3000]) if text else exc.__class__.__name__
             ctx.log(f"run stopped: {message}", "error")
-            self._set_status(run_id, project_id, "error", error=message, finished_at=time.time())
+            self._interrupted(ctx, message)
         finally:
             router.forget_run(run_id)
             ctx.progress.finish()
@@ -852,6 +968,32 @@ class LeanQA:
             started_here = started_app or (not held_before and self._holds(project_id))
             if started_here and not (project.get("settings") or {}).get("keep_app_running"):
                 await self._stop_app(project_id)
+
+    def _earlier_results(self, ctx: RunContext) -> list[dict[str, Any]]:
+        """A resumed run: what finished before it was interrupted counts in its result, and its issues are known,
+        so they are not reported twice."""
+        for row in self.db.query("SELECT * FROM issues WHERE run_id = ?", [ctx.run_id]):
+            row["details"] = row.get("details") or {}
+            ctx.issues.setdefault(row["fingerprint"], row)
+        rows = self.db.query("SELECT * FROM results WHERE run_id = ?", [ctx.run_id])
+        ctx.log(f"resumed: {len(rows)} scenarios had finished before the run was interrupted; the rest runs now")
+        return rows
+
+    def _interrupted(self, ctx: RunContext, reason: str) -> None:
+        """The run stopped before it finished, through no choice of anyone: it keeps what finished and can be
+        resumed (resume_run)."""
+        from .engine.runner import summarize
+
+        try:
+            results = self.db.query("SELECT * FROM results WHERE run_id = ?", [ctx.run_id])
+            started = (self.db.get("runs", ctx.run_id) or {}).get("started_at") or time.time()
+            summary = summarize(ctx, results, started, False)
+            summary["status"] = "interrupted"
+            summary["partial"] = True
+        except Exception:
+            summary = self._stored_summary(ctx.run_id, "interrupted")
+        self._set_status(ctx.run_id, ctx.project["id"], "interrupted", reason=reason, error=reason, summary=summary,
+                         finished_at=time.time())
 
     @staticmethod
     def _secrets_for(ctx: RunContext, project: dict[str, Any], given: dict[str, str]) -> Secrets:
@@ -1680,14 +1822,17 @@ class LeanQA:
         visited = set(((run.get("summary") or {}).get("visited")) or [])
         current = {i["stable"] or i["fingerprint"] for i in issues}
         new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline]
-        # Other plugins', trackers' and CDNs' problems (scope.scripts): counted, never in the default answer.
-        third = [i for i in new if (i.get("details") or {}).get("third_party")]
-        own = [i for i in new if not (i.get("details") or {}).get("third_party")]
+        # Other plugins', trackers' and CDNs' problems, and the site's own (scope): counted, never in the default
+        # answer.
+        third = [i for i in new if issue_origin(i) == "third_party"]
+        site = [i for i in new if issue_origin(i) == "site"]
+        own = [i for i in new if issue_origin(i) == "own"]
         shown = [i for i in own if rank.get(i["severity"], 9) <= rank[minimum]]
         fixed = [b for b in baseline.values() if b["stable"] not in current
                  and (urlsplit(b["url"]).path.rstrip("/") or "/") in visited]
         return {"baseline": len(baseline), "new": new, "shown": shown, "below": len(own) - len(shown),
-                "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third)}
+                "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third),
+                "site": len(site)}
 
     def accept_baseline(self, run_id: str, issue_ids: list[str] | None = None) -> int:
         """Accept a run's issues (all, or the given ones): later runs report them as still open, not as new."""
@@ -1766,10 +1911,14 @@ class LeanQA:
         }
 
     async def shutdown(self) -> None:
-        for run_id in list(self._tasks):
-            self.cancel_run(run_id)
-        for task in list(self._tasks.values()):
+        # Runs that are still going are interrupted, not cancelled: nobody chose to stop them, and the next start
+        # can resume them (resume_run).
+        self._stopping = True
+        tasks = list(self._tasks.values())
+        for task in tasks:
             task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=15)
         for project_id in {*self._apps, *self._asset_apps}:
             await self._stop_app(project_id)
         for run_id in list(self._managed):

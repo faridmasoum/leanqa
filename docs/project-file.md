@@ -167,7 +167,13 @@ A plugin (`Plugin Name:` header) or theme (`Theme Name:` in `style.css`) is reco
 never proposes `npm start`, turns `add_menu_page` / `add_submenu_page` / `add_options_page` into admin
 pages (`/wp-admin/admin.php?page=<slug>`, sign-in required), lists `register_rest_route` under
 `/wp-json/` as API routes (never opened as pages), and notes the plugin's shortcodes.
-`get_project_file_format(project_path)` and `leanqa init` suggest a file like this:
+
+The code shows only calls written out literally. With the site's address, LeanQA also reads the live REST
+index (`/wp-json/`, or `/?rest_route=/`), which lists every route with its methods and required arguments,
+including routes registered in loops; and during a run, after each role signs in, the admin menu
+(`#adminmenu`) adds the plugin's screens the code did not show. Every answer says which source it used; when only
+the code was available it says that routes registered in loops may be missing.
+`get_project_file_format(project_path, base_url)` and `leanqa init` suggest a file like this:
 
 ```yaml
 # no app: section: LeanQA tests a running WordPress (wp-env, Docker, Local), base_url points to it
@@ -181,7 +187,34 @@ routes:
   exclude: ["/wp-login.php?action=logout"]
 scope:
   scripts: ["/wp-content/plugins/my-plugin/"]  # other plugins' errors: grouped apart, not counted
+  selectors: ["#my-plugin-root"]               # other plugins' and the theme's elements: not counted
+audits:
+  api_access: {methods: read, owner: admin, public: []}
 ```
+
+### REST access matrix (`api_access`)
+
+At the end of a run, every REST route of the plugin is called over HTTP (no browser) as each identity below its
+owner: signed out, every other declared role with its own session and nonce, and the owner's session without a
+nonce and with a wrong one. An answer other than 401 or 403 is an issue, one per route, with the whole matrix in it
+(high when a signed-out caller or a missing nonce gets through, medium when only a lower role does). A 400 is often
+a missing argument checked before the rights: the call is repeated once with dummy values. 404, 405 and a 400 that
+stays are not counted.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `methods` | `read` | `read`: GET only. `all`: also POST, PUT, PATCH and DELETE, sent without valid rights. A route that is wrongly open may then change data, so use it only on a throwaway site. |
+| `owner` | first role | the role every route belongs to |
+| `public` | `[]` | routes meant to be open (same patterns as `routes`) |
+
+It runs by default for WordPress projects (`audits: {api_access: false}` turns it off) and for any project when
+`checks` names `api_access`. Declare a lower role (for example `subscriber`) under `signin.roles` to test it too.
+
+### Captchas
+
+A captcha on the sign-in screen (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Jetpack Protect's math question, "prove
+you are human") is reported as "sign-in blocked by a captcha"; LeanQA does not try to sign in, and that role's
+scenarios are skipped with that reason. Turn the captcha off on the test site, or allow the test machine.
 
 A throwaway WordPress database is prepared by your own `setup` commands (for example
 `wp db reset --yes` and `wp core install` with WP-CLI).
@@ -195,8 +228,21 @@ A throwaway WordPress database is prepared by your own `setup` commands (for exa
   Links are checked without the session's cookies, and a link that signs out, deletes or carries a
   nonce / CSRF token is never requested.
 - `scope: {scripts: [...]}`: errors from scripts that match none of the patterns are third-party:
-  grouped by source, shown with `list_issues(third_party=true)`, and left out of the pass/fail result.
+  grouped by source, shown with `list_issues(origin='third_party')`, and left out of the pass/fail result.
   Without it, scripts from other hosts are third-party.
+- `scope: {selectors: [...]}`: what the project draws. An accessibility, layout, image, link or
+  interaction finding is the project's own only when its element is inside one of them; one issue per
+  rule then holds the elements outside, as third-party.
+- With any scope declared, findings about the site as a whole (security headers, cookies, SEO, speed)
+  have origin `site`.
+- Every issue in every export (JSON, JUnit, HTML, `/api/issues`, `leanqa run --json`) carries
+  `origin` (`own`, `third_party` or `site`) and `third_party: true|false`. Only `own` issues count for
+  pass/fail and `fail_on`; the JSON report keeps the rest under `other_issues`, the HTML report in a
+  "Not the project's" section.
+- A same-site download link on a signed-in page (an export with a nonce, for example) is checked with
+  the session, and the issue names the identity used. A link whose address is HTML-escaped twice
+  (`&amp;amp;` in the page, so the parameter arrives as `amp;_wpnonce`) is its own issue and is never
+  requested.
 
 ## Load tests
 

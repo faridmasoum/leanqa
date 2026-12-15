@@ -43,6 +43,9 @@ PURPOSE = {
     "confirm": "asks to confirm an action with side effects", "signin": "asks to sign in",
 }
 HARMLESS = {"install", "cookies", "notifications", "update", "newsletter", "error", "tour", "promo", "rating", "info"}
+# After a scenario opens an address, only these are closed: they block the page and are not what the scenario came
+# to see. A tour, an error or an unknown dialog may be exactly what the address opened (``?tour=start``).
+CONSENT = {"cookies", "newsletter", "notifications", "promo", "install", "rating", "update"}
 SIGNIN_HINT = re.compile(r"log ?in|sign ?in|password|verification code|ورود|رمز|کد تایید|کد تأیید|شماره (موبایل|همراه)", re.I)
 
 DISMISS = re.compile(r"^(×|✕|✖|x)$|close|dismiss|not now|later|no,? thanks|skip|cancel|got it|^ok(ay)?$|understood|"
@@ -102,8 +105,12 @@ def fingerprint(overlay: dict[str, Any]) -> str:
     return hashlib.sha1(text.encode()).hexdigest()[:12]
 
 
-async def handle(page: Page, ctx: RunContext) -> int:
-    """Close the harmless dialogs covering the page. Returns how many are still open."""
+async def handle(page: Page, ctx: RunContext, mode: str = "all") -> int:
+    """Close the dialogs covering the page. Returns how many are still open.
+
+    ``mode``: "all" (crawls, forms, clicking through: every harmless dialog), "step" (right after a scenario opened
+    an address: only consent, newsletter and similar banners), "blocked" (a scenario's click or fill was blocked by
+    a dialog: whatever blocks it, except a confirmation). Every dialog closed is listed in ``ctx.page_actions``."""
     if not page.url.startswith("http") or ctx.project_settings.get("close_dialogs") is False:
         return 0
     overlays = await probe(page)
@@ -111,25 +118,31 @@ async def handle(page: Page, ctx: RunContext) -> int:
     for overlay in overlays:
         if ctx.signing_in and overlay.get("inputs"):
             continue  # while signing in, a dialog with fields is the sign-in step itself
-        if not await _handle_one(page, ctx, overlay):
+        if not await _handle_one(page, ctx, overlay, mode):
             still_open += 1
     return still_open
 
 
-async def _handle_one(page: Page, ctx: RunContext, overlay: dict[str, Any]) -> bool:
+async def _handle_one(page: Page, ctx: RunContext, overlay: dict[str, Any], mode: str = "all") -> bool:
     key = fingerprint(overlay)
     decision = ctx.overlays.get(key)
     if decision is None:
         kind = classify(overlay)
         decision = {"kind": kind, "purpose": PURPOSE.get(kind, ""), "dismiss": None, "seen": 0, "source": "local"}
-        if kind == "unknown":
+        if kind == "unknown" and mode != "step":
             await _ask_model(page, ctx, overlay, decision)
         if decision["dismiss"] is None and decision["kind"] in HARMLESS:
             decision["dismiss"] = dismiss_button(overlay, decision["kind"])
         ctx.overlays[key] = decision
         await _report_first_sighting(page, ctx, overlay, decision)
-    decision["seen"] += 1
     kind = decision["kind"]
+    if mode == "step" and kind not in CONSENT:
+        if kind != "signin":
+            note = f"left the dialog «{_quote(overlay, 60)}» open ({decision['purpose'] or kind}): it may be what the address opened"
+            if note not in ctx.page_actions:
+                ctx.page_actions.append(note)
+        return False
+    decision["seen"] += 1
     if kind == "signin":
         return True  # the sign-in logic deals with it
     if kind == "confirm":
@@ -140,15 +153,17 @@ async def _handle_one(page: Page, ctx: RunContext, overlay: dict[str, Any]) -> b
         )
         return False
     if kind == "unknown":
-        closed = await _press_escape(page, overlay)
-        return closed
-    closed = await _close(page, overlay, decision.get("dismiss"))
-    if closed:
+        how = "pressing Escape" if await _press_escape(page, overlay) else ""
+    else:
+        how = await _close(page, overlay, decision.get("dismiss"))
+    if how:
+        what = f"closed the dialog «{_quote(overlay, 60)}» ({decision['purpose'] or 'not recognised'}) by {how}"
+        ctx.page_actions.append(what)
         if decision["seen"] == 1:
-            label = _button_label(overlay, decision.get("dismiss"))
-            ctx.log(f"a dialog covered {page.url}: «{_quote(overlay, 80)}» ({decision['purpose'] or kind}); closed it"
-                    + (f" with «{label}»" if label else ""))
+            ctx.log(f"{what} on {page.url}")
         return True
+    if kind == "unknown":
+        return False
     ctx.notice(
         f"overlay-stuck-{key}", f"A dialog could not be closed: {decision['purpose'] or kind}",
         f"«{_quote(overlay)}» covers the page, and neither its buttons, Escape nor a click outside closed it. Pages "
@@ -225,25 +240,27 @@ async def _ask_model(page: Page, ctx: RunContext, overlay: dict[str, Any], decis
         decision["dismiss"] = None if NEVER_CLICK.search(label) else dismiss
 
 
-async def _close(page: Page, overlay: dict[str, Any], dismiss: int | None) -> bool:
+async def _close(page: Page, overlay: dict[str, Any], dismiss: int | None) -> str:
+    """Close the dialog; returns how ("clicking «Not now»", "pressing Escape", ...) or "" when it stayed."""
     buttons = overlay.get("buttons") or []
     if dismiss is not None and dismiss < len(buttons):
         try:
             await human.click(page, page.locator(buttons[dismiss]["selector"]).first, None, timeout=3000)
             if await _gone(page, overlay):
-                return True
+                label = _button_label(overlay, dismiss)
+                return f"clicking «{label}»" if label else "clicking its close button"
         except Exception:
             pass
     if await _press_escape(page, overlay):
-        return True
+        return "pressing Escape"
     if overlay.get("how") == "backdrop":  # a click outside the dialog, on its backdrop
         try:
             await page.mouse.click(4, 4)
             if await _gone(page, overlay):
-                return True
+                return "clicking outside it"
         except Exception:
             pass
-    return False
+    return ""
 
 
 async def _press_escape(page: Page, overlay: dict[str, Any]) -> bool:

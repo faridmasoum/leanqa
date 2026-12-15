@@ -70,10 +70,19 @@ class PageMonitor:
 
     def _add(self, finding: Finding) -> None:
         source = str(finding.details.get("source") or finding.details.get("resource") or "")
-        if source and self.ctx.third_party(source):
+        stack = finding.details.pop("stack_urls", None)
+        if stack is not None or (finding.kind == "console" and self.ctx.scope_scripts):
+            # An exception or a console error: whose script threw or logged it.
+            third = self.ctx.third_party_stack(stack if stack is not None else [source])
+        elif finding.details.get("resource_type") in ("xhr", "fetch") and self.ctx.same_origin(source):
+            third = False  # the app's own API (a plugin's REST route is not under its scripts' folder)
+        else:
+            third = bool(source) and self.ctx.third_party(source)
+        if third:
+            source = source or (stack[0] if stack else "") or "inline script"
             # Another plugin's, a tracker's or a CDN's problem: grouped per source, kept out of the default report
             # and of the pass/fail decision.
-            root = source_root(source)
+            root = source_root(source) if source.startswith("http") else "inline or unknown script"
             finding.details["third_party"] = True
             finding.details["source_root"] = root
             finding.rule = f"third-party:{finding.kind}:{root}"
@@ -121,12 +130,14 @@ class PageMonitor:
         stack = str(getattr(error, "stack", "") or "")
         first = text.splitlines()[0] if text else "Unknown error"
         source = script_of(stack)
-        if not self.ctx.third_party(source):
+        urls = scripts_of(stack)
+        if not self.ctx.third_party_stack(urls):
             self.app_errors.append(first[:300])
         self._add(Finding(
             "console", "high", f"Uncaught JavaScript exception: {first[:140]}",
             f"The page threw an exception that nothing caught.\n\n{(stack or text)[:2500]}", self.page.url,
-            {"source": source} if source else {}, fingerprint=f"pageerror|{first[:200]}",
+            {**({"source": source} if source else {}), "stack_urls": urls, "scripts": urls[:5]},
+            fingerprint=f"pageerror|{first[:200]}",
         ))
 
     def _on_response(self, response: Response) -> None:
@@ -157,6 +168,9 @@ class PageMonitor:
                 self.ctx.api_bearer = True  # the app sends its session as a token header
         if status < 400 or any(noise in response.url for noise in NOISE):
             return
+        if request.resource_type == "document" and request.frame == self.page.main_frame and \
+                status in self.ctx.expected_status.get(url_key(response.url), ()):
+            return  # the scenario said this page must answer with this status (goto expect_status)
         rtype = request.resource_type
         retry_after = None
         try:
@@ -431,6 +445,11 @@ def script_of(stack: str) -> str:
     """The address of the first script in a JavaScript stack trace (where the error was thrown)."""
     match = STACK_URL.search(stack or "")
     return match.group(1) if match else ""
+
+
+def scripts_of(stack: str) -> list[str]:
+    """Every script address in a JavaScript stack trace, in order, once each."""
+    return list(dict.fromkeys(m.group(1) for m in STACK_URL.finditer(stack or "")))
 
 
 def source_root(url: str) -> str:
