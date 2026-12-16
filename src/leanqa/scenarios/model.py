@@ -14,6 +14,7 @@ Example::
 
 from __future__ import annotations
 
+import difflib
 import re
 from typing import Any
 
@@ -74,6 +75,13 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
 }
 
 TARGET_KEYS = ("testid", "role", "name", "label", "placeholder", "text", "alt", "title", "css", "xpath")
+TARGET_OPTIONS = ("exact", "nth", "frame")
+
+
+def did_you_mean(word: str, choices: Any) -> str:
+    """' (did you mean css?)' when a close match exists, else ''."""
+    close = difflib.get_close_matches(str(word).lower(), [str(c) for c in choices], n=1, cutoff=0.6)
+    return f" (did you mean {close[0]}?)" if close else ""
 
 
 class ScenarioError(ValueError):
@@ -96,6 +104,23 @@ class Target(BaseModel):
     exact: bool = False
     nth: int | None = None
     frame: str | None = None  # part of an iframe's address or name: look only in that frame
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known_keys(cls, raw: Any) -> Any:
+        if not isinstance(raw, dict):
+            return raw
+        raw = dict(raw)
+        if "selector" in raw:  # the usual name for it elsewhere
+            if raw.get("css"):
+                raise ValueError("target has both selector and css; they are the same key, keep one")
+            raw["css"] = raw.pop("selector")
+        unknown = [key for key in raw if key not in TARGET_KEYS + TARGET_OPTIONS]
+        if unknown:
+            raise ValueError(f"target key {unknown[0]!r} is not known{did_you_mean(unknown[0], TARGET_KEYS + TARGET_OPTIONS + ('selector',))}; "
+                             f"a target takes one of: {', '.join(TARGET_KEYS)} (selector = css), "
+                             f"plus {', '.join(TARGET_OPTIONS)}")
+        return raw
 
     @model_validator(mode="after")
     def _has_selector(self) -> Target:
@@ -166,7 +191,10 @@ class Step(BaseModel):
         else:
             raise ValueError(f"step has more than one action: {list(raw)}")
         if action not in ACTIONS:
-            raise ValueError(f"unknown action {action!r}")
+            hint = did_you_mean(action, ACTIONS) or did_you_mean(str(action).replace("assert", "expect"), ACTIONS)
+            if not hint and str(action).startswith("assert"):
+                hint = " (the checks are the expect_* steps and wait_for; see get_scenario_format)"
+            raise ValueError(f"unknown action {action!r}{hint}")
         takes_target, takes_value = ACTIONS[action]
 
         target = value = None
@@ -240,7 +268,21 @@ def has_template(text: str) -> bool:
         or "%7b" in lowered
 
 
+TEXT_CHECKS = {
+    "expect_text": 'expect_text: "words" (or {text: "words"}): the visible text contains them, case-insensitive',
+    "expect_no_text": 'expect_no_text: "words" (or {text: "words"}): the visible text does not contain them',
+    "expect_title": 'expect_title: "words" or "re:REGEX" (or {text: ...})',
+    "expect_url": 'expect_url: /part or "re:REGEX" (or {url: ...})',
+}
+
+
 def _check_value(action: str, value: Any) -> Any:
+    if action in TEXT_CHECKS:
+        if isinstance(value, dict) and len(value) == 1 and next(iter(value)) in ("text", "url", "title", "value"):
+            value = next(iter(value.values()))
+        if not isinstance(value, str | int | float) or isinstance(value, bool) or str(value).strip() == "":
+            raise ValueError(f"{action} takes one text, got {value!r}. Use {TEXT_CHECKS[action]}")
+        return str(value)
     if action == "goto" and isinstance(value, dict):
         unknown = set(value) - {"path", "url", "expect_status"}
         if unknown:
@@ -382,15 +424,35 @@ def yaml_error(exc: yaml.YAMLError, text: str) -> str:
     """'invalid YAML at line 3, column 12: mapping values are not allowed here' plus the line and a caret."""
     mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
     problem = getattr(exc, "problem", None) or _first_line(exc)
+    context = str(getattr(exc, "context", None) or "")
+    opened = getattr(exc, "context_mark", None)
+    lines = text.splitlines()
+    hint = ""
+    # An unclosed { or [ is noticed only on a later line; the mistake is on the line that opened it.
+    if opened is not None and context.startswith("while parsing a flow") and 0 <= opened.line < len(lines):
+        mark = opened
+        rest = lines[opened.line][opened.column:]
+        shape = "[...]" if rest.startswith("[") else "{...}"
+        comment = re.search(r"\s#", rest)
+        if comment:
+            mark = _Mark(opened.line, opened.column + comment.start() + 1)
+            problem = f"{shape} is not closed on this line"
+            hint = (" ('#' after a space starts a comment, so the rest of the line is ignored; quote the value "
+                    'that holds the #, e.g. {text: "Refund due on #1042"})')
+        else:
+            problem = f"this {shape} is not closed ({problem})"
     if mark is None:
         return f"invalid YAML: {problem}"
-    lines = text.splitlines()
     line = lines[mark.line] if 0 <= mark.line < len(lines) else ""
-    hint = ""
     if "mapping values are not allowed" in str(problem):
         hint = ' (a value that contains ": " must be quoted, e.g. name: "Tour: step 1")'
     return (f"invalid YAML at line {mark.line + 1}, column {mark.column + 1}: {problem}{hint}\n"
             f"  {line}\n  {' ' * mark.column}^")
+
+
+class _Mark:
+    def __init__(self, line: int, column: int) -> None:
+        self.line, self.column = line, column
 
 
 def _first_line(exc: Exception) -> str:

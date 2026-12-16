@@ -189,7 +189,12 @@ with the wheel, and `goto` clicks a visible link to that address when the page h
 
 ## Healing: what happens when the page changes
 
-When a target is not found as written (after waiting for the step timeout), LeanQA tries, in order:
+Only steps that act on the page heal: `click`, `fill`, `select`, `hover`, `check` and the like. Checks
+(`wait_for` and every `expect_*` step) never heal, and never reuse an earlier heal: a check that does not
+find what it names fails, and its message names the closest element on the page ("closest on the page:
+h2 “Change this order”, 86%") so you can see what was there instead.
+
+When an action's target is not found as written (after waiting for the step timeout), LeanQA tries, in order:
 
 1. **A heal remembered from an earlier run** of this project.
 2. **Fuzzy matching, locally.** The words of the target (name, label, text, placeholder, alt, title,
@@ -201,8 +206,9 @@ When a target is not found as written (after waiting for the step timeout), Lean
    page's interactive elements (id, role, text, at most 40) and picks one or none. See [ai.md](ai.md).
 
 A heal is stored with a durable description of the element (test id, id, role + name, label,
-placeholder or text) and reused next time. The step is shown as **healed** (`~` in the terminal) and
-an `info` issue "Test target changed" tells you to update the scenario if the change is permanent.
+placeholder or text) and reused next time. The step is shown as **healed** (`~` in the terminal), the
+run's first line counts healed steps, and a `low` issue "Test target changed" tells you to update the
+scenario if the change is permanent.
 Targets with no words (pure CSS or XPath) cannot be healed.
 
 ## Signing in

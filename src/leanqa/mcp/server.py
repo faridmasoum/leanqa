@@ -152,7 +152,7 @@ def _path(url: str) -> str:
 
 
 def _issue_line(issue: dict[str, Any]) -> str:
-    return f"[{issue['severity']}] {issue['kind']}: {issue['title'][:150]} ({_path(issue['url'])}) #{issue['id']}"
+    return f"[{issue['severity']}] {issue['kind']}: {issue['title'][:150]} ({_path(issue['url'])}) #{issue.get('ref') or issue['id']}"
 
 
 def _group_lines(issues: list[dict[str, Any]], limit: int) -> list[str]:
@@ -174,7 +174,7 @@ def _group_lines(issues: list[dict[str, Any]], limit: int) -> list[str]:
         where = pages[0] if len(pages) == 1 else (f"{len(pages)} pages: {', '.join(pages[:3])}"
                                                  + ("…" if len(pages) > 3 else "")) if pages else ""
         lines.append(f"[{first['severity']}] {first['kind']}: {title}" + (f" ({where})" if where else "")
-                     + f" #{first['id']}")
+                     + f" #{first.get('ref') or first['id']}")
     return lines
 
 
@@ -280,6 +280,19 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
     }
 
 
+def _healed_steps(run: dict[str, Any]) -> int:
+    count = 0
+    for result in run.get("results") or []:
+        steps = result.get("steps")
+        if isinstance(steps, str):
+            try:
+                steps = json.loads(steps)
+            except ValueError:
+                steps = []
+        count += sum(isinstance(step, dict) and step.get("status") == "healed" for step in steps or [])
+    return count
+
+
 def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) -> str:
     """A compact, token-frugal description of a run: what is new since the baseline, and only that."""
     run = core.run_detail(run_id)
@@ -295,6 +308,8 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         lines[0] += (
             f" in {summary['duration_ms'] / 1000:.0f}s. Scenarios: {sc['passed']}/{sc['total']} passed"
             + (f" ({sc['skipped']} skipped)" if sc.get("skipped") else "")
+            + (f", {healed} step{'s' if healed != 1 else ''} healed (a click or fill target matched by similarity;"
+               f" see the 'Test target changed' issues)" if (healed := _healed_steps(run)) else "")
             + f". Pages: {summary['pages']}" + (f" (roles: {', '.join(roles)})" if roles else "")
             + f". AI: {_ai_line(ai, tokens)}."
         )
@@ -319,7 +334,16 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     if options.get("scope"):
         from ..scenarios.scope import describe
 
-        lines.append(f"SCOPE: {describe(options['scope'])}.")
+        lines.append(f"SCOPE: {describe(options['scope'], summary.get('visited'), summary.get('audits'))}.")
+    load = summary.get("maybe_load") or {}
+    if load:
+        why = []
+        if load.get("succeeded_elsewhere"):
+            why.append("the same request answered successfully at another time in this run")
+        if load.get("concurrent_runs"):
+            why.append(f"{load['concurrent_runs']} other run(s) tested the same app at the same time")
+        lines.append(f"NOTE: {load['count']} server error(s) may come from load, not from a bug in the app ("
+                     + "; ".join(why) + "). Run again when the app is idle before treating them as defects.")
     lines += _user_action_lines(core, run_id)
     state = protocol.state_of(status)
     if status in ACTIVE:
@@ -363,7 +387,10 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     if compare is not None:
         hidden = f" ({compare['below']} below {compare['min_severity']} not shown)" if compare["below"] else ""
         line = f"New: {len(compare['new'])}{hidden} · fixed: {len(compare['fixed'])} · still open: {compare['open']}"
-        if not compare["baseline"]:
+        if compare.get("previous"):
+            line += (f" (compared with the previous run {compare['previous']}, as no baseline is accepted; "
+                     "accept_baseline(run_id) fixes what counts as known)")
+        elif not compare["baseline"]:
             line += " (no baseline yet; accept_baseline(run_id) stops reporting these again)"
         elif compare.get("baseline_from"):
             line += (f" (baseline of project {compare['baseline_from']['id']} “{compare['baseline_from']['name']}”, "
@@ -429,7 +456,8 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         else:
             lines.append("New issues (worst first):" if compare is not None else "Issues (worst first):")
             lines += _group_lines(shown, max_issues)
-        lines.append(f"NEXT: get_issue(id) for detail and screenshot; list_issues('{run_id}', new_only=true) for all; "
+        lines.append(f"NEXT: get_issue(issue_id='#...') for detail and screenshot; list_issues('{run_id}', "
+                     f"new_only=true) for every new one; "
                      "fix, then run again.")
     elif compare is not None and status == "failed" and not failed:
         lines.append(f"No new issues, but the run failed on blocking issues already in the baseline: "
@@ -468,7 +496,7 @@ def _coverage_lines(summary: dict[str, Any], run_id: str) -> list[str]:
     lines = []
     if pages:
         gaps = coverage.get("gaps", 0)
-        lines.append(f"COVERAGE: {len(pages)} pages. " + (
+        lines.append(f"COVERAGE: {coverage.get('count', len(pages))} pages. " + (
             "SCOPE COMPLETE: every requested check ran on each." if not gaps else
             f"SCOPE INCOMPLETE: {gaps} check(s) did not run somewhere; get_coverage('{run_id}') says which and why. "
             "Do not report those parts as tested."))
@@ -621,7 +649,10 @@ _SCENARIO_OBJECT = {"type": "object", "required": ["name", "steps"],
 # The real shape of `scenarios` for callers (the value itself is checked by parse_scenarios, whose errors say what
 # was wrong in one line rather than a validation dump).
 ScenariosArg = Annotated[Any, WithJsonSchema({
-    "description": "User journeys: " + SCENARIO_SHAPES + ". Call get_scenario_format once for the steps.",
+    "description": "User journeys: " + SCENARIO_SHAPES + ". Checks: expect_text, expect_no_text, expect_url, "
+                   "expect_title, expect_visible, expect_hidden, expect_value, expect_count, expect_status, "
+                   "expect_request and wait_for (there is no assert_*); a check passes only on what it names. "
+                   "Call get_scenario_format once for every step and value.",
     "anyOf": [{"type": "string"}, _SCENARIO_OBJECT,
               {"type": "array", "items": {"anyOf": [{"type": "string"}, _SCENARIO_OBJECT]}}, {"type": "null"}],
     "examples": [SCENARIO_EXAMPLE, [SCENARIO_EXAMPLE],
@@ -1165,11 +1196,12 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         return "\n".join(lines)
 
     @mcp.tool()
-    def get_issue(issue_id: str) -> str:
-        """Full detail of one issue: explanation, where it is, affected elements and the screenshot."""
-        issue = core.db.get("issues", issue_id.lstrip("#"))
+    def get_issue(issue_id: str = "", id: str = "") -> str:  # noqa: A002 (id: the name agents reach for)
+        """Full detail of one issue (issue_id, e.g. "#7e532486a882" as the run report shows it): explanation, where
+        it is, affected elements and the screenshot."""
+        issue = core.issue(issue_id or id)
         if issue is None:
-            return "Issue not found."
+            return "Issue not found." if (issue_id or id) else "Give issue_id, as the run report shows it (#...)."
         details = {k: v for k, v in (issue.get("details") or {}).items()
                    if k in ("rule", "elements", "html", "resource", "status", "form", "payload", "link", "missing",
                             "metrics", "step", "selector", "healed", "occurrences", "viewport", "ratio")}
@@ -1190,6 +1222,19 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         lines += ["", issue["description"]]
         if details:
             lines += ["", "Details:"] + [f"- {key}: {str(value)[:400]}" for key, value in details.items()]
+        by_page = raw.get("elements_by_page") or {}
+        if by_page:
+            lines += ["", "Elements per page:"] + [f"- {_path(url)}: {', '.join(map(str, found))[:300]}"
+                                                   for url, found in by_page.items()]
+        if issue.get("rule"):  # the same rule on other pages is a separate issue: list them with their elements
+            others = core.db.query("SELECT * FROM issues WHERE run_id = ? AND rule = ? AND id != ? "
+                                   "ORDER BY created_at LIMIT 10", [issue["run_id"], issue["rule"], issue["id"]])
+            if others:
+                lines += ["", f"Same rule on {len(others)} other page(s):"]
+                for other in others:
+                    found = (other.get("details") or {}).get("elements") or []
+                    lines.append(f"- {_path(other['url'])} #{other.get('ref') or other['id']}"
+                                 + (f": {', '.join(map(str, found[:5]))[:300]}" if found else ""))
         if issue["screenshot"]:
             lines += ["", f"Screenshot: {panel_url}/artifacts/{issue['screenshot']}",
                       f"Screenshot file: {core.settings.artifacts_dir / issue['screenshot']}"]
@@ -1778,7 +1823,9 @@ def coverage_text(summary: dict[str, Any], only_gaps: bool = False) -> str:
         if only_gaps and not skipped:
             continue
         line = f"{_path(page['url'])} (opened by {page.get('opened') or 'a scenario step'})"
-        if not only_gaps:
+        if page.get("answered"):
+            line += f": answered HTTP {page['answered']} (reported as an issue; nothing to check)"
+        elif not only_gaps:
             line += ": ran " + (", ".join(page.get("done") or []) or "nothing")
         lines.append(line)
         lines += [f"    not run: {check}: {why}" for check, why in skipped.items()]

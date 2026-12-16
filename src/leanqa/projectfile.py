@@ -127,9 +127,17 @@ class ScopeSpec(_Strict):
     selectors: list[str] = Field(default_factory=list)
 
 
+class ExpectedAnswer(_Strict):
+    """An answer the app gives on purpose (e.g. 404 for "nothing pending"): not reported as a failed request."""
+    path: str  # a path, * matches any part: /api/login/pending-company-selection, /api/orders/*/status
+    status: int | list[int]
+    method: str = ""  # any method when empty
+
+
 class NetworkSpec(_Strict):
     block_external: bool = True  # the browser sends nothing to hosts outside ``allow`` and the app's own host
     allow: list[str] = Field(default_factory=list)  # extra hosts; "*.example.com" matches subdomains
+    expected: list[ExpectedAnswer] = Field(default_factory=list)  # answers that are not failures
 
 
 class RoutesSpec(_Strict):
@@ -342,6 +350,11 @@ def split_settings(raw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
                 raise ProjectFileError(f"{key} needs the user's consent, so it cannot be set per run: ask the user, "
                                        "then update_project_settings")
             for_run[key] = value
+        elif key in ("checks", "paths", "selector", "follow_links"):
+            raise ProjectFileError(
+                f"{key} is not a setting: it is an argument of test_website / run_project ({key}=...), next to "
+                "settings. (settings.audits is different: it picks the page audits only, e.g. "
+                '{"audits": ["layout", "a11y"]}.)')
         else:
             raise ProjectFileError(
                 f"{key}: unknown setting. Per run, settings takes leanqa.yml keys ({', '.join(sorted(file_keys))}; "
@@ -418,6 +431,9 @@ signin:
 network:
   block_external: true      # the browser sends nothing outside the app's host and `allow`; blocked hosts are listed
   allow: ["*.example-cdn.com"]
+  expected:                 # answers the app gives on purpose: never reported as failed requests
+    - {path: /api/login/pending-company-selection, status: 404}   # "nothing pending"
+    - {path: /api/orders/*/status, method: PATCH, status: 409}      # * matches any part of the path
 routes:
   include: [/reports]       # always tested, even when nothing links there
   exclude: [/logout, /admin/danger, "/wp-login.php?action=logout"]   # a query names parameters it must have

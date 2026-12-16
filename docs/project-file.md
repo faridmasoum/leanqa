@@ -38,6 +38,9 @@ signin:
 network:
   block_external: true      # the browser sends nothing outside the app's host and `allow`
   allow: ["*.example-cdn.com"]
+  expected:                 # answers the app gives on purpose: never reported as failed requests
+    - {path: /api/login/pending-company-selection, status: 404}
+    - {path: /api/orders/*/status, method: PATCH, status: 409}
 routes:
   include: [/reports]       # always tested, even when nothing links there
   exclude: [/logout, /admin/danger]
@@ -127,6 +130,13 @@ stylesheet never stops a run: a page counts as empty only when it still shows no
 seconds, and a run stops before testing only when that empty start page's scripts were blocked. Forms
 whose action points at another host are not submitted.
 
+`network.expected` lists answers the app gives on purpose, such as a 404 that means "nothing pending":
+`path` (with `*` for any part), `status` (one or a list) and optionally `method`. Those answers are never
+reported as failed requests. Without it, a GET that answers 404 with a JSON body is reported as a `low`
+"API answers 404 with JSON" note, not as a failed request. A refused change (a 4xx to a request that
+is not GET) is not reported when the same request is sent again and succeeds, as in a
+confirm-then-retry flow, or when a later `expect_text` / `expect_visible` in the scenario passes.
+
 LeanQA sees only the browser. Mail, SMS, payments and queues sent by the server are the project's job:
 point them at local drivers in `app.env` (`MAIL_MAILER=log`, `QUEUE_CONNECTION=sync`, test payment
 keys).
@@ -149,6 +159,9 @@ Every route that was not tested gets a reason: `needs_signin`, `needs another ro
   page.
 - After a run, `accept_baseline(run_id)` (or `leanqa baseline accept <folder> [--run RUN_ID]`) records its issues as
   known. Later reports show only what is new, plus how many were fixed and how many are still open.
+  Before any baseline is accepted, a run is compared with the previous finished run of the same
+  project and paths, so `fixed` counts from the second run on. Issue ids (`#7e532486a882`) are derived
+  from what the issue is and where, so the same problem keeps its id from run to run.
   A run with nothing new answers in a few lines.
 - `report.min_severity` keeps lower findings out of the default answer; `list_issues` still shows them.
 

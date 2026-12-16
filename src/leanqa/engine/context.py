@@ -156,6 +156,9 @@ class RunContext:
     expected_requests: list[dict[str, Any]] = field(default_factory=list)
     # The page's answers since the scenario started (method, path, status, time), for expect_request.
     responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
+    answered_ok: set[tuple[str, str]] = field(default_factory=set)  # (method, path) answered < 400 in this run
+    opened: set[str] = field(default_factory=set)  # paths the scenarios opened (also when not audited)
+    concurrent: int = 0  # other runs that tested the same address while this one ran
     password_filled: bool = False  # a scenario step typed into a password field (it may be signing in itself)
     scenario_signed_in: bool = False  # ... and the password field went away after: the scenario signed in
     current_step: str = ""  # 'step 3 (click Save)' while a scenario step runs: the page state a finding was taken in
@@ -327,7 +330,14 @@ class RunContext:
             return value
         if isinstance(value, str):
             for secret in sorted(self.secrets, key=len, reverse=True):
-                if secret in value:
+                if secret not in value:
+                    continue
+                if secret.isalpha():
+                    # A secret that is an ordinary word (a test password "password", a cookie "admin") is masked
+                    # only where it stands as a value, so "Password field has no label" stays readable.
+                    value = re.sub(rf"(^|[=:→]\s*|[\"'“«‘])({re.escape(secret)})(?=$|[\"'”»’&;,\s])",
+                                   lambda m: m.group(1) + "••••", value)
+                else:
                     value = value.replace(secret, "••••")
             return value
         if isinstance(value, dict):
@@ -594,6 +604,11 @@ class RunContext:
             return ""
         return f"{self.current_step} of “{self.scenario}”" if self.scenario else self.current_step
 
+    def _ref(self, stable: str, fingerprint: str) -> str:
+        taken = {issue.get("ref") for issue in self.issues.values()}
+        ref = stable[:12]
+        return ref if ref not in taken else fingerprint[:12]
+
     async def add_issue(
         self,
         kind: str,
@@ -630,6 +645,14 @@ class RunContext:
             pages = known["details"].setdefault("pages", [known["url"]] if known["url"] else [])
             if url and url not in pages and len(pages) < 100:
                 pages.append(url)
+            found = (details or {}).get("elements") or list(elements or [])
+            if found and url and url != known["url"]:
+                # The same finding on another page is about that page's elements: keep a few of each.
+                by_page = known["details"].setdefault("elements_by_page", {})
+                if known["url"] and known["details"].get("elements") and not by_page:
+                    by_page[known["url"]] = list(known["details"]["elements"])[:5]
+                if url not in by_page and len(by_page) < 6:
+                    by_page[url] = list(found)[:5]
             if self.role and self.role not in known["details"].setdefault("roles", []):
                 known["details"]["roles"].append(self.role)
             where = self._step_label()
@@ -671,6 +694,8 @@ class RunContext:
             "fingerprint": fp,
             "rule": rule[:200],
             "stable": stable_key(raw),
+            # The id shown to people and agents: the same problem keeps it from run to run (the row id does not).
+            "ref": self._ref(stable_key(raw), fp),
             "status": "open",
             "created_at": time.time(),
         }

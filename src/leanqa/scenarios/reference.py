@@ -5,7 +5,7 @@ A scenario is YAML: {name, steps: [...], viewport?: desktop|tablet|mobile, tags?
 role names an account declared in the project file (signin.roles, see get_project_file_format): the scenario runs
 signed in as that role. Without a role it runs signed out (and crawls run once more for every declared role).
 Each step is a single-key mapping. TARGET is {role, name} | {label} | {placeholder} | {text} | {testid} |
-{css} | {xpath} (prefer role/label/text; they survive redesigns). Paths are relative to the project URL.
+{css} | {xpath} (prefer role/label/text; they survive redesigns). selector is accepted as another name for css. Paths are relative to the project URL.
 A TARGET may add frame: "part of the frame's address or name" (e.g. {label: Card number, frame: js.stripe.com})
 to look only inside that iframe; without it, a field not found on the page is looked for in every iframe.
 
@@ -20,14 +20,24 @@ Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - che
              - fill: {target: TARGET, value: "text"}     - select: {target: TARGET, value: "Option"}
              - upload: {target: TARGET, value: path/to/file}                - press: Enter
              - wait: 500 (ms)       - wait_for: TARGET   - screenshot: name
-Assertions   - expect_text: "words"          - expect_no_text: "words"      - expect_url: /part (or re:REGEX)
-             - expect_title: "words"         - expect_visible: TARGET       - expect_hidden: TARGET
-             - expect_value: {target: TARGET, value: "x"}                   - expect_count: {target: TARGET, value: 3}
+Assertions   Each waits up to the step timeout for the page to match, then fails. A check passes only on what it
+             names: it is never matched by similarity (a failed one names the closest element on the page instead).
+             - expect_text: "words"     the page's visible text contains the words (case-insensitive substring;
+                                        no regex). Also {text: "words"}.
+             - expect_no_text: "words"  the visible text does not contain them
+             - expect_url: /part        the address contains /part; re:REGEX matches a regular expression
+             - expect_title: "words"    the title contains the words; re:REGEX allowed
+             - wait_for: TARGET         an element is visible (e.g. wait_for: {text: "Order received"})
+             - expect_visible: TARGET   - expect_hidden: TARGET
+             - expect_value: {target: TARGET, value: "x"}   a field's value equals x
+             - expect_count: {target: TARGET, value: 3}     exactly that many matching elements
              - expect_status: 403 (or [401, 403])   the status of the last page opened or request sent
              - expect_request: {path: /login, method: POST, status: 422}   the page made that request and got that
                answer (status may be a list; path may hold *). Declared answers are expected from the scenario's
                first step on, so a refused form is never reported as a failed request. Without this step, a
-               400/409/422 on a form is still not reported when the next expect_text or expect_visible passes.
+               400/409/422 is still not reported when a later expect_text or expect_visible in the scenario
+               passes, or when the same request is sent again and succeeds (a confirm-then-retry flow).
+             There is no assert_* step: the checks are the expect_* steps and wait_for.
 HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: {title: "QA"}, as: session,
                          expect_status: 201, expect_json: {status: open}, save: {item_id: "$.id"}}
                sent with the scenario's cookies (as: session, the default) or none (as: anonymous); json or form

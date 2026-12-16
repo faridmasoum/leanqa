@@ -924,6 +924,10 @@ class LeanQA:
                               if options.get("kind") != "load" else [("Load test", ["load"])],
                               history=self._durations(project_id)),
         )
+        for other in self.contexts.values():  # runs against the same app load it at the same time
+            if _origin_of(other.base_url) == _origin_of(ctx.base_url):
+                other.concurrent += 1
+                ctx.concurrent += 1
         self.contexts[run_id] = ctx
         ctx.on_pause = lambda info: self._on_pause(run_id, project_id, info)
         ctx.on_user_action = lambda _item: self._changed(run_id)
@@ -1856,6 +1860,14 @@ class LeanQA:
         source = self.baseline_source(run["project_id"])
         baseline = {row["stable"]: row for row in self.db.query("SELECT * FROM baseline WHERE project_id = ?",
                                                                  [source["id"] if source else run["project_id"]])}
+        previous = None
+        if not baseline:  # nothing accepted yet: what the last comparable run found is what is known
+            previous = self._previous_run(run)
+            if previous is not None:
+                baseline = {(row["stable"] or row["fingerprint"]): row for row in self.db.query(
+                    "SELECT * FROM issues WHERE run_id = ?", [previous["id"]])}
+                for row in baseline.values():
+                    row["stable"] = row["stable"] or row["fingerprint"]
         visited = set(((run.get("summary") or {}).get("visited")) or [])
         current = {i["stable"] or i["fingerprint"] for i in issues}
         new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline]
@@ -1867,10 +1879,31 @@ class LeanQA:
         shown = [i for i in own if rank.get(i["severity"], 9) <= rank[minimum]]
         fixed = [b for b in baseline.values() if b["stable"] not in current
                  and (urlsplit(b["url"]).path.rstrip("/") or "/") in visited]
-        return {"baseline": len(baseline), "baseline_from": source, "new": new, "shown": shown,
+        return {"baseline": len(baseline) if previous is None else 0, "baseline_from": source,
+                "previous": previous["id"] if previous is not None else None, "new": new, "shown": shown,
                 "below": len(own) - len(shown),
                 "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third),
                 "site": len(site)}
+
+    def _previous_run(self, run: dict[str, Any]) -> dict[str, Any] | None:
+        """The latest finished run of the same project before ``run`` that tested the same part of it (the same
+        requested paths), so its issues are a fair comparison."""
+        scope = ((run.get("options") or {}).get("scope") or {}).get("paths") or []
+        for row in self.db.query(
+                "SELECT * FROM runs WHERE project_id = ? AND id != ? AND created_at < ? AND status IN "
+                "('passed', 'failed') ORDER BY created_at DESC LIMIT 20",
+                [run["project_id"], run["id"], run["created_at"]]):
+            if (((row.get("options") or {}).get("scope") or {}).get("paths") or []) == scope:
+                return row
+        return None
+
+    def issue(self, ref: str) -> dict[str, Any] | None:
+        """An issue by its row id or by the ref the reports show (#7e532486a882: the newest with that ref)."""
+        ref = str(ref or "").strip().lstrip("#")
+        if not ref:
+            return None
+        return self.db.get("issues", ref) or self.db.one(
+            "SELECT * FROM issues WHERE ref = ? ORDER BY created_at DESC LIMIT 1", [ref])
 
     def git_identity(self, project: dict[str, Any]) -> str:
         """What makes two checkouts the same app: the repository's shared git folder (every worktree of a clone has
@@ -1907,7 +1940,7 @@ class LeanQA:
         wanted = {i.lstrip("#") for i in issue_ids or []}
         count = 0
         for issue in rows:
-            if wanted and issue["id"] not in wanted:
+            if wanted and issue["id"] not in wanted and issue.get("ref") not in wanted:
                 continue
             self.db.insert("baseline", {
                 "project_id": run["project_id"], "stable": issue["stable"] or issue["fingerprint"],
@@ -1990,3 +2023,8 @@ class LeanQA:
         for run_id in list(self._managed):
             await self._stop_managed(run_id)
         await self.browser.shutdown()
+
+
+def _origin_of(url: str) -> str:
+    parts = urlsplit(url or "")
+    return f"{parts.scheme}://{parts.netloc}"

@@ -111,9 +111,23 @@ def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bo
     return scenarios
 
 
-def describe(scope: dict[str, Any]) -> str:
-    paths = ", ".join(scope.get("paths") or [])
+def describe(scope: dict[str, Any], visited: list[str] | None = None, audits: list[str] | None = None) -> str:
+    """The SCOPE line. ``visited``: the paths the run opened (pages a scenario went to outside the requested
+    paths are named, so "only /login" is not claimed of a run that opened more). ``audits``: the project's
+    page-audit setting, which narrows the checks listed."""
+    from ..projectfile import path_matches
+
+    wanted = scope.get("paths") or []
+    paths = ", ".join(wanted)
     line = ("the whole site" if not paths else f"only {paths}") + (" and the pages they link to inside those paths" if scope.get("follow_links") else "")
+    outside = [p for p in visited or [] if wanted and not any(path_matches(w.split("?")[0], p) for w in wanted)]
+    if outside:
+        line = (f"{paths} + pages the scenarios visited ({len(outside)}: {', '.join(outside[:5])}"
+                + (f" and {len(outside) - 5} more" if len(outside) > 5 else "")
+                + "; watched for errors and failed requests, page audits only inside the requested paths)")
     if scope.get("selector"):
         line += f", inside {scope['selector']}"
-    return line + f"; checks: {', '.join(scope.get('checks') or DEFAULT_CHECKS)}"
+    checks = list(scope.get("checks") or DEFAULT_CHECKS)
+    if audits is not None:
+        checks = [c for c in checks if c not in PAGE_AUDITS or c in audits]
+    return line + f"; checks: {', '.join(checks) or 'none'}"

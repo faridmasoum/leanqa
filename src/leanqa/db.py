@@ -39,9 +39,10 @@ CREATE TABLE IF NOT EXISTS issues (
     severity TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, description TEXT DEFAULT '',
     url TEXT DEFAULT '', screenshot TEXT DEFAULT '', details TEXT DEFAULT '{}',
     fingerprint TEXT NOT NULL, status TEXT DEFAULT 'open', created_at REAL NOT NULL,
-    rule TEXT DEFAULT '', stable TEXT DEFAULT ''
+    rule TEXT DEFAULT '', stable TEXT DEFAULT '', ref TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_issues_run ON issues(run_id);
+CREATE INDEX IF NOT EXISTS ix_issues_ref ON issues(project_id, ref);
 CREATE TABLE IF NOT EXISTS baseline (
     project_id TEXT NOT NULL, stable TEXT NOT NULL, rule TEXT DEFAULT '', severity TEXT DEFAULT '',
     title TEXT DEFAULT '', url TEXT DEFAULT '', run_id TEXT DEFAULT '', accepted_at REAL NOT NULL,
@@ -89,7 +90,7 @@ BOOL_COLUMNS = {"enabled", "remember", "cached"}
 # Columns added after the first release: databases created earlier get them on open (there are no migrations).
 ADDED_COLUMNS = {
     "questions": {"kind": "TEXT DEFAULT 'question'", "payload": "TEXT DEFAULT '{}'", "expects": "TEXT DEFAULT 'text'"},
-    "issues": {"rule": "TEXT DEFAULT ''", "stable": "TEXT DEFAULT ''"},
+    "issues": {"rule": "TEXT DEFAULT ''", "stable": "TEXT DEFAULT ''", "ref": "TEXT DEFAULT ''"},
     "runs": {"owner": "TEXT DEFAULT ''", "reason": "TEXT DEFAULT ''", "plan": "TEXT DEFAULT '[]'"},
 }
 

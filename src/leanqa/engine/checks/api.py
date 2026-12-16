@@ -287,19 +287,31 @@ class ApiChecks:
         }
 
 
-def _secret_fields(data: Any, depth: int = 0, found: set[str] | None = None) -> set[str]:
+# Objects that describe fields rather than hold their values: validation errors, rules, labels.
+DESCRIBING = re.compile(r"^(errors?|messages?|rules|validation(_?errors)?|violations|constraints|labels|"
+                        r"placeholders|hints|help|fields|schema|translations?|i18n|lang)$", re.I)
+RULE_TEXT = re.compile(r"^[a-z_]+(:[^\s|]+)?(\|[a-z_]+(:[^\s|]+)?)+$|^(required|nullable|string|confirmed)$", re.I)
+
+
+def _looks_like_text(value: str) -> bool:
+    """A sentence ("The password must be at least 8 characters.") or a rule ("required|min:8"), not a secret."""
+    return value.count(" ") >= 2 or bool(RULE_TEXT.match(value))
+
+
+def _secret_fields(data: Any, depth: int = 0, found: set[str] | None = None, describing: bool = False) -> set[str]:
     found = set() if found is None else found
     if depth > 6 or len(found) > 20:
         return found
     if isinstance(data, dict):
         for key, value in data.items():
             if SECRET_KEYS.match(str(key)) and isinstance(value, str) and len(value) >= 4:
-                found.add(str(key))
+                if not describing and not _looks_like_text(value):
+                    found.add(str(key))
             elif isinstance(value, (dict, list)):
-                _secret_fields(value, depth + 1, found)
+                _secret_fields(value, depth + 1, found, describing or bool(DESCRIBING.match(str(key))))
     elif isinstance(data, list):
         for item in data[:50]:
-            _secret_fields(item, depth + 1, found)
+            _secret_fields(item, depth + 1, found, describing)
     return found
 
 

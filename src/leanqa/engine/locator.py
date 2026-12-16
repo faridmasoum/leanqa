@@ -96,7 +96,8 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
     deadline = time.monotonic() + timeout_ms / 1000
     locators = build_locators(page, target)
 
-    remembered = ctx.db.one(
+    # A check must find what it names: neither a new similarity match nor an earlier one stands in for it.
+    remembered = heal and ctx.db.one(
         "SELECT healed FROM heals WHERE project_id = ? AND target_key = ?", [ctx.project["id"], target.key()]
     )
     remembered_locators: list[Locator] = []
@@ -136,7 +137,27 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
         healed = await _heal(page, target, ctx)
         if healed is not None:
             return healed
+    if not heal and target.words() and not target.frame:
+        closest = await _closest(page, target)
+        if closest:
+            raise TargetNotFound(f"could not find element: {target.describe()} (closest on the page: {closest}; "
+                                 f"checks are never matched by similarity)")
     raise TargetNotFound(f"could not find element: {target.describe()}")
+
+
+async def _closest(page: Page, target: Target) -> str:
+    """The most similar element, named in a failed check so the reader sees what the page shows instead."""
+    try:
+        candidates: list[dict[str, Any]] = await page.evaluate(js.HEAL_CANDIDATES)
+    except Exception:
+        return ""
+    if not candidates:
+        return ""
+    score, cand = rank_candidates(target, candidates)[0]
+    if score < 60:
+        return ""
+    label = cand.get("text") or cand.get("aria") or cand.get("label") or cand.get("placeholder") or cand["tag"]
+    return f"{cand['tag']} “{label[:80]}”, {score:.0f}%"
 
 
 def _frames(page: Page, wanted: str) -> list[Frame]:

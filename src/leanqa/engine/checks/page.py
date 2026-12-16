@@ -837,7 +837,8 @@ async def audit_page(page: Page, ctx: RunContext, audits: list[str] | None = Non
     if not page.url.startswith("http"):
         return
     # ``[]`` means "no audits" (just visit); ``None`` means "the project's default set".
-    names = audits if audits is not None else (ctx.project_settings.get("audits") or list(AUDIT_FUNCS))
+    chosen = ctx.project_settings.get("audits")
+    names = audits if audits is not None else (list(AUDIT_FUNCS) if chosen is None else list(chosen))
     names = [n for n in names if ctx.wants(n)]  # an agent that asked for some checks gets exactly those
     if not ctx.in_scope(page.url):
         return
@@ -895,7 +896,7 @@ async def audit_page(page: Page, ctx: RunContext, audits: list[str] | None = Non
             ctx.cover(page.url, label, "skipped", f"the check failed: {reason}")
             ctx.log(f"audit {name} skipped on {page.url}: {reason}", "warning")
     marker = (key, ctx.viewport, "vision")
-    if names and marker not in ctx.audited:
+    if "visual" in names and marker not in ctx.audited:  # how the page looks: part of the visual audit
         ctx.audited.add(marker)
         try:
             await vision_review(page, ctx)
