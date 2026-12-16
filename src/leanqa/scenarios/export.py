@@ -35,6 +35,13 @@ def _locator(target: Target) -> str:
     return f"{code}.nth({target.nth})" if target.nth is not None else f"{code}.first"
 
 
+def _scope_locator(target: Target) -> str:
+    """A text check's within: the last match (Playwright checks one element; last: N > 1 checks the last)."""
+    if target.last:
+        return _locator(target.model_copy(update={"nth": None})).removesuffix(".first") + ".last"
+    return _locator(target)
+
+
 def _pattern(value: Any) -> str:
     text = str(value)
     if text.startswith("re:"):
@@ -81,6 +88,10 @@ def _line(step: Step) -> str:
             return f"page.set_viewport_size({size!r})"
         case "screenshot":
             return f"page.screenshot(path={str(value or 'screenshot') + '.png'!r})"
+        case "expect_text" if step.target is not None:
+            return f"expect({_scope_locator(step.target)}).to_contain_text({str(value)!r})"
+        case "expect_no_text" if step.target is not None:
+            return f"expect({_scope_locator(step.target)}).not_to_contain_text({str(value)!r})"
         case "expect_text":
             return f"expect(page.get_by_text({str(value)!r}).first).to_be_visible()"
         case "expect_no_text":

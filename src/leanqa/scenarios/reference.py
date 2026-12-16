@@ -34,6 +34,9 @@ Assertions   Each waits up to the step timeout for the page to match, then fails
              - expect_text: "words"     the page's visible text contains the words (case-insensitive substring;
                                         no regex). Also {text: "words"}.
              - expect_no_text: "words"  the visible text does not contain them (waits for it to go)
+             Both take {text: "words", within: TARGET, last: N}: only the text of the elements TARGET
+               matches (the last N of them), e.g. the newest chat reply, not the whole transcript:
+               expect_no_text: {text: "Saturday", within: {css: .message}, last: 1}
              - expect_url: /part        the address contains /part; re:REGEX matches a regular expression
              - expect_title: "words"    the title contains the words; re:REGEX allowed
              - wait_for: TARGET         an element is visible (e.g. wait_for: {text: "Order received"})

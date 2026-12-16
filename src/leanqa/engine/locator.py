@@ -169,7 +169,7 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
         if closest:
             raise TargetNotFound(f"could not find element: {target.describe()} (closest on the page: {closest}; "
                                  f"checks are never matched by similarity){tried}")
-    raise TargetNotFound(f"could not find element: {target.describe()}{tried}")
+    raise TargetNotFound(f"could not find element: {target.describe()}{tried}" + await _what_is_there(page, target))
 
 
 MODAL = '[aria-modal="true"], dialog:modal'
@@ -329,6 +329,42 @@ async def _closest(page: Page, target: Target) -> str:
         return (f"{cand['tag']} with {attr}=“{target.testid}”, the same test id in another attribute: set "
                 f"testid_attribute: {attr}")
     return f"{cand['tag']} “{label[:80]}”, {score:.0f}%"
+
+
+FIELD_ROLES = {"textbox", "searchbox", "combobox", "spinbutton"}
+CONTROL_ROLES = FIELD_ROLES | {"button", "checkbox", "radio", "switch", "tab", "menuitem", "link", "slider"}
+
+
+async def _what_is_there(page: Page, target: Target, limit: int = 5) -> str:
+    """After any not-found: the visible fields and buttons nearest to what was asked, so a wrong name, or a field
+    that only shows after a toggle ("Type a message" opens the chat input), is plain from the failure alone."""
+    try:
+        candidates: list[dict[str, Any]] = await page.evaluate(js.HEAL_CANDIDATES)
+    except Exception:
+        return ""
+    controls = [c for c in candidates if c.get("role") in CONTROL_ROLES]
+    if not controls:
+        return ". No field or button is visible on the page"
+    ranked = [cand for _score, cand in rank_candidates(target, controls)] if target.words() else controls
+    fields = [c for c in ranked if c.get("role") in FIELD_ROLES]
+    others = [c for c in ranked if c.get("role") not in FIELD_ROLES]
+    wants_field = bool(target.placeholder or target.label or target.role in FIELD_ROLES)
+    shown = (fields + others if wants_field else ranked)[:limit]
+    text = ". On the page: " + "; ".join(_describe_candidate(c) for c in shown)
+    if wants_field and not fields:
+        text += (". No text field is visible: it may show only after a click on one of these (use that click as "
+                 "the step before, then fill)")
+    return text
+
+
+def _describe_candidate(cand: dict[str, Any]) -> str:
+    role = cand.get("role") or cand.get("tag") or "element"
+    if cand.get("placeholder"):
+        return f"{role} placeholder “{cand['placeholder'][:60]}”"
+    name = cand.get("aria") or cand.get("label") or cand.get("text") or cand.get("title") or cand.get("name")
+    if name:
+        return f"{role} “{' '.join(str(name).split())[:60]}”"
+    return f"{role} #{cand['dom_id'][:40]}" if cand.get("dom_id") else role
 
 
 def _frames(page: Page, wanted: str) -> list[Frame]:

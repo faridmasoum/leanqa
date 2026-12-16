@@ -492,6 +492,36 @@ LOGIN_PROBE = r"""
 }
 """
 
+# Error and validation messages showing now (alerts, field errors, toasts, red bubbles), short ones only, newest
+# last: a failed check quotes them, since they often say why ("the kitchen does not operate on Saturdays").
+VISIBLE_ERRORS = r"""
+() => {
+  const q = window.__leanqa;
+  const sel = '[role=alert],[aria-live=assertive],.error,.errors,.alert-danger,.alert-error,.invalid-feedback,' +
+    '.text-danger,.text-red-500,.text-red-600,.toast-error,[class*="error" i],[class*="invalid" i],' +
+    '[class*="danger" i],[data-error],[aria-invalid=true]';
+  const out = [];
+  const add = (text) => {
+    text = (text || '').replace(/\s+/g, ' ').trim();
+    if (text.length >= 3 && text.length <= 200 && !out.includes(text) && !out.some((t) => t.includes(text)))
+      out.push(text);
+  };
+  for (const el of document.querySelectorAll(sel)) {
+    if (el.closest('[data-leanqa-hud]') || !q.visible(el)) continue;
+    if (el.matches('input,select,textarea,[aria-invalid=true]')) {
+      for (const id of (el.getAttribute('aria-errormessage') || el.getAttribute('aria-describedby') || '').split(/\s+/)) {
+        const msg = id && document.getElementById(id);
+        if (msg && q.visible(msg)) add(msg.innerText);
+      }
+      continue;
+    }
+    if (el.querySelector('form, main, nav, input, select, textarea')) continue;  // a container, not the message
+    add(el.innerText);
+  }
+  return out.slice(-3);
+}
+"""
+
 # Dialogs, sheets and banners that sit on top of the page (install prompts, cookie banners, promotions, ...).
 OVERLAY_PROBE = r"""
 () => {
@@ -765,7 +795,18 @@ LOADING = r"""
     const controls = el.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea').length;
     if (controls) continue;
     if (el.getAttribute('aria-busy') === 'true' && big(el)) return text || 'busy';
-    if (el.getAttribute('role') === 'progressbar' && (big(el.parentElement || el) || words.test(text))) return text || 'progress bar';
+    if (el.getAttribute('role') === 'progressbar') {
+      // A bar with a value (step 2 of 4, an upload at 40%) is progress, not a loader, unless it is busy or sits on
+      // a layer over the page. A bar with no value is a loader when it fills its area or says it is loading.
+      const busy = !!el.closest('[aria-busy=true]');
+      let layer = false;
+      for (let a = el.parentElement; a && a !== document.body; a = a.parentElement) {
+        const pos = getComputedStyle(a).position;
+        if ((pos === 'fixed' || pos === 'absolute') && big(a)) { layer = true; break; }
+      }
+      const valued = el.hasAttribute('aria-valuenow') || (el.tagName === 'PROGRESS' && el.hasAttribute('value'));
+      if (busy || layer || (!valued && (big(el.parentElement || el) || words.test(text)))) return text || 'progress bar';
+    }
     if (text && text.length <= 80 && words.test(text) && (big(el) || getComputedStyle(el).position === 'fixed')) return text;
   }
   return '';

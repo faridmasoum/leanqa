@@ -324,7 +324,7 @@ async def test_one_page_count_in_the_report(core, site):
 
 def test_text_checks_take_one_text_and_say_which_forms_work():
     assert Step.parse({"expect_text": {"text": "Order received"}}).value == "Order received"
-    with pytest.raises(ValueError, match=r'expect_text: "words" \(or \{text: "words"\}\)'):
+    with pytest.raises(ValueError, match=r'expect_text: "words" \(or \{text: "words", within: TARGET, last: N\}\)'):
         Step.parse({"expect_text": ["Order", "received"]})
 
 

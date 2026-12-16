@@ -131,6 +131,7 @@ class RunContext:
     stay_under: str = ""  # a crawl step's ``stay_under``: neither links nor clicks lead out of this area  # values never written to logs, events, issues or reports
     untested: dict[str, dict[str, str]] = field(default_factory=dict)  # path -> {reason, role, url}
     decisions: dict[str, Any] = field(default_factory=dict)  # answers given once, before the browser started
+    declined: set[str] = field(default_factory=set)  # request kinds the agent declined: never asked again this run
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     # Paused by a person (test bar, panel, closing the window) or by the agent: the run holds at its next checkpoint
     # until resumed or cancelled. ``paused`` describes the pause: by, reason, at, progress when it started.
@@ -150,6 +151,7 @@ class RunContext:
     # What LeanQA did on the open page since the scenario last opened an address (dialogs closed or left open, how
     # the address was opened): a failed check says it, so a dialog LeanQA closed is never mistaken for an app bug.
     page_actions: list[str] = field(default_factory=list)
+    last_goto: str = ""  # the address the scenario's last goto asked for (a failure says if the app moved)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     command_answers: dict[str, bool] = field(default_factory=dict)  # command step -> allowed, asked once a run
     expected_status: dict[str, set[int]] = field(default_factory=dict)  # url key -> statuses a scenario expects
@@ -535,10 +537,16 @@ class RunContext:
         title = (f"A proxy in front of the app is rate-limiting the test (HTTP {status}, {proxy})" if proxy
                  else f"The app is rate-limiting the test (HTTP {status})" if self.same_origin(url)
                  else f"{host} is rate-limiting the test (HTTP {status})")
+        limits = limit_headers(headers or {})
+        group = route_group(url)
         self.notice(
             "throttled", title,
             f"{url} answered HTTP {status}; it was answered by {who}"
-            + (f" (response headers: {evidence})" if evidence else "") + f". LeanQA waited {seconds:.0f}s and "
+            + (f" (response headers: {evidence})" if evidence else "")
+            + (f". Its limit headers: {limits}" if limits else ". It sent no rate-limit headers")
+            + (f". The limit applies to the routes under {group} (the app's rate limiter for that route group, "
+               "e.g. a throttle middleware or a limiter on the API router)" if group else "")
+            + f". LeanQA waited {seconds:.0f}s and "
             f"slowed down to about {self.page_delay_ms / 1000:.1f}s between pages. "
             + ("The limit belongs to the tunnel or CDN, not to the app: use a direct address, or raise the proxy's "
                "limit, for a faster test. " if proxy else
@@ -778,6 +786,24 @@ def rule_of(title: str) -> str:
     text = QUOTED.sub("…", title)
     text = re.sub(r"\d+(\.\d+)?", "#", text)
     return re.sub(r"\s+", " ", text).strip()[:160]
+
+
+LIMIT_HEADER = re.compile(r"^(retry-after|x-ratelimit-[\w-]+|ratelimit(-[\w-]+)?|x-rate-limit-[\w-]+)$", re.I)
+
+
+def limit_headers(headers: dict[str, str]) -> str:
+    """The rate-limit headers of a 429 answer (Retry-After, X-RateLimit-*, RateLimit-*), as "name: value, ..."."""
+    found = [f"{name}: {str(value)[:60]}" for name, value in headers.items() if LIMIT_HEADER.match(name)]
+    return ", ".join(sorted(found)[:6])
+
+
+def route_group(url: str) -> str:
+    """The first two parts of the path, as a pattern (/api/login/pending-company-selection -> /api/login/*): the
+    group of routes a rate limiter is usually set for. "" for the start page."""
+    parts = [p for p in urlsplit(url).path.split("/") if p]
+    if not parts:
+        return ""
+    return "/" + "/".join(parts[:2]) + ("/*" if len(parts) > 2 else "")
 
 
 def stable_key(raw: str) -> str:

@@ -594,7 +594,14 @@ class LeanQA:
                 "severity": row["severity"], "rule": row.get("rule") or "", "kind": row["kind"],
                 "title": row["title"], "url": row["url"], "selector": selectors[0] if selectors else "",
                 "selectors": selectors, "role": roles[0] if roles else "", "roles": roles, "origin": item_origin,
-                "status": row.get("status") or "open", "scenario": row.get("scenario") or "", "evidence": evidence,
+                "status": row.get("status") or "open", "scenario": row.get("scenario") or "",
+                # what get_issue prints, at the top level too: the explanation, where in the run, the screenshot
+                "message": row["description"], "step": details.get("step"),
+                "after_step": details.get("after_step") or "", "occurrences": int(details.get("occurrences") or 1),
+                "screenshot": f"/artifacts/{row['screenshot']}" if row.get("screenshot") else "",
+                "screenshot_file": str(self.settings.artifacts_dir / row["screenshot"]) if row.get("screenshot")
+                else "",
+                "evidence": evidence,
             })
         out.sort(key=lambda i: order.index(i["severity"]))
         return {"run_id": run_id, "status": run["status"], "count": len(out), "issues": out}
@@ -1875,6 +1882,9 @@ class LeanQA:
             raise ValueError("the answer is empty; give one, or decline")
         status = "declined" if decline else "answered"
         self.db.update("questions", question_id, {"status": status, "answer": "" if decline else answer})
+        ctx = self.contexts.get(row["run_id"])
+        if decline and ctx is not None:
+            ctx.declined.add(row.get("kind") or "")  # one decline is the answer for the run (see engine.auth)
         waiter = self._waiters.get(f"{row['run_id']}:question:{question_id}")
         if waiter and not waiter.done():
             waiter.set_result(None if decline else answer)
@@ -1943,13 +1953,27 @@ class LeanQA:
                 return row
         return None
 
-    def issue(self, ref: str) -> dict[str, Any] | None:
-        """An issue by its row id or by the ref the reports show (#7e532486a882: the newest with that ref)."""
+    def issue(self, ref: str, run_id: str = "") -> dict[str, Any] | None:
+        """An issue by its row id or by the ref the reports show (#7e532486a882). A ref is the same problem from run
+        to run, so it names one row only with ``run_id``; without it, the newest."""
         ref = str(ref or "").strip().lstrip("#")
         if not ref:
             return None
-        return self.db.get("issues", ref) or self.db.one(
-            "SELECT * FROM issues WHERE ref = ? ORDER BY created_at DESC LIMIT 1", [ref])
+        row = self.db.get("issues", ref)
+        if row is not None:
+            return row
+        if run_id:
+            return self.db.one("SELECT * FROM issues WHERE ref = ? AND run_id = ? ORDER BY created_at DESC LIMIT 1",
+                               [ref, run_id])
+        return self.db.one("SELECT * FROM issues WHERE ref = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", [ref])
+
+    def issue_history(self, issue: dict[str, Any], limit: int = 5) -> list[dict[str, Any]]:
+        """The same issue (same ref) in the project's other runs, newest first."""
+        if not issue.get("ref"):
+            return []
+        return self.db.query("SELECT * FROM issues WHERE project_id = ? AND ref = ? AND run_id != ? "
+                             "ORDER BY created_at DESC LIMIT ?",
+                             [issue["project_id"], issue["ref"], issue["run_id"], limit])
 
     def git_identity(self, project: dict[str, Any]) -> str:
         """What makes two checkouts the same app: the repository's shared git folder (every worktree of a clone has

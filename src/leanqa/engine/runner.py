@@ -25,7 +25,7 @@ from .checks.monitor import PageMonitor
 from .checks.page import audit_page
 from .context import RunCancelled, RunContext, issue_origin, route_key, url_key
 from .crawler import BrowserGone, _body_excerpt, crawl, is_closed_error, settle
-from .locator import TargetNotFound, resolve
+from .locator import TargetNotFound, build_locators, resolve, testid_attribute
 
 NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
 NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision"}
@@ -532,7 +532,8 @@ def _secret_label(step: Step) -> str:
 
 
 async def _auto_signin(ctx: RunContext, session: BrowserSession) -> None:
-    """Without sign-in steps: when the start page is a sign-in screen, sign in now, before any scenario."""
+    """Without sign-in steps: when the start page is a sign-in screen, sign in now, before any scenario. When only
+    the agent's own scenarios run, this uses known details only and never asks (see auth._not_asking)."""
     if not ctx.base_url.startswith("http") or ctx.project_settings.get("auto_signin") is False:
         return
     page = await session.acquire_page()
@@ -933,6 +934,8 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                     raise BrowserGone("the browser was closed during this scenario, so it could not finish") from exc
                 record["status"] = "failed"
                 record["error"] = _explain(exc)
+                if isinstance(exc, TargetNotFound) and not page.is_closed():
+                    record["error"] += await _before(ctx, page)  # what the page shows instead, errors included
                 log = getattr(exc, "call_log", "") or call_log(exc)
                 if log:
                     record["call_log"] = log
@@ -1159,6 +1162,37 @@ async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], d
         await ctx.checkpoint()
 
 
+async def _scoped_text(page: Page, target: Any, ctx: RunContext) -> str:
+    """The visible text of the elements a text check's ``within`` names: all of them, or the last N."""
+    for locator in build_locators(page, target, testid_attribute(ctx)):
+        try:
+            if not await locator.count():
+                continue
+            texts = await locator.all_inner_texts()
+        except Exception:
+            continue
+        if target.last:
+            texts = texts[-target.last:]
+        elif target.nth is not None:
+            texts = texts[target.nth:target.nth + 1]
+        return "\n".join(texts)
+    return ""
+
+
+def _scope_name(target: Any) -> str:
+    plain = target.model_copy(update={"last": None})
+    if target.last:
+        return f"the last {target.last if target.last > 1 else ''} {plain.describe()}".replace("  ", " ")
+    return plain.describe()
+
+
+async def _scope_shows(page: Page, target: Any, ctx: RunContext) -> str:
+    if target is None:
+        return ""
+    shown = " ".join((await _scoped_text(page, target, ctx)).split())
+    return f". It shows «{shown[:159] + '…' if len(shown) > 160 else shown}»" if shown else ". It shows no text"
+
+
 def _matches(actual: str, expected: str) -> bool:
     if expected.startswith("re:"):
         return re.search(expected[3:], actual) is not None
@@ -1207,6 +1241,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             wanted = ctx.resolve(str(options.get("path") or options.get("url") or "/"))
             expected = statuses(options["expect_status"]) if "expect_status" in options else None
             ctx.page_actions = []
+            ctx.last_goto = wanted
             if expected is not None:
                 ctx.expected_status[url_key(wanted)] = set(expected)
                 # The status is what is tested: open the address itself, so the answer is the document's own.
@@ -1337,14 +1372,17 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
         case "expect_text":
             text = str(value)
             async def has_text() -> bool:
+                if target is not None:
+                    return text.lower() in (await _scoped_text(page, target, ctx)).lower()
                 if await page.get_by_text(text).first.is_visible():
                     return True
                 body = await page.evaluate("() => document.body ? document.body.innerText : ''")
                 return text.lower() in body.lower()
             if not await _wait_until(has_text, timeout):
-                raise StepFailed(f"expected to see the text “{text}” but it is not on the page after waiting "
+                where = f"in {_scope_name(target)}" if target is not None else "on the page"
+                raise StepFailed(f"expected to see the text “{text}” but it is not {where} after waiting "
                                  f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer)"
-                                 + await _before(ctx, page))
+                                 + await _scope_shows(page, target, ctx) + await _before(ctx, page))
         case "expect_request" | "expect_response":
             from .checks.monitor import request_matches
 
@@ -1372,12 +1410,18 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             text = str(value)
             await page.wait_for_timeout(300)  # let the step before it start its change
             async def gone() -> bool:
+                if target is not None:
+                    return text.lower() not in (await _scoped_text(page, target, ctx)).lower()
                 body = await page.evaluate("() => document.body ? document.body.innerText : ''")
                 return text.lower() not in body.lower()
             if not await _wait_until(gone, timeout):
-                raise StepFailed(f"the text “{text}” should not be on the page, but it is still there after waiting "
-                                 f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer)"
-                                 + await _before(ctx, page))
+                where = f"in {_scope_name(target)}" if target is not None else "on the page"
+                hint = "" if target is not None else (
+                    ". It checks the whole page, earlier messages included: {text: ..., within: TARGET, last: 1} "
+                    "checks only the newest")
+                raise StepFailed(f"the text “{text}” should not be {where}, but it is still there after waiting "
+                                 f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer){hint}"
+                                 + await _scope_shows(page, target, ctx) + await _before(ctx, page))
         case "expect_url":
             expected = str(value)
             async def url_ok() -> bool:
@@ -1540,7 +1584,38 @@ async def _before(ctx: RunContext, page: Page) -> str:
         open_now = [overlays._quote(o, 60) for o in await overlays.probe(page)]
         done = [a for a in done if a not in left or any(f"«{q}»" in a for q in open_now)]
     note = f". Before this check LeanQA {'; '.join(done)}" if done else ""
-    return note + f". The page is now {page.url}" + await _page_gist(page)
+    return (note + f". The page is now {page.url}" + _route_note(ctx, page.url) + await _page_gist(page)
+            + await _visible_errors(page))
+
+
+def _route_note(ctx: RunContext, url: str) -> str:
+    """Which page this is, when the address alone hides it: the start page reached with a query (``/?diet=2``
+    is still the home page, not a filtered list), or an address the app moved to from the one the scenario opened."""
+    parts = urlsplit(url)
+    path = parts.path or "/"
+    asked = urlsplit(ctx.last_goto) if ctx.last_goto else None
+    if asked is not None and ctx.same_origin(ctx.last_goto) and (asked.path.rstrip("/") or "/") != (
+            path.rstrip("/") or "/"):
+        moved = f" (the scenario opened {asked.path or '/'}; the app moved to {path})"
+    else:
+        moved = ""
+    if path == "/" and parts.query:
+        return moved + f", the start page (/) with the query ?{parts.query[:60]}, not another page"
+    if path == "/":
+        return moved + ", the start page"
+    return moved
+
+
+async def _visible_errors(page: Page) -> str:
+    """The error or validation messages on screen at a failure: often the reason itself."""
+    try:
+        found = await page.evaluate(js.VISIBLE_ERRORS)
+    except Exception:
+        return ""
+    if not found:
+        return ""
+    quoted = "; ".join(f"«{text[:160]}»" for text in found[-2:])
+    return f". The page shows {'an error' if len(found) == 1 else 'errors'}: {quoted}"
 
 
 async def _page_gist(page: Page) -> str:

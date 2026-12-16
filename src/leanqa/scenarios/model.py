@@ -86,7 +86,9 @@ COMMAND_KEYS = {"run", "expect_exit", "timeout_ms", "save", "cwd"}
 RETRY_KEYS = {"status", "json", "timeout_ms", "every_ms", "resend"}
 
 TARGET_KEYS = ("testid", "role", "name", "label", "placeholder", "text", "alt", "title", "css", "xpath")
-TARGET_OPTIONS = ("exact", "nth", "frame")
+TARGET_OPTIONS = ("exact", "nth", "frame", "last")
+# Text checks that can be scoped to some elements (within: TARGET, last: N), e.g. the newest chat message only.
+SCOPED_TEXT = ("expect_text", "expect_no_text")
 
 
 def did_you_mean(word: str, choices: Any) -> str:
@@ -115,6 +117,7 @@ class Target(BaseModel):
     exact: bool = False
     nth: int | None = None
     frame: str | None = None  # part of an iframe's address or name: look only in that frame
+    last: int | None = None  # only in a text check's within: the last N matches (the newest messages)
 
     @model_validator(mode="before")
     @classmethod
@@ -137,6 +140,8 @@ class Target(BaseModel):
     def _has_selector(self) -> Target:
         if not any(getattr(self, key) for key in TARGET_KEYS):
             raise ValueError("target needs one of: " + ", ".join(TARGET_KEYS))
+        if self.last is not None and self.last < 1:
+            raise ValueError(f"last is how many of the last matches count (1 or more), got {self.last}")
         return self
 
     @classmethod
@@ -162,6 +167,8 @@ class Target(BaseModel):
         parts = [f"{key}={getattr(self, key)!r}" for key in TARGET_KEYS if getattr(self, key)]
         if self.frame:
             parts.append(f"frame={self.frame!r}")
+        if self.last:
+            parts.append(f"last={self.last}")
         return ", ".join(parts)
 
     def words(self) -> str:
@@ -220,7 +227,12 @@ class Step(BaseModel):
         else:
             if isinstance(body, dict) and set(body) == {"value"}:
                 body = body["value"]
+            if action in SCOPED_TEXT and isinstance(body, dict) and ("within" in body or "last" in body):
+                target, body = _text_scope(action, body)
             value = _check_value(action, body)
+        if target is not None and target.last is not None and action not in SCOPED_TEXT:
+            raise ValueError(f"{action}: last is only for the within of expect_text and expect_no_text; to pick one "
+                             "of several matches use nth (0 is the first)")
         return cls(action=action, target=target, value=value, note=note)
 
     def to_raw(self) -> dict[str, Any]:
@@ -230,6 +242,8 @@ class Step(BaseModel):
             body: Any = {"target": target, "value": self.value}
         elif takes_target:
             body = target
+        elif target is not None:  # a scoped text check
+            body = {"text": self.value, "within": target}
         else:
             body = self.value
         raw = {self.action: body}
@@ -238,6 +252,8 @@ class Step(BaseModel):
         return raw
 
     def label(self) -> str:
+        if self.target is not None and self.action in SCOPED_TEXT:
+            return f"{self.action} {_short(self.value)} within {self.target.describe()}"
         if self.target is not None:
             text = f"{self.action} {self.target.describe()}"
             if self.value is not None:
@@ -282,8 +298,10 @@ def has_template(text: str) -> bool:
 
 
 TEXT_CHECKS = {
-    "expect_text": 'expect_text: "words" (or {text: "words"}): the visible text contains them, case-insensitive',
-    "expect_no_text": 'expect_no_text: "words" (or {text: "words"}): the visible text does not contain them',
+    "expect_text": 'expect_text: "words" (or {text: "words", within: TARGET, last: N}): the visible text contains '
+                   'them, case-insensitive',
+    "expect_no_text": 'expect_no_text: "words" (or {text: "words", within: TARGET, last: N}): the visible text '
+                      'does not contain them',
     "expect_title": 'expect_title: "words" or "re:REGEX" (or {text: ...})',
     "expect_url": 'expect_url: /part or "re:REGEX" (or {url: ...})',
 }
@@ -302,6 +320,27 @@ def _millis(action: str, value: Any, limit: int, what: str = "") -> int:
                          + (". For something that becomes true later use wait_until: {text: ..., timeout_ms: ...}"
                             if action == "wait" else ""))
     return number
+
+
+def _text_scope(action: str, body: dict[str, Any]) -> tuple[Target, Any]:
+    """{text, within: TARGET, last: N} of expect_text / expect_no_text: only those elements' text is checked."""
+    body = dict(body)
+    unknown = set(body) - {"text", "within", "last"}
+    if unknown:
+        raise ValueError(f"{action} does not know {', '.join(sorted(unknown))}; it takes text, within (a target) "
+                         "and last (how many of the last matches, e.g. 1 for the newest message)")
+    if body.get("within") in (None, ""):
+        raise ValueError(f"{action}: last needs within, the elements it counts from (e.g. within: {{css: .message}})")
+    within = body.pop("within")
+    target = Target.parse(within)
+    if "last" in body:
+        last = body.pop("last")
+        if isinstance(last, bool) or not str(last).strip().isdigit() or int(last) < 1:
+            raise ValueError(f"{action}: last is how many of the last matches count (1 or more), got {last!r}")
+        target = target.model_copy(update={"last": int(last)})
+    if target.last is not None and target.nth is not None:
+        raise ValueError(f"{action}: within takes nth or last, not both")
+    return target, body.get("text")
 
 
 def _check_value(action: str, value: Any) -> Any:
