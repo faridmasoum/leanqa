@@ -212,3 +212,33 @@ def test_killed_server_leaves_an_interrupted_run_that_resumes(tmp_path, demo_url
             server.wait(timeout=20)
         except subprocess.TimeoutExpired:
             server.kill()
+
+
+def test_a_stop_that_hangs_is_ended_by_the_watchdog(tmp_path):
+    from leanqa.serverlock import shutdown_watchdog
+
+    shutdown_watchdog(tmp_path, 0.1)  # no lock held here (a test, an embedding program): nothing is armed
+    time.sleep(0.3)
+    hung = subprocess.Popen([sys.executable, "-c", (
+        "import sys, time; from pathlib import Path; from leanqa.serverlock import ServerLock, shutdown_watchdog\n"
+        "home = Path(sys.argv[1]); ServerLock(home).acquire(port=7003, host='127.0.0.1')\n"
+        "shutdown_watchdog(home, 0.5)\n"
+        "time.sleep(60)  # a shutdown step that never returns\n"), str(tmp_path)])
+    assert hung.wait(timeout=20) == 0
+    log = (tmp_path / LOG_NAME).read_text()
+    assert "ended by the watchdog" in log, log
+    again = ServerLock(tmp_path)
+    again.acquire(port=7003, host="127.0.0.1", wait_s=0)  # the lock is free at once
+    again.release()
+
+
+def test_the_server_releases_its_lock_when_it_stops(tmp_path):
+    from leanqa.serverlock import release_held
+
+    lock = ServerLock(tmp_path)
+    lock.acquire(port=7004, host="127.0.0.1")
+    release_held()  # the end of the app's shutdown, before uvicorn re-raises the signal
+    log = (tmp_path / LOG_NAME).read_text()
+    assert "stopped: pid" in log, log
+    lock.release()  # leanqa up's own release afterwards does nothing more
+    assert (tmp_path / LOG_NAME).read_text().count("stopped: pid") == 1

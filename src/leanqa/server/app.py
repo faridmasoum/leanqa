@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import __version__
+from .. import __version__, serverlock
 from ..ai.client import normalize_base_url
 from ..config import Settings, mask_secret
 from ..core import ACTIVE, EDITABLE_SETTINGS, LeanQA, NotFound
@@ -135,6 +135,9 @@ class AgentAnswer(BaseModel):
     decline: bool = False
 
 
+SHUTDOWN_S = 20.0  # how long stopping runs, apps and the browser may take when the server stops
+
+
 def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> FastAPI:
     core = core or LeanQA(settings)
     settings = core.base_settings
@@ -149,9 +152,18 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
-        async with mcp.session_manager.run():
-            yield
-        await core.shutdown()
+        try:
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            # Stopping must end the process: a server stuck in shutdown keeps the data folder locked and the next
+            # start is refused. The watchdog ends it if the steps below do not return in time.
+            serverlock.shutdown_watchdog(core.settings.home)
+            try:
+                await asyncio.wait_for(core.shutdown(), timeout=SHUTDOWN_S)
+            except TimeoutError:
+                serverlock.log(core.settings.home, f"shutdown took longer than {SHUTDOWN_S:g}s: stopped without it")
+            serverlock.release_held()
 
     app = FastAPI(title="LeanQA", version=__version__, lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json")
     app.state.core = core
@@ -658,13 +670,26 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     async def events(ws: WebSocket) -> None:
         await ws.accept()
         queue = core.hub.subscribe()
+
+        async def closed() -> None:
+            while (await ws.receive())["type"] != "websocket.disconnect":
+                pass
+
+        # Wait for the next event or for the connection to close (the tab is closed, or the server is stopping and
+        # closes it): waiting on the queue alone kept a stopping server alive as long as a panel tab was open.
+        closing = asyncio.ensure_future(closed())
         try:
             while True:
-                event = await queue.get()
-                await ws.send_json(event)
+                getter = asyncio.ensure_future(queue.get())
+                done, _ = await asyncio.wait({getter, closing}, return_when=asyncio.FIRST_COMPLETED)
+                if getter not in done:
+                    getter.cancel()
+                    break
+                await ws.send_json(getter.result())
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            closing.cancel()
             core.hub.unsubscribe(queue)
 
     @app.websocket("/ws/runs/{run_id}/screen")

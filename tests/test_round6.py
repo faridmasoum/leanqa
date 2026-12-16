@@ -207,3 +207,24 @@ def test_one_coverage_verdict_for_every_report():
     assert coverage_verdict(_summary(0, [NONE]))["state"] == "no_checks"
     xml = junit({"results": [], "issues": [], "summary": _summary(3, ["a11y"]), "project": {"name": "p"}})
     assert '<property name="coverage" value="incomplete"/>' in xml and 'name="coverage.gaps" value="3"' in xml
+
+
+# --- round 6b: a closed panel tab does not keep the live-events socket (and a stopping server) waiting --------------
+def test_the_live_events_socket_ends_when_the_tab_closes(settings, db):
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from leanqa.server.app import create_app
+
+    core = LeanQA(settings, db)
+    with TestClient(create_app(core=core), base_url="http://localhost") as client:
+        with client.websocket_connect("/ws"):
+            deadline = time.monotonic() + 5
+            while not core.hub._subscribers and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert core.hub._subscribers
+        deadline = time.monotonic() + 5
+        while core.hub._subscribers and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not core.hub._subscribers  # the handler noticed the close instead of waiting for the next event

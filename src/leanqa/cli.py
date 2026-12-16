@@ -62,7 +62,8 @@ def up(
     if settings.open_browser and not no_open and not Path("/.dockerenv").exists():
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     try:
-        uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="warning")
+        uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="warning",
+                    timeout_graceful_shutdown=5)  # open streams (MCP, live view) do not hold the stop
     finally:
         lock.release()
 

@@ -62,6 +62,8 @@ def read_holder(home: Path) -> dict[str, Any]:
 
 
 STOPPING_WAIT_S = 15.0  # how long a new server waits for one that is shutting down
+SHUTDOWN_LIMIT_S = 30.0  # a stopping server that has not ended by then is ended
+_HELD: list[ServerLock] = []  # the lock this process holds (leanqa up), for the shutdown watchdog
 
 
 class ServerLock:
@@ -95,7 +97,9 @@ class ServerLock:
                 os.close(fd)
                 raise ServerRunning(holder, self.home)
             time.sleep(0.2)
+        previous = read_holder(self.home)  # as the holder left it: a server that waited for it sees it "stopped"
         self._fd = fd
+        _HELD.append(self)
         if previous.get("pid") and not previous.get("stopped") and previous.get("pid") != os.getpid():
             log(self.home, f"the previous server (pid {previous['pid']}, port {previous.get('port')}) ended without "
                            "stopping: it was killed or crashed")
@@ -114,6 +118,8 @@ class ServerLock:
     def release(self, reason: str = "stopped") -> None:
         if self._fd is None:
             return
+        if self in _HELD:
+            _HELD.remove(self)
         holder = read_holder(self.home)
         self._write({**holder, "stopped": time.time()})
         log(self.home, f"{reason}: pid {os.getpid()}")
@@ -123,6 +129,37 @@ class ServerLock:
         finally:
             os.close(self._fd)
             self._fd = None
+
+
+def release_held(reason: str = "stopped") -> None:
+    """Release this process's server lock at the end of the server's shutdown. uvicorn re-raises the stop signal
+    once it has shut down, which ends the process before ``leanqa up`` could release the lock itself."""
+    for lock in list(_HELD):
+        lock.release(reason)
+
+
+def shutdown_watchdog(home: Path, limit_s: float = SHUTDOWN_LIMIT_S) -> None:
+    """Called when the server starts to stop: if the process has not ended ``limit_s`` later (a shutdown step that
+    never returns), release the lock and end it. Only in a process that holds the server lock (leanqa up), never in
+    an embedding program or a test."""
+    if not _HELD:
+        return
+    import threading
+
+    def end() -> None:
+        if not _HELD:
+            return  # it stopped cleanly (the lock was released): nothing to end
+        log(home, f"stop did not finish in {limit_s:g}s: pid {os.getpid()} ended by the watchdog")
+        for lock in list(_HELD):
+            try:
+                lock.release("ended by the watchdog")
+            except OSError:
+                pass
+        os._exit(0)
+
+    timer = threading.Timer(limit_s, end)
+    timer.daemon = True
+    timer.start()
 
 
 def _stopping(holder: dict[str, Any]) -> bool:
