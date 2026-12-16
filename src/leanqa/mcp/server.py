@@ -270,6 +270,8 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
                 "pages": _issue_pages(issue), "occurrences": int(details.get("occurrences") or 1),
                 **({"after_step": details["after_step"]} if details.get("after_step") else {})}
 
+    from ..scenarios.scope import coverage_verdict
+
     verdicts = summary.get("verdicts") or {}
     return {
         "run_id": run_id, "status": run["status"],
@@ -285,6 +287,8 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
         "changed_pages": paths,
         "blocked_hosts": [b["host"] for b in summary.get("blocked") or []],
         "untested_routes": (summary.get("untested") or {}).get("total", 0),
+        "scope": summary.get("scope"),
+        "coverage": coverage_verdict(summary, f"get_coverage('{run_id}')"),
         "notices": [{"title": n["title"], "detail": n["detail"], "level": n.get("level", "attention")}
                     for n in summary.get("notices") or []],
     }
@@ -539,14 +543,12 @@ def _user_action_lines(core: LeanQA, run_id: str) -> list[str]:
 
 def _coverage_lines(summary: dict[str, Any], run_id: str) -> list[str]:
     coverage = summary.get("coverage") or {}
-    pages = coverage.get("pages") or []
     lines = []
-    if pages:
-        gaps = coverage.get("gaps", 0)
-        lines.append(f"COVERAGE: {coverage.get('count', len(pages))} pages. " + (
-            "SCOPE COMPLETE: every requested check ran on each." if not gaps else
-            f"SCOPE INCOMPLETE: {gaps} check(s) did not run somewhere; get_coverage('{run_id}') says which and why. "
-            "Do not report those parts as tested."))
+    from ..scenarios.scope import coverage_verdict
+
+    verdict = coverage_verdict(summary, f"get_coverage('{run_id}')")
+    if verdict:
+        lines.append(verdict["text"])
     if coverage.get("inert_links"):
         lines.append(f"Links that did nothing when clicked: {len(coverage['inert_links'])} (reported as issues).")
     api = summary.get("api") or {}
@@ -698,7 +700,7 @@ _SCENARIO_OBJECT = {"type": "object", "required": ["name", "steps"],
 ScenariosArg = Annotated[Any, WithJsonSchema({
     "description": "User journeys: " + SCENARIO_SHAPES + ". Checks: expect_text, expect_no_text, expect_url, "
                    "expect_title, expect_visible, expect_hidden, expect_value, expect_count, expect_status, "
-                   "expect_request and wait_for (there is no assert_*); a check passes only on what it names. "
+                   "expect_response (alias expect_request) and wait_for (there is no assert_*); a check passes only on what it names. "
                    "Call get_scenario_format once for every step and value.",
     "anyOf": [{"type": "string"}, _SCENARIO_OBJECT,
               {"type": "array", "items": {"anyOf": [{"type": "string"}, _SCENARIO_OBJECT]}}, {"type": "null"}],

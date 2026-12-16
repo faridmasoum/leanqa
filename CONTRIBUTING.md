@@ -12,13 +12,14 @@ web panel.
 git clone https://github.com/faridmasoum/leanqa.git
 cd leanqa
 make install      # .venv + editable install with dev tools + Chromium
-make test         # pytest: unit tests and end-to-end tests in a real (headless) browser
+make test         # pytest in parallel: unit and end-to-end tests in a real (headless) browser
+                  # (TEST_WORKERS=4 make test for fewer workers, TEST_WORKERS=0 for one process)
 make lint         # ruff
 make up           # the panel on http://localhost:7878
 ```
 
 Without `make`: `uv venv --python 3.12 && uv pip install -e ".[dev]" && .venv/bin/leanqa install-browser`,
-then `.venv/bin/pytest -q` and `.venv/bin/ruff check src tests`.
+then `.venv/bin/pytest -q -n auto` and `.venv/bin/ruff check src tests`.
 
 Use a separate data folder while developing so your real projects are not touched:
 `LEANQA_HOME=/tmp/leanqa-dev .venv/bin/leanqa up`.

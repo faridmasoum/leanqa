@@ -124,7 +124,7 @@ rule, kind, title, url, selector, selectors, role, roles, origin, status, scenar
 | GET | `/api/questions?status=pending` | | Question[] |
 | POST | `/api/questions/{id}` | `{answer}` | Question |
 | GET | `/api/analytics?project_id=` | | see below |
-| POST | `/api/agent/test` | `{url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?}` | plain text report |
+| POST | `/api/agent/test` | `{url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?}` (as `test_website`; an unknown field is refused with 422) | plain text report |
 | GET | `/api/agent/runs/{id}?wait_seconds=` | | plain text report |
 | POST | `/api/agent/connect` | `{project_path?, url?, capabilities?, context?, agent_name?}` | plain text |
 | POST | `/api/agent/projects/{id}/context` | `{base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?}` | plain text |

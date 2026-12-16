@@ -16,8 +16,10 @@ install:  ## Create the virtualenv, install LeanQA in editable mode with dev too
 	VIRTUAL_ENV=$(VENV) uv pip install -e ".[dev]"
 	$(BIN)/leanqa install-browser
 
-test:  ## Run the test suite (unit + end-to-end in a real browser)
-	$(BIN)/pytest -q
+TEST_WORKERS ?= auto
+
+test:  ## Run the test suite (unit + end-to-end in a real browser), in parallel (TEST_WORKERS=0: one process)
+	$(BIN)/pytest -q -n $(TEST_WORKERS)
 
 lint:  ## Check the code style
 	$(BIN)/ruff check src tests

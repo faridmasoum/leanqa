@@ -7,6 +7,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -19,18 +20,49 @@ from leanqa.scenarios.model import Scenario
 from leanqa.serverlock import LOG_NAME, ServerLock, ServerRunning
 
 
+def _listening() -> socket.socket:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    return sock
+
+
 def test_one_server_per_data_folder(tmp_path):
+    serving = _listening()  # the first server still answers on its port: a second one is refused at once
+    port = serving.getsockname()[1]
     first = ServerLock(tmp_path)
-    first.acquire(port=7001, host="127.0.0.1")
+    first.acquire(port=port, host="127.0.0.1")
+    started = time.monotonic()
     with pytest.raises(ServerRunning) as refused:
         ServerLock(tmp_path).acquire(port=7002, host="127.0.0.1")
-    assert f"pid {os.getpid()}" in str(refused.value) and "port 7001" in str(refused.value)
+    assert time.monotonic() - started < 3
+    assert f"pid {os.getpid()}" in str(refused.value) and f"port {port}" in str(refused.value)
+    serving.close()
     first.release()
     again = ServerLock(tmp_path)
     again.acquire(port=7002, host="127.0.0.1")  # free once the holder stopped
     again.release()
     log = (tmp_path / LOG_NAME).read_text()
     assert log.count("started:") == 2 and log.count("stopped:") == 2
+
+
+def test_a_restart_waits_for_the_server_that_is_stopping(tmp_path):
+    stopped = _listening()
+    port = stopped.getsockname()[1]
+    stopped.close()  # it no longer serves its port, but still holds the lock for a moment while it shuts down
+    first = ServerLock(tmp_path)
+    first.acquire(port=port, host="127.0.0.1")
+    threading.Timer(1.0, first.release).start()
+    again = ServerLock(tmp_path)
+    again.acquire(port=port, host="127.0.0.1")  # waits instead of "already running"
+    again.release()
+    with pytest.raises(ServerRunning):  # one that never lets go is still refused, after the wait
+        held = ServerLock(tmp_path)
+        held.acquire(port=port, host="127.0.0.1")
+        try:
+            ServerLock(tmp_path).acquire(port=port, host="127.0.0.1", wait_s=0.5)
+        finally:
+            held.release()
 
 
 def _plan(*names: str) -> list[dict]:
@@ -180,3 +212,33 @@ def test_killed_server_leaves_an_interrupted_run_that_resumes(tmp_path, demo_url
             server.wait(timeout=20)
         except subprocess.TimeoutExpired:
             server.kill()
+
+
+def test_a_stop_that_hangs_is_ended_by_the_watchdog(tmp_path):
+    from leanqa.serverlock import shutdown_watchdog
+
+    shutdown_watchdog(tmp_path, 0.1)  # no lock held here (a test, an embedding program): nothing is armed
+    time.sleep(0.3)
+    hung = subprocess.Popen([sys.executable, "-c", (
+        "import sys, time; from pathlib import Path; from leanqa.serverlock import ServerLock, shutdown_watchdog\n"
+        "home = Path(sys.argv[1]); ServerLock(home).acquire(port=7003, host='127.0.0.1')\n"
+        "shutdown_watchdog(home, 0.5)\n"
+        "time.sleep(60)  # a shutdown step that never returns\n"), str(tmp_path)])
+    assert hung.wait(timeout=20) == 0
+    log = (tmp_path / LOG_NAME).read_text()
+    assert "ended by the watchdog" in log, log
+    again = ServerLock(tmp_path)
+    again.acquire(port=7003, host="127.0.0.1", wait_s=0)  # the lock is free at once
+    again.release()
+
+
+def test_the_server_releases_its_lock_when_it_stops(tmp_path):
+    from leanqa.serverlock import release_held
+
+    lock = ServerLock(tmp_path)
+    lock.acquire(port=7004, host="127.0.0.1")
+    release_held()  # the end of the app's shutdown, before uvicorn re-raises the signal
+    log = (tmp_path / LOG_NAME).read_text()
+    assert "stopped: pid" in log, log
+    lock.release()  # leanqa up's own release afterwards does nothing more
+    assert (tmp_path / LOG_NAME).read_text().count("stopped: pid") == 1

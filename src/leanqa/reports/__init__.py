@@ -12,6 +12,8 @@ from xml.sax.saxutils import escape, quoteattr
 
 from PIL import Image
 
+from ..scenarios.scope import coverage_verdict, describe
+
 if TYPE_CHECKING:
     from ..core import LeanQA
 
@@ -44,9 +46,15 @@ def junit(run: dict[str, Any]) -> str:
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
            f'<testsuite name={quoteattr("LeanQA: " + name)} tests="{len(results) + len(blocking)}" '
            f'failures="{failures}" time="{seconds:.2f}">']
-    build = run.get("build") or (run.get("summary") or {}).get("build") or {}
-    if build.get("label"):
-        out.append(f'  <properties><property name="build" value={quoteattr(build["label"])}/></properties>')
+    summary = run.get("summary") or {}
+    build = run.get("build") or summary.get("build") or {}
+    verdict = coverage_verdict(summary)
+    props = ([f'<property name="build" value={quoteattr(build["label"])}/>'] if build.get("label") else []) + (
+        [f'<property name="coverage" value={quoteattr(verdict["state"])}/>',
+         f'<property name="coverage.gaps" value="{verdict["gaps"]}"/>',
+         f'<property name="coverage.text" value={quoteattr(verdict["text"])}/>'] if verdict else [])
+    if props:
+        out.append(f"  <properties>{''.join(props)}</properties>")
     for result in results:
         out.append(f'  <testcase classname="scenario" name={quoteattr(result["name"])} time="{result["duration_ms"] / 1000:.2f}">')
         if result["status"] == "failed":
@@ -160,6 +168,11 @@ def html_report(core: LeanQA, run: dict[str, Any]) -> str:
     notes_block = (f"<h2>Needs your attention</h2>{attention}" if attention else "") + \
         (f"<h2>Notes</h2>{info}" if info else "")
     facts_block = _facts_block(summary)
+    verdict = coverage_verdict(summary, "get_coverage")
+    scope = summary.get("scope")
+    coverage_block = "".join([
+        f'<p class="muted">Scope: {e(describe(scope, summary.get("visited"), summary.get("audits")))}</p>' if scope else "",
+        f'<p class="{"note" if verdict["state"] == "incomplete" else "muted"}">{e(verdict["text"])}</p>' if verdict else ""])
     build = run.get("build") or summary.get("build") or {}
     build_text = f" · build {e(build['label'])}" + (" (same as the previous run)" if build.get("same_as_previous")
                                                     else "") if build.get("label") else ""
@@ -186,6 +199,7 @@ img{{max-width:100%;border:1px solid #e2e8f0;border-radius:6px}}
 <p><span class="status">{e(status)}</span> &nbsp; {chips}</p>
 <p class="muted">{summary.get('pages', 0)} pages · {(summary.get('scenarios') or {}).get('passed', 0)}/{(summary.get('scenarios') or {}).get('total', 0)} scenarios passed
 · {summary.get('duration_ms', 0) / 1000:.0f}s · AI: {ai.get('calls', 0)} calls ({ai.get('cached', 0)} cached), ${ai.get('cost_usd', 0):.4f}</p>
+{coverage_block}
 {notes_block}
 {facts_block}
 <h2>Scenarios</h2><table><tr><th></th><th>Scenario</th><th>Source</th><th>Time</th><th>Error</th></tr>{rows}</table>

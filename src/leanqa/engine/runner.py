@@ -14,6 +14,7 @@ from playwright.async_api import Page
 
 from ..ai.router import parse_json
 from ..db import new_id
+from ..scenarios import scope as scoping
 from ..scenarios.model import VIEWPORTS, Scenario, Step, statuses
 from . import auth, fields, human, js, overlays, steps
 from .auth import session_ended
@@ -447,7 +448,9 @@ def _coverage_summary(ctx: RunContext) -> dict[str, Any]:
         page = pages.setdefault(url_key(url), {"url": url, "opened": entry.get("opened") or ctx.nav_kind.get(key, ""),
                                                "done": [], "skipped": {}})
         page["done"] = sorted({*page["done"], *(c for c, r in checks.items() if r["status"] == "done")})
-        page["skipped"].update({c: r["reason"] for c, r in checks.items() if r["status"] != "done"})
+        # Only a check the run asked for can be missing: one it was not asked for did not "fail to run".
+        page["skipped"].update({c: r["reason"] for c, r in checks.items() if r["status"] != "done" and ctx.wants(c)})
+    requested = not scoping.scenarios_only((ctx.scope or {}).get("checks"))
     for key, entry in ctx.sitemap.items():  # opened, but no check recorded anything on it
         url = entry.get("url") or key
         if url_key(url) in pages:
@@ -458,7 +461,8 @@ def _coverage_summary(ctx: RunContext) -> dict[str, Any]:
                                    "answered": status}
             continue
         pages[url_key(url)] = {"url": url, "opened": entry.get("opened", ""), "done": [],
-                               "skipped": {"*": "the page was opened but no check ran on it (only visited)"}}
+                               "skipped": {"*": "the page was opened but no check ran on it (only visited)"}
+                               if requested else {}}
     listed = list(pages.values())
     for page in listed:
         page["skipped"] = {c: r for c, r in page["skipped"].items() if c not in page["done"]}
@@ -605,9 +609,10 @@ async def _report_pages_behind_signin(ctx: RunContext) -> None:
 
 
 AFTER_SUBMIT = {"expect_text", "expect_visible"}
+RESPONSE_CHECKS = ("expect_request", "expect_response")  # one step, two names
 # Steps that check the page: they pass only on what they name, never on a similar element.
 ASSERTIONS = {"wait_for", "expect_text", "expect_no_text", "expect_url", "expect_title", "expect_visible",
-              "expect_hidden", "expect_value", "expect_count", "expect_status", "expect_request"}  # checks that can show a refused form was the expected answer
+              "expect_hidden", "expect_value", "expect_count", "expect_status", "expect_request", "expect_response"}  # checks that can show a refused form was the expected answer
 APP_MOUNT_S = 10.0  # how long a blank start page may take to fill in (a client-side app mounting late)
 BLANK_JS = ("() => !document.body || ((document.body.innerText || '').trim().length === 0 "
             "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0)")
@@ -852,8 +857,9 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     started = time.time()
     page = await session.acquire_page(scenario.viewport)
     # Answers the scenario declares (expect_request) are expected from its first step on, not only from that step.
-    ctx.expected_requests = [s.value for s in scenario.steps if s.action == "expect_request"]
+    ctx.expected_requests = [s.value for s in scenario.steps if s.action in RESPONSE_CHECKS]
     ctx.responses.clear()
+    ctx.response_bodies.clear()
     monitor = PageMonitor(page, ctx)
     if session.carried:
         # The start page is still open from the pre-flight. A scenario that checks the open page first loads it
@@ -1222,7 +1228,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 raise StepFailed(f"expected to see the text “{text}” but it is not on the page after waiting "
                                  f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer)"
                                  + await _before(ctx, page))
-        case "expect_request":
+        case "expect_request" | "expect_response":
             from .checks.monitor import request_matches
 
             spec = dict(value)
@@ -1237,15 +1243,24 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 got = seen()
                 found = ("; it answered " + ", ".join(f"{r['method']} {r['path']} {r['status']}" for r in got[-3:])
                          if got else "; the page made no request to that path since the scenario started")
+                if got:
+                    await monitor.settle()
+                    body = ctx.response_bodies.get((got[-1]["method"], got[-1]["url"]))
+                    if body:
+                        found += f". The last answer said: {body[:600]}"
                 raise StepFailed(f"expected a {what}{found}")
             match = next(r for r in seen() if request_matches(spec, r["method"], r["url"], r["status"]))
             note = f"{match['method']} {match['path']} answered {match['status']}, as expected"
         case "expect_no_text":
             text = str(value)
-            await page.wait_for_timeout(300)
-            body = await page.evaluate("() => document.body ? document.body.innerText : ''")
-            if text.lower() in body.lower():
-                raise StepFailed(f"the text “{text}” should not be on the page, but it is" + await _before(ctx, page))
+            await page.wait_for_timeout(300)  # let the step before it start its change
+            async def gone() -> bool:
+                body = await page.evaluate("() => document.body ? document.body.innerText : ''")
+                return text.lower() not in body.lower()
+            if not await _wait_until(gone, timeout):
+                raise StepFailed(f"the text “{text}” should not be on the page, but it is still there after waiting "
+                                 f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer)"
+                                 + await _before(ctx, page))
         case "expect_url":
             expected = str(value)
             async def url_ok() -> bool:

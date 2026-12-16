@@ -35,7 +35,7 @@ jobs:
         run: ruff check src tests
 
       - name: Test (unit + end-to-end in a real browser)
-        run: pytest -q
+        run: pytest -q -n auto
 
   panel:
     name: Web panel builds

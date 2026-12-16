@@ -125,6 +125,29 @@ def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bo
     return scenarios
 
 
+def coverage_verdict(summary: dict[str, Any], how: str = "") -> dict[str, Any] | None:
+    """Did every requested check run on every page? The same answer for every report (MCP text, CLI, HTML,
+    JUnit, JSON). ``how``: where to read which check did not run, added to an incomplete verdict."""
+    coverage = summary.get("coverage") or {}
+    pages = coverage.get("pages") or []
+    if not pages:
+        return None
+    count = int(coverage.get("count") or len(pages))
+    gaps = int(coverage.get("gaps") or 0)
+    if scenarios_only((summary.get("scope") or {}).get("checks")):
+        state = "no_checks"
+        text = (f"COVERAGE: {count} pages visited by the scenarios; no checks were requested, so only the scenarios' "
+                "own steps (and console errors and failed requests) judged them.")
+    elif gaps:
+        state = "incomplete"
+        text = (f"COVERAGE: {count} pages. SCOPE INCOMPLETE: {gaps} check(s) did not run somewhere"
+                + (f"; {how} says which and why" if how else "") + ". Do not report those parts as tested.")
+    else:
+        state = "complete"
+        text = f"COVERAGE: {count} pages. SCOPE COMPLETE: every requested check ran on each."
+    return {"state": state, "pages": count, "gaps": gaps, "text": text}
+
+
 def describe(scope: dict[str, Any], visited: list[str] | None = None, audits: list[str] | None = None) -> str:
     """The SCOPE line. ``visited``: the paths the run opened (pages a scenario went to outside the requested
     paths are named, so "only /login" is not claimed of a run that opened more). ``audits``: the project's

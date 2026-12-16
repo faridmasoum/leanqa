@@ -655,7 +655,6 @@ class LeanQA:
                 scenarios = scoping.scenarios_for_scope(scope["paths"], scope["checks"],
                                                         follow_links=scope["follow_links"],
                                                         selector=scope["selector"])
-                options["scope_only"] = True
         if scenarios:
             items = [("", "agent" if (options or {}).get("agent") else "adhoc", s) for s in scenarios]
         else:
