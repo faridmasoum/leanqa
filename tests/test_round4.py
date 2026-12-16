@@ -332,7 +332,8 @@ def test_the_format_help_names_every_check_and_says_they_never_heal():
     from leanqa.scenarios.reference import DSL_REFERENCE
 
     for name in ("expect_text", "expect_no_text", "expect_url", "expect_title", "expect_visible", "expect_hidden",
-                 "expect_value", "expect_count", "expect_status", "expect_request", "wait_for"):
+                 "expect_value", "expect_count", "expect_status", "expect_request", "expect_response",
+                 "wait_for"):
         assert name in DSL_REFERENCE, name
     assert "never matched by similarity" in DSL_REFERENCE and "no regex" in DSL_REFERENCE
     assert "selector is accepted as another name for css" in DSL_REFERENCE

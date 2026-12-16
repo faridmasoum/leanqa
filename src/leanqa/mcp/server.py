@@ -541,7 +541,13 @@ def _coverage_lines(summary: dict[str, Any], run_id: str) -> list[str]:
     coverage = summary.get("coverage") or {}
     pages = coverage.get("pages") or []
     lines = []
-    if pages:
+    from ..scenarios import scope as scoping
+
+    if pages and scoping.scenarios_only((summary.get("scope") or {}).get("checks")):
+        lines.append(f"COVERAGE: {coverage.get('count', len(pages))} pages visited by the scenarios; no checks were "
+                     "requested, so only the scenarios' own steps (and console errors and failed requests) judged "
+                     "them.")
+    elif pages:
         gaps = coverage.get("gaps", 0)
         lines.append(f"COVERAGE: {coverage.get('count', len(pages))} pages. " + (
             "SCOPE COMPLETE: every requested check ran on each." if not gaps else
@@ -698,7 +704,7 @@ _SCENARIO_OBJECT = {"type": "object", "required": ["name", "steps"],
 ScenariosArg = Annotated[Any, WithJsonSchema({
     "description": "User journeys: " + SCENARIO_SHAPES + ". Checks: expect_text, expect_no_text, expect_url, "
                    "expect_title, expect_visible, expect_hidden, expect_value, expect_count, expect_status, "
-                   "expect_request and wait_for (there is no assert_*); a check passes only on what it names. "
+                   "expect_response (alias expect_request) and wait_for (there is no assert_*); a check passes only on what it names. "
                    "Call get_scenario_format once for every step and value.",
     "anyOf": [{"type": "string"}, _SCENARIO_OBJECT,
               {"type": "array", "items": {"anyOf": [{"type": "string"}, _SCENARIO_OBJECT]}}, {"type": "null"}],

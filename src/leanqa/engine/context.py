@@ -156,6 +156,8 @@ class RunContext:
     expected_requests: list[dict[str, Any]] = field(default_factory=list)
     # The page's answers since the scenario started (method, path, status, time), for expect_request.
     responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
+    # (method, url) -> the first 2 KB a refused request answered, to show in a failed expect_response
+    response_bodies: dict[tuple[Any, str], str] = field(default_factory=dict)
     answered_ok: set[tuple[str, str]] = field(default_factory=set)  # (method, path) answered < 400 in this run
     opened: set[str] = field(default_factory=set)  # paths the scenarios opened (also when not audited)
     concurrent: int = 0  # other runs that tested the same address while this one ran

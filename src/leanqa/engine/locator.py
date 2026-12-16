@@ -121,6 +121,13 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             remembered_locators = []
 
     while True:
+        # A role lookup while a modal dialog is open means the dialog's control, not a same-named one behind it;
+        # several matches in the dialog are an error, not a guess. Not in the dialog: looked up on the page as
+        # before, and a click on it is then blocked by the dialog (closed when allowed, else "covered by").
+        modal = await open_modal(page) if target.role and not target.frame and want_visible else None
+        found = await _in_modal(modal, target, testid_attr) if modal is not None else None
+        if found is not None:
+            return Resolved(found)
         if target.frame:  # only in the frames named
             for frame in _frames(page, target.frame):
                 found = await _first_match(build_locators(frame, target, testid_attr), target.nth, want_visible)
@@ -135,7 +142,7 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
                 found = await _first_match(build_locators(frame, target, testid_attr), target.nth, want_visible)
                 if found is not None:
                     return Resolved(found, frame=frame.url or frame.name)
-        if remembered_locators:
+        if remembered_locators and modal is None:
             found = await _first_match(remembered_locators, None, want_visible)
             if found is not None:
                 return Resolved(found, healed="reused a previous heal")
@@ -143,6 +150,8 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             break
         await asyncio.sleep(0.15)
 
+    if modal is not None:
+        heal = False  # nothing behind the dialog may stand in for the dialog's control
     if target.frame and not _frames(page, target.frame):
         raise TargetNotFound(f"could not find element: {target.describe()} (no frame on the page matches "
                              f"“{target.frame}”; frames: {', '.join(_frame_names(page)) or 'none'})")
@@ -158,6 +167,86 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             raise TargetNotFound(f"could not find element: {target.describe()} (closest on the page: {closest}; "
                                  f"checks are never matched by similarity){tried}")
     raise TargetNotFound(f"could not find element: {target.describe()}{tried}")
+
+
+MODAL = '[aria-modal="true"], dialog:modal'
+TITLE_JS = """e => {
+  const id = e.getAttribute('aria-labelledby');
+  const label = id && document.getElementById(id);
+  const heading = e.querySelector('h1, h2, h3, h4, [role=heading]');
+  return ((label && label.innerText) || e.getAttribute('aria-label') || (heading && heading.innerText) || '')
+    .trim().replace(/\\s+/g, ' ').slice(0, 80);
+}"""
+DESCRIBE_JS = """e => e.tagName.toLowerCase() + ' “' + ((e.innerText || e.value || e.getAttribute('aria-label') || '')
+  .trim().replace(/\\s+/g, ' ').slice(0, 60)) + '”'"""
+
+
+async def open_modal(page: Page) -> Locator | None:
+    """The modal dialog on top (the last visible one: a dialog opened from another sits after it), or None."""
+    dialogs = page.locator(MODAL)
+    try:
+        count = await dialogs.count()
+    except Exception:
+        return None
+    for index in reversed(range(min(count, 10))):
+        candidate = dialogs.nth(index)
+        try:
+            if await candidate.is_visible():
+                return candidate
+        except Exception:
+            continue
+    return None
+
+
+async def dialog_title(modal: Locator) -> str:
+    try:
+        return str(await modal.evaluate(TITLE_JS))
+    except Exception:
+        return ""
+
+
+async def _visible(locator: Locator, limit: int = 8) -> list[Locator]:
+    try:
+        count = await locator.count()
+    except Exception:
+        return []
+    out = []
+    for index in range(min(count, limit)):
+        candidate = locator.nth(index)
+        try:
+            if await candidate.is_visible():
+                out.append(candidate)
+        except Exception:
+            continue
+    return out
+
+
+async def _in_modal(modal: Locator, target: Target, testid_attr: str) -> Locator | None:
+    """The target inside the open dialog. Several visible matches fail with the candidates listed, unless exactly
+    one of them has the name exactly or ``nth`` chooses."""
+    for locator in build_locators(modal, target, testid_attr):  # type: ignore[arg-type]
+        visible = await _visible(locator)
+        if not visible:
+            continue
+        if target.nth is not None:
+            return visible[target.nth] if target.nth < len(visible) else None
+        if len(visible) == 1:
+            return visible[0]
+        if target.role and target.name and not target.exact:
+            exact = await _visible(modal.get_by_role(target.role, name=target.name, exact=True))  # type: ignore[arg-type]
+            if len(exact) == 1:
+                return exact[0]
+        names = []
+        for candidate in visible:
+            try:
+                names.append(str(await candidate.evaluate(DESCRIBE_JS)))
+            except Exception:
+                names.append("?")
+        title = await dialog_title(modal) or "untitled"
+        raise TargetNotFound(f"{len(visible)} elements match {target.describe()} in the open dialog “{title}”: "
+                             + "; ".join(f"{i}: {n}" for i, n in enumerate(names))
+                             + ". Add exact: true, nth: N (0 is the first) or a testid to choose one")
+    return None
 
 
 def testid_attribute(ctx: RunContext) -> str:

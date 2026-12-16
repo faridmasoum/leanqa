@@ -49,7 +49,7 @@ redesigns better than CSS.
 
 | Key | Finds | Example |
 |---|---|---|
-| `role` + `name` | An element by its accessible role and name | `{role: button, name: Sign in}` |
+| `role` + `name` | An element by its accessible role and name. While a modal dialog (`aria-modal="true"` or a modal `<dialog>`) is open, it is looked up in the dialog only; several matches there fail with the candidates listed (add `exact: true` or `nth`). | `{role: button, name: Sign in}` |
 | `label` | A form field by its label | `{label: Email}` |
 | `placeholder` | A field by its placeholder | `{placeholder: Search}` |
 | `text` | An element by its visible text | `{text: Add to cart}` |
@@ -101,7 +101,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | Step | Passes when |
 |---|---|
 | `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). |
-| `expect_no_text: "words"` | The text is not on the page. |
+| `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. |
 | `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. |
 | `expect_title: "words"` | The page title contains the words (`re:` works here too). |
 | `expect_visible: TARGET` | The element is visible. |
@@ -109,7 +109,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_value: {target: TARGET, value: "x"}` | The field contains exactly `x`. |
 | `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
 | `expect_status: 403` | The last page opened (or `request` sent) answered this status, or one of a list. |
-| `expect_request: {path: /login, method: POST, status: 422}` | The page made that request and got that answer (`status` may be a list, `path` may hold `*`, `method` is optional). Declared answers are expected from the scenario's first step, so a form refused on purpose is not reported as a failed request. |
+| `expect_response: {url: /api/login, method: POST, status: 422}` | The page made that request and got that answer, e.g. a form refused with 422 (`status` may be a list, `url` may hold `*` and `?name=value` parameters that must be sent, `method` is optional; `expect_request` and `path` are other names for the step and for `url`). When it fails, the message quotes the start of the last answer's body. Declared answers are expected from the scenario's first step, so a form refused on purpose is not reported as a failed request. |
 
 Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms; per project or
 per run with the `step_timeout_ms` setting). A failed `expect_text` says how long it waited, what the page

@@ -12,7 +12,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import ConsoleMessage, Page, Request, Response
 
@@ -325,7 +325,7 @@ class PageMonitor:
         fingerprint = f"network|{request.method}|{status}|{response.url.split('?')[0]}"
         if main_document and status < 500:
             fingerprint = f"link|{url_key(response.url)}"  # same finding as the broken-link check
-        self._add(Finding(
+        finding = Finding(
             "network", severity, title,
             f"{request.method} {response.url} returned HTTP {status} ({rtype}).",
             response.url if main_document else self.page.url,
@@ -333,7 +333,36 @@ class PageMonitor:
              **({"validation_answer": True} if validation else {}),
              **({"retryable": True, "after_step": self.ctx._step_label()} if retryable or validation else {})},
             fingerprint=fingerprint, at=time.time(),
-        ))
+        )
+        self._add(finding)
+        if rtype in ("document", "xhr", "fetch"):
+            self._read_body(finding, request, response)
+
+    def _read_body(self, finding: Finding, request: Request, response: Response) -> None:
+        """Attach what the server said (the first 2 KB of the body) and which fields were sent (names only) to a
+        refused request's finding. Read in a task: flush() waits for it before storing the finding."""
+        keys = request_keys(request)
+        if keys:
+            finding.details["request_keys"] = keys
+            finding.description += f"\n\nSent fields: {', '.join(keys)}"
+        task = asyncio.ensure_future(self._attach_body(finding, response))
+        self._tasks.add(task)
+        task.add_done_callback(lambda t: (self._tasks.discard(t), t.exception() if not t.cancelled() else None))
+
+    async def _attach_body(self, finding: Finding, response: Response) -> None:
+        try:
+            raw = await response.body()
+        except Exception:
+            return
+        text = raw[:BODY_BYTES].decode("utf-8", errors="replace").strip() if raw else ""
+        if not text:
+            return
+        cut = len(raw) > BODY_BYTES
+        finding.details["response_body"] = text
+        if cut:
+            finding.details["response_body_truncated"] = True
+        finding.description += "\n\nResponse body (first 2 KB):\n" + text + ("\n…" if cut else "")
+        self.ctx.response_bodies[(finding.details.get("method"), str(finding.details.get("resource")))] = text
 
     async def _retry_from_body(self, response: Response) -> None:
         """Many APIs say how long to wait in the JSON body (``retry_after``) rather than in a header."""
@@ -538,14 +567,37 @@ def _is_json(response: Response) -> bool:
         return False
 
 
+BODY_BYTES = 2048
+
+
+def request_keys(request: Request) -> list[str]:
+    """The top-level field names a request sent (JSON or form body): names only, never the values."""
+    try:
+        data = request.post_data_json
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        return [str(k) for k in data][:40]
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return [str(k) for k in data[0]][:40]
+    return []
+
+
 def request_matches(expected: dict[str, Any], method: str, url: str, status: int | None) -> bool:
     """A response matches an expect_request declaration: same path (a * matches any part), the method when given,
     and one of the statuses when given (``status`` None: any status)."""
-    path = urlsplit(url).path or "/"
+    parts = urlsplit(url)
+    path = parts.path or "/"
     want = str(expected.get("path") or "")
-    want_path = urlsplit(want).path if want.startswith("http") else want.split("?")[0]
+    wanted_url = urlsplit(want if want.startswith("http") else "http://x" + (want if want.startswith("/") else "/" + want))
+    want_path = wanted_url.path or "/"
     if not (path.rstrip("/") == want_path.rstrip("/") or fnmatch.fnmatch(path, want_path)):
         return False
+    if wanted_url.query:  # the parameters named must be sent (others may be too)
+        sent = parse_qs(parts.query, keep_blank_values=True)
+        for name, values in parse_qs(wanted_url.query, keep_blank_values=True).items():
+            if not all(v in sent.get(name, []) or (v == "*" and name in sent) for v in values):
+                return False
     if expected.get("method") and str(expected["method"]).upper() != method.upper():
         return False
     wanted = expected.get("status")

@@ -50,6 +50,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "screenshot": (False, True),
     "expect_text": (False, True),
     "expect_request": (False, True),
+    "expect_response": (False, True),
     "expect_no_text": (False, True),
     "expect_url": (False, True),
     "expect_title": (False, True),
@@ -240,7 +241,7 @@ class Step(BaseModel):
 STATUS_LIST = "an HTTP status (403) or a list of them ([401, 403])"
 REQUEST_KEYS = {"method", "path", "url", "json", "form", "headers", "as", "expect_status", "expect_json", "save",
                 "nonce"}
-EXPECT_REQUEST_KEYS = {"path", "status", "method"}
+EXPECT_REQUEST_KEYS = {"path", "url", "status", "method"}
 PAY_KEYS = {"card", "expiry", "cvc", "name", "postal", "email", "expect", "frame"}
 
 
@@ -309,15 +310,19 @@ def _check_value(action: str, value: Any) -> Any:
         if "save" in value and not (isinstance(value["save"], dict)
                                     and all(str(p).startswith("$") for p in value["save"].values())):
             raise ValueError('request save maps names to JSON paths: save: {id: "$.id"}')
-    elif action == "expect_request":
+    elif action in ("expect_request", "expect_response"):
         if isinstance(value, str):
             value = {"path": value}
+        if isinstance(value, dict) and "url" in value:
+            if value.get("path") is not None:
+                raise ValueError(f"{action} takes url or path (the same thing), not both")
+            value = {**{k: v for k, v in value.items() if k != "url"}, "path": value["url"]}
         if not isinstance(value, dict) or not str(value.get("path") or "").strip():
-            raise ValueError("expect_request needs {path, status, method?}: e.g. {path: /login, status: 422}")
+            raise ValueError(f"{action} needs {{url, status, method?}}: e.g. {{url: /api/login, status: 422}}")
         unknown = set(value) - EXPECT_REQUEST_KEYS
         if unknown:
-            raise ValueError(f"expect_request does not know {', '.join(sorted(unknown))}; it takes path, status "
-                             "and method")
+            raise ValueError(f"{action} does not know {', '.join(sorted(unknown))}; it takes url (or path), "
+                             "status and method")
         value = {"path": str(value["path"]).strip(),
                  **({"status": statuses(value["status"])} if value.get("status") is not None else {}),
                  **({"method": str(value["method"]).upper()} if value.get("method") else {})}

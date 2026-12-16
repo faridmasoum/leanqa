@@ -424,4 +424,9 @@ async def test_a_scenarios_only_run_runs_no_audit(core, site):
     assert detail["results"][0]["status"] == "passed"
     kinds = {i["kind"] for i in detail["issues"]}
     assert not kinds & {"a11y", "seo", "images", "layout", "debug", "perf", "security"}, kinds
-    assert "checks: none (only the given scenarios" in run_report(core, detail["id"], "http://panel")
+    report = run_report(core, detail["id"], "http://panel")
+    assert "checks: none (only the given scenarios" in report
+    # Checks nobody asked for are not "missing": the scope is complete, not incomplete (round 6).
+    assert "SCOPE INCOMPLETE" not in report, report
+    assert "no checks were requested" in report, report
+    assert detail["summary"]["coverage"]["gaps"] == 0, detail["summary"]["coverage"]
