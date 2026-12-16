@@ -184,14 +184,16 @@ def late_spa():
 
 def test_item4_blocked_fonts_do_not_interrupt_a_late_spa(client, late_spa):  # noqa: F811
     url, _hits = late_spa
-    text = tool(client, "test_website", url=url, unattended=True,
+    text = tool(client, "test_website", url=url, unattended=True, include_json=True,
                 scenarios="name: Dash\nsteps:\n  - goto: /\n  - expect_text: Welcome back\n")
     assert "INTERRUPTED" not in text and "does not render" not in text, text
     assert "Scenarios: 1/1 passed" in text, text
-    # 3: the blocked hosts are named, with why (no project file: blocked by default) and how to allow them
-    assert "fonts.bunny.net" in text, text
+    # 3: blocks that no error followed get one short line; the hosts are in the JSON (round 7)
+    assert "Blocked outside requests: " in text and "no error followed them" in text, text
     assert "project file's network guard" not in text, text
-    assert "by default" in text and 'settings={"network": {"allow"' in text, text
+    data = json.loads(text.split("\nJSON: ", 1)[1])
+    hosts = {b["host"]: b for b in data["blocked_hosts"]}
+    assert hosts["fonts.bunny.net"]["count"] >= 1 and not hosts["fonts.bunny.net"]["related"], hosts
 
 
 # --- 5. a loader that went away is not blamed for a failed check ------------------------------------------------

@@ -55,6 +55,9 @@ class PageMonitor:
         self.requests: list[tuple[str, str]] = []  # (method, url) of non-GET requests, for form checks
         self.page_errors = 0
         self.app_errors: list[str] = []  # uncaught exceptions from the code under test (not third-party scripts)
+        # Uncaught exceptions whose owner is unclear (another plugin's folder with no scope.scripts declared, or
+        # inline code right after LeanQA blocked a request): reported as issues, but they never stop a scenario.
+        self.soft_errors: list[str] = []
         self.server_errors = 0
         self.client_errors = 0  # non-GET requests the server refused (4xx), e.g. a form it rejected
         self.denied: dict[str, list[str]] = {}  # origin -> API endpoints refused while signed in
@@ -84,7 +87,9 @@ class PageMonitor:
     def _add(self, finding: Finding) -> None:
         source = str(finding.details.get("source") or finding.details.get("resource") or "")
         stack = finding.details.pop("stack_urls", None)
-        if stack is not None or (finding.kind == "console" and self.ctx.scope_scripts):
+        if finding.details.pop("force_third_party", False):
+            third = True
+        elif stack is not None or (finding.kind == "console" and self.ctx.scope_scripts):
             # An exception or a console error: whose script threw or logged it.
             third = self.ctx.third_party_stack(stack if stack is not None else [source])
         elif finding.details.get("resource_type") in ("xhr", "fetch") and self.ctx.same_origin(source):
@@ -153,12 +158,36 @@ class PageMonitor:
         first = text.splitlines()[0] if text else "Unknown error"
         source = script_of(stack)
         urls = scripts_of(stack)
-        if not self.ctx.third_party_stack(urls):
-            self.app_errors.append(first[:300])
+        guard = self.ctx.guard
+        cause = guard.cause_note(self.page.url) if guard is not None else ""
+        third = self.ctx.third_party_stack(urls)
+        soft, forced, notes = False, False, []
+        thrower = next((u for u in urls if u.startswith(("http://", "https://"))), "")
+        plugin = plugin_folder(thrower) if thrower and not self.ctx.scope_scripts else ""
+        if not third and plugin:
+            # A plugin's script, and the project never said which plugins are its own: one whose outside script
+            # was blocked here is another plugin's tracker; otherwise it is reported but does not stop the steps.
+            if cause:
+                third = forced = True
+            else:
+                soft = True
+                notes.append(f"The script is in {plugin}. No scope.scripts is declared, so LeanQA cannot tell "
+                             f"whether that plugin is under test; the scenario went on. Set scope.scripts in "
+                             f"leanqa.yml (e.g. [{plugin}/] for yours) to decide.")
+        elif not third and not thrower and cause:
+            soft = True  # inline code (a pixel's loader) that failed once its outside script was blocked
+        if cause:
+            notes.insert(0, cause[0].upper() + cause[1:] + ".")
+        if not third:
+            hint = f" ({cause.split(';')[0]})" if cause else ""
+            (self.soft_errors if soft else self.app_errors).append(first[:300] + hint)
         self._add(Finding(
             "console", "high", f"Uncaught JavaScript exception: {first[:140]}",
-            f"The page threw an exception that nothing caught.\n\n{(stack or text)[:2500]}", self.page.url,
-            {**({"source": source} if source else {}), "stack_urls": urls, "scripts": urls[:5]},
+            f"The page threw an exception that nothing caught.\n\n{(stack or text)[:2500]}"
+            + "".join(f"\n\n{n}" for n in notes), self.page.url,
+            {**({"source": source} if source else {}), "stack_urls": urls, "scripts": urls[:5],
+             **({"force_third_party": True} if forced else {}), **({"soft": True} if soft else {}),
+             **({"blocked_cause": cause.split(";")[0]} if cause else {})},
             fingerprint=f"pageerror|{first[:200]}",
         ))
 
@@ -623,6 +652,12 @@ def script_of(stack: str) -> str:
 def scripts_of(stack: str) -> list[str]:
     """Every script address in a JavaScript stack trace, in order, once each."""
     return list(dict.fromkeys(m.group(1) for m in STACK_URL.finditer(stack or "")))
+
+
+def plugin_folder(url: str) -> str:
+    """``/wp-content/plugins/<name>`` (or a theme or mu-plugin folder) of a script address, else ""."""
+    match = re.match(r"(/wp-content/(?:plugins|themes|mu-plugins)/[^/]+)", urlsplit(url).path)
+    return match.group(1) if match else ""
 
 
 def source_root(url: str) -> str:

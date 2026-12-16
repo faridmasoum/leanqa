@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import signal
+import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -149,6 +153,30 @@ async def request_step(page: Page, ctx: RunContext, spec: dict[str, Any]) -> str
         if nonce_used:
             headers["X-WP-Nonce"] = nonce_used
     timeout = max(ctx.settings.nav_timeout_ms, 15000)
+    retry = spec.get("retry_until")
+    if retry is not None:
+        # What has to become true: retry_until's own status / json, else the request's expect_status / expect_json.
+        spec = {**spec, **({"expect_status": retry["status"]} if retry.get("status") else {}),
+                **({"expect_json": retry["json"]} if retry.get("json") is not None else {})}
+        deadline, tries, began = time.monotonic() + retry["timeout_ms"] / 1000, 0, time.monotonic()
+        while True:
+            tries += 1
+            try:
+                note = await _send_and_check(page, ctx, spec, method, url, headers, anonymous, nonce_used, timeout)
+            except StepError as exc:
+                if time.monotonic() + retry["every_ms"] / 1000 > deadline:
+                    raise StepError(f"{exc} (still so after {tries} tries in {time.monotonic() - began:.0f}s; "
+                                    f"retry_until timeout_ms is {retry['timeout_ms']})") from None
+                await ctx.checkpoint()
+                await asyncio.sleep(retry["every_ms"] / 1000)
+                continue
+            return note + (f"; true after {tries} tries in {time.monotonic() - began:.0f}s" if tries > 1 else "")
+    return await _send_and_check(page, ctx, spec, method, url, headers, anonymous, nonce_used, timeout)
+
+
+async def _send_and_check(page: Page, ctx: RunContext, spec: dict[str, Any], method: str, url: str,
+                          headers: dict[str, str], anonymous: bool, nonce_used: str, timeout: float) -> str:
+    body_json, form = spec.get("json"), spec.get("form")
     try:
         if anonymous:
             async with httpx.AsyncClient(verify=False, timeout=timeout / 1000, follow_redirects=True) as client:
@@ -199,6 +227,73 @@ async def request_step(page: Page, ctx: RunContext, spec: dict[str, Any]) -> str
     return (f"{method} {urlsplit(url).path} → HTTP {status} ({who})"
             + (", with the REST nonce" if nonce_used else "")
             + (f"; saved {', '.join('${' + n + '}' for n in saved)}" if saved else ""))
+
+
+# --- shell commands --------------------------------------------------------------------------------------------------
+COMMAND_OUTPUT = 4000  # characters of a command's output kept in the step's record
+
+
+async def command_step(ctx: RunContext, raw: dict[str, Any], template: str) -> tuple[str, dict[str, Any]]:
+    """Run one shell command on this machine (``commands.allow`` in leanqa.yml or approve_side_effects lets it).
+    Returns the note and ``{run, exit, output}`` for the step's record. ``template`` is the command before ${name}
+    was filled in: what permission is asked for, so one answer covers every row of an ``each:`` table."""
+    spec = expand(ctx, raw)
+    command = str(spec["run"])
+    root = Path(ctx.project.get("path") or os.getcwd())
+    cwd = (root / str(spec["cwd"])) if spec.get("cwd") else root
+    if not cwd.is_dir():
+        raise StepError(f"the command's folder {cwd} does not exist")
+    allowed = ctx.command_answers.get(template)
+    if allowed is None:
+        allowed = await ctx.ask_permission("scenario_command", f"Run `{template}` in {cwd} (a scenario's command step)")
+        ctx.command_answers[template] = allowed
+    if not allowed:
+        raise StepError(f"the command `{command}` was not run: it is not allowed. Allow scenario commands with "
+                        "commands: {allow: true} in leanqa.yml (or settings={\"commands\": {\"allow\": true}}), "
+                        "or approve_side_effects=true on the call")
+    limit = int(spec.get("timeout_ms") or 60_000) / 1000
+    began = time.monotonic()
+    process = await asyncio.create_subprocess_shell(
+        command, cwd=str(cwd), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        stdin=asyncio.subprocess.DEVNULL, start_new_session=True,
+        env={**os.environ, "NO_COLOR": "1", "LEANQA_BASE_URL": ctx.base_url or ""})
+    try:
+        out, _ = await asyncio.wait_for(process.communicate(), limit)
+        code = process.returncode or 0
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        _kill(process)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise StepError(f"the command `{command}` was stopped after {limit:g}s (command timeout_ms)") from None
+    took = time.monotonic() - began
+    text = re.sub(r"\x1b\[[0-9;]*m", "", out.decode("utf-8", "ignore")).strip()
+    record = {"run": command[:500], "exit": code, "output": ctx.redact(text[-COMMAND_OUTPUT:])}
+    wanted = spec.get("expect_exit") or [0]
+    if code not in wanted:
+        tail = "\n".join(text.splitlines()[-6:])[-600:]
+        error = StepError(f"the command `{command}` exited with {code}, expected {' or '.join(map(str, wanted))}"
+                          + (f". Its output ended with:\n{tail}" if tail else " (no output)"))
+        error.record = record  # type: ignore[attr-defined]
+        raise error
+    if spec.get("save"):
+        ctx.variables[str(spec["save"])] = text
+    first = text.splitlines()[0][:120] if text else ""
+    return (f"`{_clip(command, 80)}` → exit {code} in {took:.1f}s" + (f": {first}" if first else "")
+            + (f"; saved ${{{spec['save']}}}" if spec.get("save") else "")), record
+
+
+def _kill(process: asyncio.subprocess.Process) -> None:
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 # --- frames --------------------------------------------------------------------------------------------------------

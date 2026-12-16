@@ -285,13 +285,51 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
                      "fixed": len(compare["fixed"]) if compare is not None else None,
                      "baseline_from": (compare or {}).get("baseline_from")},
         "changed_pages": paths,
-        "blocked_hosts": [b["host"] for b in summary.get("blocked") or []],
+        "blocked_hosts": [{"host": b["host"], "count": b["count"], "related": bool(b.get("related"))}
+                          for b in summary.get("blocked") or []],
+        "resolved_plan": _resolved_plan(run, summary),
         "untested_routes": (summary.get("untested") or {}).get("total", 0),
         "scope": summary.get("scope"),
         "coverage": coverage_verdict(summary, f"get_coverage('{run_id}')"),
         "notices": [{"title": n["title"], "detail": n["detail"], "level": n.get("level", "attention")}
                     for n in summary.get("notices") or []],
     }
+
+
+def _blocked_lines(run: dict[str, Any], summary: dict[str, Any]) -> list[str]:
+    """Outside requests the run blocked: hosts and how to allow them only when one may explain an error or a failed
+    step; otherwise one short line, as they had nothing to do with the result."""
+    blocked = summary.get("blocked") or []
+    if not blocked:
+        return []
+    related = [b for b in blocked if b.get("related")]
+    if not related:
+        count = sum(int(b.get("count") or 0) for b in blocked)
+        return [f"Blocked outside requests: {count} to {len(blocked)} host{'s' if len(blocked) != 1 else ''} "
+                "(no error followed them; list in summary.blocked)."]
+    from ..engine.network import how_to_allow, why_blocked
+
+    source = str(((run.get("options") or {}).get("spec") or {}).get("source") or "")
+    others = len(blocked) - len(related)
+    return ["Blocked outside requests that may explain an error: "
+            + ", ".join(f"{b['host']} x{b['count']}" for b in related[:4])
+            + (f" (and {others} other host{'s' if others != 1 else ''})" if others else "")
+            + f". {why_blocked(source)[0].upper()}{why_blocked(source)[1:]}; "
+            + how_to_allow([b["host"] for b in related]) + "."]
+
+
+def _resolved_plan(run: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any]:
+    """What the run was set to do, for a program: the scenarios (and which LeanQA added), the pages and checks."""
+    options = run.get("options") or {}
+    added = set(options.get("added") or [])
+    scope = options.get("scope") or {}
+    from ..scenarios.scope import DEFAULT_CHECKS, scenarios_only
+
+    checks = ([] if scenarios_only(scope.get("checks")) else list(scope.get("checks") or DEFAULT_CHECKS))
+    return {"scenarios": [{"name": item["name"], "added": item["name"] in added} for item in run.get("plan") or []],
+            "paths": scope.get("paths") or [], "checks": checks, "goal_used": bool(options.get("goal"))
+            and any(item["name"] in added for item in run.get("plan") or []),
+            "pages_opened": summary.get("visited") or []}
 
 
 def _run_facts(summary: dict[str, Any]) -> list[str]:
@@ -355,6 +393,8 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         lines[0] += (
             f" in {summary['duration_ms'] / 1000:.0f}s. Scenarios: {sc['passed']}/{sc['total']} passed"
             + (f" ({sc['skipped']} skipped)" if sc.get("skipped") else "")
+            + (f" (+ added by LeanQA: {sc['added']['passed']}/{sc['added']['total']} passed, "
+               f"{', '.join(sc['added']['names'][:2])})" if sc.get("added") else "")
             + (f", {healed} step{'s' if healed != 1 else ''} healed (a click or fill target matched by similarity;"
                f" see the 'Test target changed' issues)" if (healed := _healed_steps(run)) else "")
             + f". Pages: {summary['pages']}" + (f" (roles: {', '.join(roles)})" if roles else "")
@@ -453,15 +493,7 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         reasons = ", ".join(f"{k} {v}" for k, v in sorted(untested["by_reason"].items(), key=lambda kv: -kv[1]))
         lines.append(f"Routes not opened: {untested['total']} of the pages known from the code and from links "
                      f"({reasons}): list_untested('{run_id}').")
-    blocked = summary.get("blocked") or []
-    if blocked:
-        from ..engine.network import how_to_allow, why_blocked
-
-        source = str(((run.get("options") or {}).get("spec") or {}).get("source") or "")
-        lines.append("Blocked outside requests: " + ", ".join(f"{b['host']} x{b['count']}" for b in blocked[:4])
-                     + (f" and {len(blocked) - 4} more hosts" if len(blocked) > 4 else "")
-                     + f". The run went on without them: {why_blocked(source)}; "
-                     + how_to_allow([b["host"] for b in blocked]) + ".")
+    lines += _blocked_lines(run, summary)
     lines += _coverage_lines(summary, run_id)
     lines += load_lines(summary.get("load"), run_id)
     third = (summary.get("issues") or {}).get("third_party") or {}
@@ -803,9 +835,15 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
     elif project_path and not project["path"]:
         project = await core.create_project(path=project_path, base_url=base, with_outline=False)
 
-    planned, needs_flow = generator.scenarios_for_goal(goal) if (goal or not custom) and not scope else ([], False)
+    # Given scenarios are the selection: a goal never adds pages or packs to them (it stays the run's description).
+    planned, needs_flow = generator.scenarios_for_goal(goal) if not custom and not scope else ([], False)
     notes: list[str] = []
-    if goal and not scope:
+    if custom and goal:  # said only when a goal came with them: without one there is nothing to misread
+        rows = sum(len(s.expand_rows()) for s in custom)
+        notes.append(f"PLAN: only your {rows} scenario{'s' if rows != 1 else ''} (the goal adds nothing to them).")
+    elif goal and scope:
+        notes.append("PLAN: paths/checks decide what runs; the goal was not used to add anything.")
+    elif goal:
         notes.append("PLAN: your goal was read as: " + ", ".join(s.name for s in planned)
                      + (" + a user journey" if needs_flow else "")
                      + ". For an exact selection pass paths=[...] and/or checks=[...] instead of a goal.")
@@ -1298,7 +1336,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                     lines.append(f"- {_path(other['url'])} #{other.get('ref') or other['id']}"
                                  + (f": {', '.join(map(str, found[:5]))[:300]}" if found else ""))
         if issue["screenshot"]:
-            lines += ["", f"Screenshot: {panel_url}/artifacts/{issue['screenshot']}",
+            when = ("taken right after the failing step, once its check had failed" if issue["kind"] == "assertion"
+                    else "of the page when the issue was found")
+            lines += ["", f"Screenshot ({when}): {panel_url}/artifacts/{issue['screenshot']}",
                       f"Screenshot file: {core.settings.artifacts_dir / issue['screenshot']}"]
         return "\n".join(lines)
 
@@ -1855,7 +1895,9 @@ def capabilities_text() -> str:
         "",
         "SCENARIO STEPS FOR WHAT A CLICK CANNOT SHOW: goto {path, expect_status: 403} and expect_status (a page "
         "that must refuse); request {method, path, json, as: session|anonymous, expect_status, expect_json, save} "
-        "(HTTP with the role's session, WordPress nonce added on /wp-json/; saved values are ${name}); frame: on "
+        "(HTTP with the role's session, WordPress nonce added on /wp-json/; saved values are ${name}; retry_until "
+        "polls until the answer comes); wait_until {text, timeout_ms} (up to 300 s); command (a shell command "
+        "such as wp-cli, allowed by commands.allow); setup/teardown/each on a scenario; frame: on "
         "a target (fields inside iframes); stripe_test_pay (test cards on Stripe test-mode pages only, "
         "expect: success|declined).",
         "",

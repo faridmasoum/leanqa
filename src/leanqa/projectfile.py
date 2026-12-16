@@ -146,6 +146,12 @@ class ExpectedAnswer(_Strict):
     method: str = ""  # any method when empty
 
 
+class CommandsSpec(_Strict):
+    # May a scenario's `command:` steps run shell commands on this machine (wp-cli, artisan, a seed script)?
+    # None: ask (an unattended run takes "no"); approve_side_effects on the call also allows them.
+    allow: bool | None = None
+
+
 class NetworkSpec(_Strict):
     block_external: bool = True  # the browser sends nothing to hosts outside ``allow`` and the app's own host
     allow: list[str] = Field(default_factory=list)  # extra hosts; "*.example.com" matches subdomains
@@ -179,6 +185,7 @@ class ProjectFile(_Strict):
     report: ReportSpec = Field(default_factory=ReportSpec)
     audits: AuditsSpec = Field(default_factory=AuditsSpec)
     scope: ScopeSpec = Field(default_factory=ScopeSpec)
+    commands: CommandsSpec = Field(default_factory=CommandsSpec)
     load: LoadSection = Field(default_factory=LoadSection)
     source: str = ""  # where it came from (file path, "settings", or both); filled by load/resolve
 
@@ -189,6 +196,8 @@ class ProjectFile(_Strict):
 
         if kind == "run_command":
             return self.app.manage if self.app is not None else None
+        if kind == "scenario_command":
+            return self.commands.allow
         if kind == "submit_forms":
             if self.forms.submit is None:
                 return None

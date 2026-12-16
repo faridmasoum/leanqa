@@ -1,7 +1,11 @@
 """The scenario format, described once. Shown to models, to coding agents (MCP) and in the docs."""
 
 DSL_REFERENCE = """\
-A scenario is YAML: {name, steps: [...], viewport?: desktop|tablet|mobile, tags?: [...], role?: ROLE}.
+A scenario is YAML: {name, steps: [...], viewport?: desktop|tablet|mobile, tags?: [...], role?: ROLE,
+setup?: [...], teardown?: [...], variables?: {name: value}, each?: [{name: value}, ...]}.
+setup steps run first; teardown steps run last, also after a failed step (put back what setup changed).
+variables are ${name} values from the start. each runs the scenario once per row, named "Name [k=v]", with the
+row's values as ${name}: e.g. each: [{mode: dark}, {mode: light}] with command: "wp option update x ${mode}".
 role names an account declared in the project file (signin.roles, see get_project_file_format): the scenario runs
 signed in as that role. Without a role it runs signed out (and crawls run once more for every declared role).
 Each step is a single-key mapping. TARGET is {role, name} | {label} | {placeholder} | {text} | {testid} |
@@ -21,7 +25,10 @@ Navigation   - goto: /path          - back / forward / reload        - viewport:
 Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - check: TARGET   - uncheck: TARGET
              - fill: {target: TARGET, value: "text"}     - select: {target: TARGET, value: "Option"}
              - upload: {target: TARGET, value: path/to/file}                - press: Enter
-             - wait: 500 (ms)       - wait_for: TARGET   - screenshot: name
+             - wait: 500 (ms, 0 to 120000)  - wait_for: TARGET   - screenshot: name
+             - wait_until: {text: "Chat ended", timeout_ms: 90000}   polls until it is true (also no_text, url,
+               target); timeout_ms up to 300000, default the step timeout. For what happens later (a timeout in
+               the app, a cron job). There is no time limit for a whole run.
 Assertions   Each waits up to the step timeout for the page to match, then fails. A check passes only on what it
              names: it is never matched by similarity (a failed one names the closest element on the page instead).
              - expect_text: "words"     the page's visible text contains the words (case-insensitive substring;
@@ -47,6 +54,13 @@ HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: 
                body, headers. expect_json: every key given must match (a subset). save stores values by JSON path
                ($.a.b[0]) as scenario variables, used later as ${item_id} in paths, values and targets. On
                /wp-json/ the WordPress nonce (X-WP-Nonce) is added for the signed-in role (nonce: false sends none).
+               retry_until: {status: 200, json: {state: sent}, timeout_ms: 90000, every_ms: 2000} sends it again
+               until that answer comes (default: its expect_status / expect_json); a POST needs resend: true.
+Commands     - command: "wp option update chatomatic_mode dark"   or {run, expect_exit: 0, timeout_ms: 60000,
+                         save: name, cwd: sub/folder}   a shell command on this machine, in the project folder
+               (LEANQA_BASE_URL is set). Fails on another exit code, with its output; save keeps its output as
+               ${name}. Runs only when allowed: commands: {allow: true} in leanqa.yml (or settings), or
+               approve_side_effects=true; otherwise the user is asked (an unattended run: not run).
 Payments     - stripe_test_pay: {card: "4242424242424242", expiry: "12/34", cvc: "123", name: QA, postal: "10001",
                                  expect: success}   fills Stripe card fields inside their iframes and pays.
                Only Stripe test cards, and only on a page that shows test mode (cs_test_ in the address or a

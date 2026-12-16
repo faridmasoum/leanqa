@@ -148,9 +148,12 @@ database server.
 
 With `network.block_external: true` (the default for any project with a file or `settings`, so also
 for an unattended run without a file), the test browser sends nothing to a host other than the app's
-own and the hosts in `allow` (`*.domain.com` wildcards work). Blocked requests are counted by host and
-listed in the report with how to allow them (`settings={"network": {"allow": ["fonts.bunny.net"]}}`
-on the call, or `network.allow` here); they are not reported as broken resources. A blocked font or
+own and the hosts in `allow` (`*.domain.com` wildcards work). Blocked requests are counted by host; they
+are not reported as broken resources. When no error followed them the report gives one short line (the hosts
+are in `summary.blocked` and the JSON's `blocked_hosts`). When a script or request was blocked on a page that
+then threw an uncaught exception, the issue says "Possibly caused by the blocked request to ...", and the
+report names those hosts with how to allow them (`settings={"network": {"allow": ["fonts.bunny.net"]}}` on
+the call, or `network.allow` here). A blocked font or
 stylesheet never stops a run: a page counts as empty only when it still shows nothing after 10
 seconds, and a run stops before testing only when that empty start page's scripts were blocked. Forms
 whose action points at another host are not submitted.
@@ -271,7 +274,11 @@ A throwaway WordPress database is prepared by your own `setup` commands (for exa
   nonce / CSRF token is never requested.
 - `scope: {scripts: [...]}`: errors from scripts that match none of the patterns are third-party:
   grouped by source, shown with `list_issues(origin='third_party')`, and left out of the pass/fail result.
-  Without it, scripts from other hosts are third-party.
+  Without it, scripts from other hosts are third-party, and so is an exception thrown by a script in a
+  WordPress plugin or theme folder (`/wp-content/plugins/<name>/`) after LeanQA blocked a request on that page
+  (a tracking pixel whose real script was blocked). A plugin-folder script that throws with nothing blocked is
+  reported as the project's own but does not stop the scenario, since LeanQA cannot tell whose plugin it is;
+  declare `scope.scripts` to decide. Inline code that throws after a block is treated the same way.
 - `scope: {selectors: [...]}`: what the project draws. An accessibility, layout, image, link or
   interaction finding is the project's own only when its element is inside one of them; one issue per
   rule then holds the elements outside, as third-party.
@@ -300,6 +307,7 @@ The full format: `get_load_test_format()`.
 
 ## Who decides side effects
 
-A value declared here (`forms.submit`, `app.manage`) always wins. `approve_side_effects=true` (or
+A value declared here (`forms.submit`, `app.manage`, `commands.allow`) always wins. `commands: {allow:
+true}` lets scenarios run `command:` steps (see the scenario docs); `false` refuses them. `approve_side_effects=true` (or
 `leanqa run --yes`) answers only what this file leaves open. An unattended run answers the rest with
 “no”. `submit_forms` is the name of the form question in `answer_run_setup`.
