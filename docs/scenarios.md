@@ -38,6 +38,12 @@ returns the parsed steps or a readable error such as `step 1: unknown action 'ju
 | `viewport` | no | `desktop` (1366×800, default), `tablet` (820×1180) or `mobile` (390×844). |
 | `tags` | no | A list of words, for your own grouping. |
 | `description` | no | Free text. |
+| `setup` | no | Steps run before `steps` (shown as `setup: ...`). |
+| `teardown` | no | Steps run after `steps`, also when a step failed: put back what `setup` changed. |
+| `variables` | no | `${name}` values from the start: `variables: {mode: dark}`. |
+| `each` | no | A table: the scenario runs once per row, named `Name [key=value]`, with the row's values as `${name}`. |
+
+A misspelt key (`setps`, `teardwon`) is refused with a suggestion; other extra keys are ignored.
 
 A step can also carry a `note:` key (free text), and can be written in a long form:
 `{action: click, target: {text: Save}}`.
@@ -92,7 +98,8 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `select: {target: TARGET, value: "Option"}` | Pick an option by its label (falls back to its value). |
 | `upload: {target: TARGET, value: path/to/file}` | Set a file input. Relative paths are relative to the project folder. |
 | `press: Enter` | Press a key (Playwright key names: `Enter`, `Tab`, `Escape`, `Control+A`, ...). |
-| `wait: 500` | Wait this many milliseconds (at most 15000). |
+| `wait: 500` | Wait this many milliseconds, 0 to 120000. A larger or non-numeric value is refused when the scenario is read, not clamped. |
+| `wait_until: {text: "Chat ended", timeout_ms: 90000}` | Poll until it is true: `text` shows, `no_text` is gone, `url` matches or `target` is visible (exactly one). `timeout_ms` goes up to 300000; the default is the step timeout. For what happens later: a timeout in the app, a cron job. |
 | `wait_for: TARGET` | Wait until the element is visible. |
 | `screenshot: name` | Save a screenshot as an artifact of the run. |
 
@@ -112,7 +119,9 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_response: {url: /api/login, method: POST, status: 422}` | The page made that request and got that answer, e.g. a form refused with 422 (`status` may be a list, `url` may hold `*` and `?name=value` parameters that must be sent, `method` is optional; `expect_request` and `path` are other names for the step and for `url`). When it fails, the message quotes the start of the last answer's body. Declared answers are expected from the scenario's first step, so a form refused on purpose is not reported as a failed request. |
 
 Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms; per project or
-per run with the `step_timeout_ms` setting). A failed `expect_text` says how long it waited, what the page
+per run with the `step_timeout_ms` setting). `wait` and `wait_until` have their own limits above and are not
+cut short by `step_timeout_ms`. A run has no overall time limit; a long wait still lets the run be paused or
+cancelled within a second. A failed `expect_text` says how long it waited, what the page
 showed instead, and names a dialog LeanQA left open only when it is still open at that moment.
 
 A form request refused with 400, 409 or 422 is not reported as a failed request when the next
@@ -145,6 +154,47 @@ and the step is tried once more.
 nonce is sent as `X-WP-Nonce` (from `wpApiSettings` or `admin-ajax.php?action=rest-nonce`); `nonce: false` leaves it
 out. Saved values are scenario variables: `${name}` is filled from them first, then from secrets, in paths, values
 and targets.
+
+For an answer that becomes right later (a webhook delivered by cron, a job that finishes), `retry_until` sends
+the request again until it comes:
+
+```yaml
+- request:
+    path: /wp-json/my-plugin/v1/deliveries/${id}
+    retry_until: {json: {state: sent}, timeout_ms: 90000, every_ms: 2000}
+```
+
+`retry_until` takes `status` and `json` (defaults: the step's `expect_status` and `expect_json`, else any answer
+below 400), `timeout_ms` (default 60000, at most 300000) and `every_ms` (default 2000). It retries only GET and
+HEAD; any other method needs `resend: true` in it, because each try sends the write again. The step's note says
+how many tries it took.
+
+### Shell commands
+
+A `command` step runs a shell command on this machine, in the project folder, to change what the app serves
+between checks (wp-cli, artisan, a seed script):
+
+```yaml
+name: Widget theme
+each: [{mode: dark}, {mode: light}]
+setup:
+  - command: "wp option update chatomatic_theme ${mode}"
+steps:
+  - goto: /hello-world/
+  - click: {css: .launcher}
+  - expect_text: "Theme: ${mode}"
+teardown:
+  - command: wp option update chatomatic_theme light
+```
+
+The long form is `{run, expect_exit: 0 (or a list), timeout_ms: 60000 (at most 600000), save: name, cwd:
+sub/folder}`. A different exit code fails the step with the code and the end of the output; the step's record
+keeps `command: {run, exit, output}`. `save` keeps the output as `${name}`. `LEANQA_BASE_URL` is set for the
+command.
+
+Commands run only when allowed: `commands: {allow: true}` in `leanqa.yml` (or in `settings`), or
+`approve_side_effects=true` on the call. Otherwise LeanQA asks once per command; an unattended run does not run
+it and the step fails, naming the setting.
 
 ### Fields inside iframes and Stripe test payments
 

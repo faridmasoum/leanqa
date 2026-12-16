@@ -43,6 +43,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "press": (False, True),
     "wait": (False, True),
     "wait_for": (True, False),
+    "wait_until": (False, True),
     "back": (False, False),
     "forward": (False, False),
     "reload": (False, False),
@@ -73,7 +74,16 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "ask_vision": (False, True),
     # handed to the coding agent behind the run (see leanqa.mcp.protocol)
     "ask_agent": (False, True),
+    # a shell command on this machine (wp-cli, artisan, a seed script), allowed by commands.allow
+    "command": (False, True),
 }
+
+MAX_WAIT_MS = 120_000  # wait: a fixed pause
+MAX_WAIT_UNTIL_MS = 300_000  # wait_until and request retry_until: polling for something that becomes true later
+MAX_COMMAND_MS = 600_000
+WAIT_UNTIL_KEYS = ("text", "no_text", "url", "target")
+COMMAND_KEYS = {"run", "expect_exit", "timeout_ms", "save", "cwd"}
+RETRY_KEYS = {"status", "json", "timeout_ms", "every_ms", "resend"}
 
 TARGET_KEYS = ("testid", "role", "name", "label", "placeholder", "text", "alt", "title", "css", "xpath")
 TARGET_OPTIONS = ("exact", "nth", "frame")
@@ -235,12 +245,14 @@ class Step(BaseModel):
                           and "${" not in str(self.value))  # ${NAME} is a name, not the value: shown as is
                 text += f" → {'••••' if secret else _short(self.value)}"
             return text
+        if self.action == "command" and isinstance(self.value, dict) and set(self.value) == {"run"}:
+            return f"command {_short(self.value['run'])}"
         return self.action if self.value in (None, {}, []) else f"{self.action} {_short(self.value)}"
 
 
 STATUS_LIST = "an HTTP status (403) or a list of them ([401, 403])"
 REQUEST_KEYS = {"method", "path", "url", "json", "form", "headers", "as", "expect_status", "expect_json", "save",
-                "nonce"}
+                "nonce", "retry_until"}
 EXPECT_REQUEST_KEYS = {"path", "url", "status", "method"}
 PAY_KEYS = {"card", "expiry", "cvc", "name", "postal", "email", "expect", "frame"}
 
@@ -277,7 +289,68 @@ TEXT_CHECKS = {
 }
 
 
+def _millis(action: str, value: Any, limit: int, what: str = "") -> int:
+    """A duration in milliseconds, 0..limit; refused (not clamped) above it."""
+    if isinstance(value, bool):
+        raise ValueError(f"{action} {what}needs milliseconds (a number), got {value!r}")
+    try:
+        number = int(float(str(value).strip().removesuffix("ms")))
+    except (TypeError, ValueError):
+        raise ValueError(f"{action} {what}needs milliseconds (a number), got {value!r}") from None
+    if not 0 <= number <= limit:
+        raise ValueError(f"{action} {what}is {number} ms; it takes 0 to {limit} ms ({limit // 1000} s)"
+                         + (". For something that becomes true later use wait_until: {text: ..., timeout_ms: ...}"
+                            if action == "wait" else ""))
+    return number
+
+
 def _check_value(action: str, value: Any) -> Any:
+    if action == "wait":
+        if value is None or isinstance(value, str) and "${" in value:
+            return value  # no value: the default pause; ${name}: checked when it is filled in
+        return _millis("wait", value, MAX_WAIT_MS)
+    if action == "wait_until":
+        if isinstance(value, str):
+            value = {"text": value}
+        if not isinstance(value, dict):
+            raise ValueError("wait_until takes {text: ..., timeout_ms: ...} (or no_text, url, target)")
+        unknown = set(value) - {*WAIT_UNTIL_KEYS, "timeout_ms", "every_ms"}
+        if unknown:
+            raise ValueError(f"wait_until does not know {', '.join(sorted(unknown))}; it takes one of "
+                             f"{', '.join(WAIT_UNTIL_KEYS)}, plus timeout_ms")
+        named = [k for k in WAIT_UNTIL_KEYS if value.get(k) not in (None, "")]
+        if len(named) != 1:
+            raise ValueError("wait_until needs exactly one of text, no_text, url, target")
+        value = dict(value)
+        if named[0] == "target":
+            value["target"] = Target.parse(value["target"]).model_dump(exclude_none=True, exclude_defaults=True)
+        else:
+            value[named[0]] = str(value[named[0]])
+        if "timeout_ms" in value:
+            value["timeout_ms"] = _millis("wait_until", value["timeout_ms"], MAX_WAIT_UNTIL_MS, "timeout_ms ")
+        return value
+    if action == "command":
+        if isinstance(value, str):
+            value = {"run": value}
+        if not isinstance(value, dict) or not str(value.get("run") or "").strip():
+            raise ValueError('command needs the shell command: command: "wp option get blogname" or '
+                             "{run: ..., expect_exit: 0, timeout_ms: 60000, save: name}")
+        unknown = set(value) - COMMAND_KEYS
+        if unknown:
+            raise ValueError(f"command does not know {', '.join(sorted(unknown))}; it takes "
+                             + ", ".join(sorted(COMMAND_KEYS)))
+        value = dict(value)
+        if "timeout_ms" in value:
+            value["timeout_ms"] = _millis("command", value["timeout_ms"], MAX_COMMAND_MS, "timeout_ms ")
+        if "expect_exit" in value:
+            codes = value["expect_exit"] if isinstance(value["expect_exit"], list) else [value["expect_exit"]]
+            try:
+                value["expect_exit"] = [int(c) for c in codes]
+            except (TypeError, ValueError):
+                raise ValueError("command expect_exit is an exit code (0) or a list of them ([0, 1])") from None
+        if "save" in value and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(value["save"])):
+            raise ValueError("command save is a name for its output, e.g. save: blogname (then ${blogname})")
+        return value
     if action in TEXT_CHECKS:
         if isinstance(value, dict) and len(value) == 1 and next(iter(value)) in ("text", "url", "title", "value"):
             value = next(iter(value.values()))
@@ -310,6 +383,30 @@ def _check_value(action: str, value: Any) -> Any:
         if "save" in value and not (isinstance(value["save"], dict)
                                     and all(str(p).startswith("$") for p in value["save"].values())):
             raise ValueError('request save maps names to JSON paths: save: {id: "$.id"}')
+        if "retry_until" in value:
+            retry = value["retry_until"]
+            if retry is True:
+                retry = {}
+            if not isinstance(retry, dict):
+                raise ValueError("request retry_until takes {status: 200, json: {...}, timeout_ms: 90000, "
+                                 "every_ms: 2000}")
+            unknown = set(retry) - RETRY_KEYS
+            if unknown:
+                raise ValueError(f"request retry_until does not know {', '.join(sorted(unknown))}; it takes "
+                                 + ", ".join(sorted(RETRY_KEYS)))
+            retry = dict(retry)
+            if "status" in retry:
+                retry["status"] = statuses(retry["status"])
+            retry["timeout_ms"] = _millis("request", retry.get("timeout_ms", 60_000), MAX_WAIT_UNTIL_MS,
+                                          "retry_until timeout_ms ")
+            retry["every_ms"] = max(200, _millis("request", retry.get("every_ms", 2000), 60_000,
+                                                 "retry_until every_ms "))
+            method = str(value.get("method") or ("POST" if value.get("json") is not None
+                                                 or value.get("form") is not None else "GET")).upper()
+            if method not in ("GET", "HEAD") and not retry.get("resend"):
+                raise ValueError(f"request retry_until sends the {method} again on every try; add resend: true "
+                                 "to retry_until if sending it more than once is safe")
+            value = {**value, "retry_until": retry}
     elif action in ("expect_request", "expect_response"):
         if isinstance(value, str):
             value = {"path": value}
@@ -353,6 +450,31 @@ class Scenario(BaseModel):
     viewport: str = "desktop"
     role: str = ""  # a role declared in the project file (signin.roles); "" = signed out, or the only account
     steps: list[Step]
+    setup: list[Step] = Field(default_factory=list)  # run first, like steps
+    teardown: list[Step] = Field(default_factory=list)  # run last, also when a step failed
+    variables: dict[str, Any] = Field(default_factory=dict)  # ${name} values from the start
+    each: list[dict[str, Any]] = Field(default_factory=list)  # one run of the scenario per row (expand_rows)
+
+    @property
+    def run_steps(self) -> list[Step]:
+        """The steps in the order they run, before the teardown: setup, then steps."""
+        return [*self.setup, *self.steps]
+
+    def step_label(self, number: int) -> str:
+        """The label of the ``number``-th step of run_steps, setup steps marked as such."""
+        step = self.run_steps[number - 1]
+        return f"setup: {step.label()}" if number <= len(self.setup) else step.label()
+
+    def expand_rows(self) -> list[Scenario]:
+        """``each:`` as one scenario per row, named after the row's values, its values as ${name}; else itself."""
+        if not self.each:
+            return [self]
+        copies = []
+        for row in self.each:
+            shown = ", ".join(f"{k}={_short(v, 30)}" for k, v in row.items())
+            copies.append(self.model_copy(update={"name": f"{self.name} [{shown}]", "each": [],
+                                                  "variables": {**self.variables, **row}}))
+        return copies
 
     @classmethod
     def from_dict(cls, data: Any) -> Scenario:
@@ -373,6 +495,17 @@ class Scenario(BaseModel):
         if viewport not in VIEWPORTS:
             raise ScenarioError(f"viewport must be one of {', '.join(VIEWPORTS)}")
         tags = data.get("tags") or []
+        # A misspelt key (setps, teardwon) would silently drop what it holds; other extra keys are left alone.
+        typo = next((k for k in sorted(map(str, set(data) - SCENARIO_KEYS)) if did_you_mean(k, SCENARIO_KEYS)), "")
+        if typo:
+            raise ScenarioError(f"scenario key {typo!r} is not known{did_you_mean(typo, SCENARIO_KEYS)}; a scenario "
+                                f"takes {', '.join(sorted(SCENARIO_KEYS - {'id', 'enabled', 'source', 'origin'}))}")
+        variables = data.get("variables") or {}
+        if not isinstance(variables, dict):
+            raise ScenarioError("variables maps names to values: variables: {mode: dark}")
+        each = data.get("each") or []
+        if not isinstance(each, list) or not all(isinstance(r, dict) and r for r in each):
+            raise ScenarioError("each is a list of rows, one run per row: each: [{mode: dark}, {mode: light}]")
         return cls(
             name=str(data["name"]),
             description=str(data.get("description") or ""),
@@ -380,6 +513,10 @@ class Scenario(BaseModel):
             viewport=viewport,
             role=str(data.get("role") or "").strip(),
             steps=steps,
+            setup=_steps(data.get("setup"), "setup"),
+            teardown=_steps(data.get("teardown"), "teardown"),
+            variables={str(k): v for k, v in variables.items()},
+            each=[{str(k): v for k, v in row.items()} for row in each],
         )
 
     @classmethod
@@ -396,11 +533,37 @@ class Scenario(BaseModel):
             data["viewport"] = self.viewport
         if self.role:
             data["role"] = self.role
+        if self.variables:
+            data["variables"] = self.variables
+        if self.each:
+            data["each"] = self.each
+        if self.setup:
+            data["setup"] = [step.to_raw() for step in self.setup]
         data["steps"] = [step.to_raw() for step in self.steps]
+        if self.teardown:
+            data["teardown"] = [step.to_raw() for step in self.teardown]
         return data
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True, width=100)
+
+
+SCENARIO_KEYS = {"name", "description", "tags", "viewport", "role", "steps", "setup", "teardown", "variables",
+                 "each", "id", "enabled", "source", "origin"}
+
+
+def _steps(raw: Any, where: str) -> list[Step]:
+    if raw in (None, []):
+        return []
+    if not isinstance(raw, list):
+        raise ScenarioError(f"{where} is a list of steps, like steps")
+    out = []
+    for index, item in enumerate(raw, 1):
+        try:
+            out.append(Step.parse(item))
+        except (ValueError, ValidationError) as exc:
+            raise ScenarioError(f"{where} step {index}: {_first_line(exc)}") from exc
+    return out
 
 
 NAME_LINE = re.compile(r"^(\s*-?\s*name:\s*)([^'\"\n|>].*?:\s.*)$", re.M)

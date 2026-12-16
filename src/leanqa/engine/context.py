@@ -151,6 +151,7 @@ class RunContext:
     # the address was opened): a failed check says it, so a dialog LeanQA closed is never mistaken for an app bug.
     page_actions: list[str] = field(default_factory=list)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
+    command_answers: dict[str, bool] = field(default_factory=dict)  # command step -> allowed, asked once a run
     expected_status: dict[str, set[int]] = field(default_factory=dict)  # url key -> statuses a scenario expects
     # expect_request steps of the running scenario: responses that match one are the expected result, not issues
     expected_requests: list[dict[str, Any]] = field(default_factory=list)

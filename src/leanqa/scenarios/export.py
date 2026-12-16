@@ -59,7 +59,13 @@ def _line(step: Step) -> str:
         case "press":
             return f"page.keyboard.press({str(value)!r})"
         case "wait":
-            return f"page.wait_for_timeout({int(float(value or 500))})"
+            return f"page.wait_for_timeout({int(float(value if value is not None else 500))})"
+        case "wait_until" if isinstance(value, dict) and value.get("text"):
+            timeout = int(value.get("timeout_ms") or 30000)
+            return f"expect(page.get_by_text({str(value['text'])!r}).first).to_be_visible(timeout={timeout})"
+        case "wait_until" if isinstance(value, dict) and value.get("url"):
+            timeout = int(value.get("timeout_ms") or 30000)
+            return f"expect(page).to_have_url({_pattern(value['url'])}, timeout={timeout})"
         case "wait_for" | "expect_visible":
             return f"expect({loc}).to_be_visible()"
         case "expect_hidden":
@@ -107,7 +113,7 @@ def to_pytest(scenarios: list[Scenario], base_url: str) -> str:
         lines += ["", f"def test_{name}(page: Page) -> None:", f"    # {scenario.name}"]
         if scenario.viewport != "desktop":
             lines.append(f"    page.set_viewport_size({VIEWPORTS[scenario.viewport]!r})")
-        body = [_line(step) for step in scenario.steps]
+        body = [_line(step) for step in [*scenario.run_steps, *scenario.teardown]]
         if all(line.startswith("#") for line in body):
             body.append("pass")
         lines += [f"    {line}" for line in body]

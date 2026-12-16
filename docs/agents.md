@@ -135,7 +135,8 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 
 - `url`: where the app runs, for example `http://localhost:3000`. A deeper path starts the crawl there.
 - `goal`: plain words: "everything", "forms and validation", "accessibility on mobile", "broken
-  links". Empty means the full check. Recognised goals cost no AI.
+  links". Empty means the full check. Recognised goals cost no AI. With `scenarios`, the goal adds
+  nothing: only the given scenarios run (the report says so in its `PLAN:` line).
 - `scenarios`: journeys as YAML text, one object `{name, steps}`, or a list of objects or of YAML
   strings (format: `get_scenario_format`; check them first with `validate_scenarios`). Writing them
   yourself is exact and free; a journey given only in words needs a text model.
@@ -144,7 +145,9 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
   needs the user's consent through `update_project_settings`.
 - `changed_files` (with `project_path`): the files your change touched. Their pages are tested first,
   and new issues are split into those on those pages and the rest (the shared layout).
-- `include_json`: also return the result as one `JSON:` line, the same as `get_run_summary`.
+- `include_json`: also return the result as one `JSON:` line, the same as `get_run_summary`. It holds
+  `resolved_plan` (the scenarios, which ones LeanQA added, the paths, checks and pages opened). "Scenarios:
+  x/y" counts only your scenarios; any LeanQA added (a scope's crawl, changed pages) are counted apart.
 - `project_path`: absolute path of the source folder, so LeanQA can use the routes and existing tests
   and start the app if it is not running.
 - `wait_seconds` (default 45, max `LEANQA_AGENT_WAIT_MAX_S`, 300): how long to wait before returning. If

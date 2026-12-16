@@ -316,8 +316,8 @@ def _writes_summary(ctx: RunContext) -> dict[str, Any]:
 
 def _not_reached(scenario: Scenario, done: int, why: str) -> list[dict[str, Any]]:
     """The steps after the last one that ran: recorded, so a report shows what was never tested."""
-    return [{"index": number, "label": step.label(), "status": "not_reached", "duration_ms": 0, "error": "",
-             "note": why} for number, step in enumerate(scenario.steps, 1) if number > done]
+    return [{"index": number, "label": scenario.step_label(number), "status": "not_reached", "duration_ms": 0,
+             "error": "", "note": why} for number in range(1, len(scenario.run_steps) + 1) if number > done]
 
 
 def _skipped(ctx: RunContext, scenario_id: str, source: str, scenario: Scenario, index: int, total: int,
@@ -745,10 +745,8 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         "COALESCE(SUM(tokens_in), 0) AS tokens_in, COALESCE(SUM(tokens_out), 0) AS tokens_out "
         "FROM ai_usage WHERE run_id = ?", [ctx.run_id],
     ) or {}
-    failed = sum(r["status"] in ("failed", "skipped") for r in results)
     # Journeys written by a model may hold a wrong guess; they are reported but do not fail the run.
     failed_for_sure = sum(r["status"] == "failed" and r["source"] != "ai" for r in results)
-    skipped = sum(r["status"] == "skipped" for r in results)
     blocking = by_severity.get("critical", 0) + by_severity.get("high", 0)
     # A role that could not sign in (or signed in as someone else) left its pages untested: the run cannot pass on
     # the strength of what it skipped. Nor can a run in which no scenario ran at all.
@@ -772,8 +770,7 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         **({"not_reached": {k: v[:20] for k, v in not_reached.items() if v}}
            if any(not_reached.values()) else {}),
         **({"stopped": ctx.stop_info} if cancelled and ctx.stop_info else {}),
-        "scenarios": {"total": len(results), "passed": sum(r["status"] == "passed" for r in results),
-                      "failed": failed - skipped, **({"skipped": skipped} if skipped else {})},
+        "scenarios": _scenario_counts(ctx, results),
         "issues": {"total": len(ctx.issues) - sum(third_party.values()) - sum(site.values()),
                    "by_severity": by_severity, "by_kind": by_kind,
                    **({"third_party": {"total": sum(third_party.values()), "by_source": third_party}}
@@ -814,6 +811,23 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
     }
 
 
+def _scenario_counts(ctx: RunContext, results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Passed / failed / skipped of the caller's own scenarios; those LeanQA added (a goal's packs, a scope's crawl,
+    changed pages) under ``added``, so "x/y" counts what was asked for."""
+    def counts(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        skipped = sum(r["status"] == "skipped" for r in rows)
+        failed = sum(r["status"] == "failed" for r in rows)
+        return {"total": len(rows), "passed": sum(r["status"] == "passed" for r in rows), "failed": failed,
+                **({"skipped": skipped} if skipped else {})}
+
+    added = set(ctx.options.get("added") or [])
+    own = [r for r in results if r["name"] not in added]
+    extra = [r for r in results if r["name"] in added]
+    if not added or not own:
+        return counts(results)
+    return {**counts(own), "added": {**counts(extra), "names": [r["name"] for r in extra][:10]}}
+
+
 def _timing(ctx: RunContext) -> dict[str, Any]:
     """Where the time went: average seconds per kind of step, and the clicking phases (so slow parts show)."""
     steps = {action: {"count": len(times), "avg_s": round(sum(times) / len(times), 1),
@@ -847,17 +861,18 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                         scenario: Scenario, index: int, total: int) -> dict[str, Any]:
     ctx.scenario = scenario.name
     ctx.viewport = scenario.viewport
-    ctx.page_actions, ctx.variables, ctx.last_status = [], {}, None
+    ctx.page_actions, ctx.variables, ctx.last_status = [], dict(scenario.variables), None
+    sequence = scenario.run_steps  # setup, then steps; the teardown runs after them, whatever happened
     if "ai" in scenario.tags:
         source = "ai"
     ctx.event({"type": "scenario.start", "name": scenario.name, "index": index, "total": total, "source": source,
-               "steps": [step.label() for step in scenario.steps]})
+               "steps": [scenario.step_label(n) for n in range(1, len(sequence) + 1)]})
     ctx.progress.scenario_started(index)
     ctx.progressed(force=True)
     started = time.time()
     page = await session.acquire_page(scenario.viewport)
     # Answers the scenario declares (expect_request) are expected from its first step on, not only from that step.
-    ctx.expected_requests = [s.value for s in scenario.steps if s.action in RESPONSE_CHECKS]
+    ctx.expected_requests = [s.value for s in sequence if s.action in RESPONSE_CHECKS]
     ctx.responses.clear()
     ctx.response_bodies.clear()
     monitor = PageMonitor(page, ctx)
@@ -865,7 +880,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
         # The start page is still open from the pre-flight. A scenario that checks the open page first loads it
         # again now, with the monitor listening, so errors raised while it loads are not missed.
         session.carried = False
-        first = scenario.steps[0].action if scenario.steps else ""
+        first = sequence[0].action if sequence else ""
         if first in NEEDS_PAGE - {"crawl"} and page.url.startswith("http"):
             try:
                 await page.goto(page.url, wait_until="domcontentloaded")
@@ -875,6 +890,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.page = page  # lets the server stream this page to the panel
     ctx.event({"type": "screen", "action": "attach"})
     steps: list[dict[str, Any]] = []
+    teardown: list[dict[str, Any]] = []
     status, error = "passed", ""
     tracing = False
     if ctx.settings.trace:
@@ -887,21 +903,22 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
         setup = _setup_steps(ctx)
         for step in setup:
             await _execute(page, step, ctx, monitor)
-        for number, step in enumerate(scenario.steps, 1):
+        for number, step in enumerate(sequence, 1):
             await ctx.checkpoint()
-            record = {"index": number, "label": step.label(), "status": "running", "duration_ms": 0, "error": "", "note": ""}
-            ctx.event({"type": "step", "scenario": scenario.name, **record, "total": len(scenario.steps)})
-            await ctx.bar(page, **{"scenario": scenario.name, "step": step.label(), "index": number,
-                              "total": len(scenario.steps), "status": "running"})
+            label = scenario.step_label(number)
+            record = {"index": number, "label": label, "status": "running", "duration_ms": 0, "error": "", "note": ""}
+            ctx.event({"type": "step", "scenario": scenario.name, **record, "total": len(sequence)})
+            await ctx.bar(page, **{"scenario": scenario.name, "step": label, "index": number,
+                              "total": len(sequence), "status": "running"})
             began = time.time()
             working_since = ctx.progress.active()  # time spent waiting for a person or the agent is left out
             crashes = len(monitor.app_errors)
             if step.action in NAVIGATING or number == 1:
                 page_errors_from = crashes  # errors of the page this step works on: since it was opened
-            ctx.next_step = scenario.steps[number] if number < len(scenario.steps) else None
-            ctx.current_step = f"step {number} ({step.label()})"
+            ctx.next_step = sequence[number] if number < len(sequence) else None
+            ctx.current_step = f"step {number} ({label})"
             try:
-                note = await _execute(page, step, ctx, monitor)
+                note = await _execute(page, step, ctx, monitor, record)
                 record["status"] = "healed" if note.startswith("healed") else "passed"
                 record["note"] = note
                 crashed = await _crashed(page, ctx, step, monitor, crashes)
@@ -925,7 +942,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 if (ctx.signed_in and not isinstance(exc, StepFailed) and step.action != "goto"
                         and auth.SIGNIN_PATH.search(urlsplit(page.url).path)):
                     record["error"] = session_ended(ctx) + f"\n\n(The step itself said: {record['error'][:300]})"
-                status, error = "failed", f"step {number} ({step.label()}): {record['error']}"
+                status, error = "failed", f"step {number} ({label}): {record['error']}"
             record["duration_ms"] = int((time.time() - began) * 1000)
             worked = ctx.progress.active() - working_since
             ctx.step_times.setdefault(step.action, []).append(round(worked, 2))
@@ -951,22 +968,26 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 await ctx.add_issue(
                     "assertion", "medium" if by_model else "high",
                     f"Scenario “{scenario.name}” failed at step {number}",
-                    f"Step: {step.label()}\n\n{record['error']}"
+                    f"Step: {label}\n\n{record['error']}"
                     + ("\n\nThis scenario was written by a model. Check that the expectation itself is right "
                        "before treating this as a defect; edit or delete the scenario if it is not." if by_model else ""),
                     page=page, screenshot=shot,
-                    details={"step": number, "steps": [s.label() for s in scenario.steps], "source": source,
+                    details={"step": number, "steps": [scenario.step_label(n) for n in range(1, len(sequence) + 1)],
+                             "source": source,
                              **({"call_log": record["call_log"]} if record.get("call_log") else {})},
                     fingerprint=f"assertion|{scenario.name}|{number}|{ctx.viewport}",
                 )
             steps.append(record)
             ctx.progress.step_done()
             ctx.progressed()
-            ctx.event({"type": "step", "scenario": scenario.name, **record, "total": len(scenario.steps)})
-            await ctx.bar(page, **{"scenario": scenario.name, "step": step.label(), "index": number,
-                              "total": len(scenario.steps), "status": record["status"]})
+            ctx.event({"type": "step", "scenario": scenario.name, **record, "total": len(sequence)})
+            await ctx.bar(page, **{"scenario": scenario.name, "step": label, "index": number,
+                              "total": len(sequence), "status": record["status"]})
             if record["status"] == "failed":
                 break
+        teardown, teardown_error = await _teardown(page, ctx, monitor, scenario)
+        if teardown_error and status == "passed":
+            status, error = "failed", teardown_error
     except RunCancelled:
         status, error = "cancelled", "cancelled by the user"
     except BrowserGone as exc:
@@ -1011,6 +1032,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
 
     steps += _not_reached(scenario, len(steps), "an earlier step failed" if status == "failed" else
                           "the scenario was cancelled" if status == "cancelled" else "the scenario stopped")
+    steps += teardown
     result = ctx.redact({
         "id": new_id(), "run_id": ctx.run_id, "scenario_id": scenario_id, "name": scenario.name, "source": source,
         "status": status, "duration_ms": int((time.time() - started) * 1000), "steps": steps, "error": error,
@@ -1021,6 +1043,29 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                "duration_ms": result["duration_ms"], "error": error, "trace": trace})
     ctx.progressed(force=True)
     return result
+
+
+async def _teardown(page: Page, ctx: RunContext, monitor: PageMonitor, scenario: Scenario
+                    ) -> tuple[list[dict[str, Any]], str]:
+    """The scenario's teardown steps, all of them, also after a failed step: put back what setup changed. Returns
+    their records and the first failure ("" when none)."""
+    records, first = [], ""
+    base = len(scenario.run_steps)
+    for offset, step in enumerate(scenario.teardown, 1):
+        record = {"index": base + offset, "label": f"teardown: {step.label()}", "status": "passed",
+                  "duration_ms": 0, "error": "", "note": ""}
+        began = time.time()
+        try:
+            record["note"] = await _execute(page, step, ctx, monitor, record)
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            record["status"], record["error"] = "failed", _explain(exc)
+            first = first or f"teardown step {offset} ({step.label()}): {record['error']}"
+        record["duration_ms"] = int((time.time() - began) * 1000)
+        records.append(record)
+        ctx.event({"type": "step", "scenario": scenario.name, **record, "total": base + len(scenario.teardown)})
+    return records, first
 
 
 async def _refresh_session(ctx: RunContext, session: BrowserSession, page: Page) -> None:
@@ -1064,14 +1109,66 @@ async def _wait_until(check, timeout_ms: int) -> bool:
         await asyncio.sleep(0.15)
 
 
+async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], default_ms: int) -> str:
+    """Poll until the text shows (or is gone), the address matches or the target is visible: for what becomes
+    true later (a reply after a timeout, a cron job). Checks every second for a pause or cancel."""
+    limit = int(value.get("timeout_ms") or default_ms)
+    began = time.monotonic()
+
+    async def body() -> str:
+        return await page.evaluate("() => document.body ? document.body.innerText : ''")
+
+    if value.get("text"):
+        wanted = str(value["text"])
+        what = f"the text “{wanted}” to show"
+
+        async def check() -> bool:
+            return wanted.lower() in (await body()).lower()
+    elif value.get("no_text"):
+        wanted = str(value["no_text"])
+        what = f"the text “{wanted}” to go away"
+
+        async def check() -> bool:
+            return wanted.lower() not in (await body()).lower()
+    elif value.get("url"):
+        wanted = str(value["url"])
+        what = f"the address to contain “{wanted}”"
+
+        async def check() -> bool:
+            return _matches(page.url, wanted)
+    else:
+        from ..scenarios.model import Target
+
+        target = Target.parse(value["target"])
+        what = f"{target.describe()} to be visible"
+
+        async def check() -> bool:
+            try:
+                await resolve(page, target, ctx, timeout_ms=0, heal=False)
+                return True
+            except TargetNotFound:
+                return False
+    deadline = began + limit / 1000
+    while True:
+        slice_ms = max(0, min(1000, (deadline - time.monotonic()) * 1000))
+        if await _wait_until(check, int(slice_ms)):
+            return f"{what.split(' to ')[0]} after {time.monotonic() - began:.1f}s"
+        if time.monotonic() >= deadline:
+            raise StepFailed(f"waited {limit / 1000:g}s for {what}, but it did not happen (wait_until timeout_ms "
+                             f"waits longer, up to 300000)" + await _before(ctx, page))
+        await ctx.checkpoint()
+
+
 def _matches(actual: str, expected: str) -> bool:
     if expected.startswith("re:"):
         return re.search(expected[3:], actual) is not None
     return expected.lower() in actual.lower()
 
 
-async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor) -> str:
-    """Perform one step. Returns a short note (for example how an element was healed)."""
+async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor,
+                   record: dict[str, Any] | None = None) -> str:
+    """Perform one step. Returns a short note (for example how an element was healed). ``record`` is the step's
+    record in the result, for steps that keep more than a note (a command's exit code and output)."""
     action, value, timeout = step.action, step.value, ctx.settings.step_timeout_ms
     note = ""
     before = page.url
@@ -1081,7 +1178,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
         await settle(page)
 
     ctx.expected_error = False
-    if action not in ("request", "stripe_test_pay"):  # those expand their own values, field by field
+    if action not in ("request", "stripe_test_pay", "command"):  # those expand their own values, field by field
         value = steps.expand(ctx, value)  # saved ${name} values, then secrets (MissingSecret says where to set it)
     target = step.target
     if target is not None and "${" in target.key():
@@ -1197,7 +1294,27 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
         case "press":
             await page.keyboard.press(str(value))
         case "wait":
-            await page.wait_for_timeout(min(float(value or 500), 15000))
+            from ..scenarios.model import MAX_WAIT_MS, _millis
+
+            try:
+                ms = 500 if value is None else _millis("wait", value, MAX_WAIT_MS)  # ${name} is checked once filled
+            except ValueError as exc:
+                raise StepFailed(str(exc)) from None
+            end = time.monotonic() + ms / 1000
+            while (left := end - time.monotonic()) > 0:  # in slices, so a pause or cancel is not held up
+                await page.wait_for_timeout(min(left, 1.0) * 1000)
+                await ctx.checkpoint()
+        case "wait_until":
+            note = await _wait_until_step(page, ctx, value, timeout)
+        case "command":
+            try:
+                note, done = await steps.command_step(ctx, value, str(value.get("run") or ""))
+            except steps.StepError as exc:
+                if record is not None and getattr(exc, "record", None):
+                    record["command"] = exc.record  # type: ignore[attr-defined]
+                raise StepFailed(str(exc)) from None
+            if record is not None:
+                record["command"] = done
         case "wait_for":
             pass  # resolving the target above already waited for it
         case "back":
@@ -1552,7 +1669,7 @@ async def _crashed(page: Page, ctx: RunContext, step: Step, monitor: PageMonitor
         return ""
     errors = monitor.app_errors[before:]
     if errors:
-        return (f"the page crashed: the app's code threw an uncaught exception ({errors[0][:200]})"
+        return (f"the page crashed: the app's code threw an uncaught exception ({errors[0][:400]})"
                 + (f", and {len(errors) - 1} more" if len(errors) > 1 else "")
                 + ". The step's own check passed, but a person would see a broken page.")
     if step.action in ("goto", "reload") and page.url.startswith("http") and ctx.same_origin(page.url):
@@ -1577,7 +1694,7 @@ async def _crash_cause(monitor: PageMonitor, since: int) -> str:
     errors = monitor.app_errors[since:]
     if not errors:
         return ""
-    return errors[-1][:300] + (f" (and {len(errors) - 1} more uncaught errors)" if len(errors) > 1 else "")
+    return errors[-1][:400] + (f" (and {len(errors) - 1} more uncaught errors)" if len(errors) > 1 else "")
 
 
 async def _signin_on_the_way(page: Page, ctx: RunContext, monitor: PageMonitor, wanted: str) -> str:

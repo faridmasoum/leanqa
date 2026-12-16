@@ -51,6 +51,9 @@ NO_MODEL_AGENT_QUESTIONS = 20  # with no text model the agent is the only one wh
 SIGNIN_KINDS = ("identifier", "password", "otp", "extra")
 ACTIVE = ("queued", "starting", "running", "waiting_permission", "waiting_agent", "waiting_signin", "paused")
 PERMISSION_TIMEOUT_S = 900
+# Tags of the scenarios LeanQA writes itself (smart packs and goal crawls, a scope's crawl, changed pages, journeys a
+# model planned): counted apart from the caller's own in "Scenarios: x/y".
+ADDED_TAGS = {"smart", "scope", "changed", "ai"}
 PROGRESS_PHASES = {"starting": "starting"}  # run status -> progress phase (the runner sets the later ones)
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 OUTPUT_LINES = 400  # lines of a started command's output kept in memory (the tail explains a failure)
@@ -668,8 +671,13 @@ class LeanQA:
         items = self._focus_on_changes(project, items, options, keep=bool(scenarios))
         if not items:
             raise ValueError("there is nothing to run: no enabled scenarios")
+        items = [(sid, source, row) for sid, source, s in items for row in s.expand_rows()]  # each: one per row
         items = expand_for_roles(items, spec)
         options["scenarios"] = [s.name for _, _, s in items]
+        # What LeanQA added (goal packs, a scope's crawl, changed pages) is counted apart from the caller's own.
+        added = [s.name for _, _, s in items if ADDED_TAGS & set(s.tags)]
+        if added and len(added) < len(items):
+            options["added"] = added
         plan = [{"id": sid, "source": source, "name": s.name, "yaml": s.to_yaml()} for sid, source, s in items]
         run = self.db.insert("runs", {"project_id": project_id, "status": "queued", "options": options,
                                       "owner": self.owner, "plan": plan})
@@ -764,8 +772,8 @@ class LeanQA:
             return items
         crawl = {"start": paths, "max_pages": len(paths) + 2, "depth": 0, "use_routes": False}
         focused = [
-            Scenario.from_dict({"name": "Changed pages", "steps": [{"crawl": crawl}, {"fuzz_forms": {"max_forms": 4}}]}),
-            Scenario.from_dict({"name": "Changed pages on a phone", "viewport": "mobile",
+            Scenario.from_dict({"name": "Changed pages", "tags": ["changed"], "steps": [{"crawl": crawl}, {"fuzz_forms": {"max_forms": 4}}]}),
+            Scenario.from_dict({"name": "Changed pages on a phone", "viewport": "mobile", "tags": ["changed"],
                                 "steps": [{"crawl": {**crawl, "interact": False}}]}),
         ]
         return [("", "agent", s) for s in focused]
