@@ -270,6 +270,8 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
                 "pages": _issue_pages(issue), "occurrences": int(details.get("occurrences") or 1),
                 **({"after_step": details["after_step"]} if details.get("after_step") else {})}
 
+    from ..scenarios.scope import coverage_verdict
+
     verdicts = summary.get("verdicts") or {}
     return {
         "run_id": run_id, "status": run["status"],
@@ -285,6 +287,8 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
         "changed_pages": paths,
         "blocked_hosts": [b["host"] for b in summary.get("blocked") or []],
         "untested_routes": (summary.get("untested") or {}).get("total", 0),
+        "scope": summary.get("scope"),
+        "coverage": coverage_verdict(summary, f"get_coverage('{run_id}')"),
         "notices": [{"title": n["title"], "detail": n["detail"], "level": n.get("level", "attention")}
                     for n in summary.get("notices") or []],
     }
@@ -539,20 +543,12 @@ def _user_action_lines(core: LeanQA, run_id: str) -> list[str]:
 
 def _coverage_lines(summary: dict[str, Any], run_id: str) -> list[str]:
     coverage = summary.get("coverage") or {}
-    pages = coverage.get("pages") or []
     lines = []
-    from ..scenarios import scope as scoping
+    from ..scenarios.scope import coverage_verdict
 
-    if pages and scoping.scenarios_only((summary.get("scope") or {}).get("checks")):
-        lines.append(f"COVERAGE: {coverage.get('count', len(pages))} pages visited by the scenarios; no checks were "
-                     "requested, so only the scenarios' own steps (and console errors and failed requests) judged "
-                     "them.")
-    elif pages:
-        gaps = coverage.get("gaps", 0)
-        lines.append(f"COVERAGE: {coverage.get('count', len(pages))} pages. " + (
-            "SCOPE COMPLETE: every requested check ran on each." if not gaps else
-            f"SCOPE INCOMPLETE: {gaps} check(s) did not run somewhere; get_coverage('{run_id}') says which and why. "
-            "Do not report those parts as tested."))
+    verdict = coverage_verdict(summary, f"get_coverage('{run_id}')")
+    if verdict:
+        lines.append(verdict["text"])
     if coverage.get("inert_links"):
         lines.append(f"Links that did nothing when clicked: {len(coverage['inert_links'])} (reported as issues).")
     api = summary.get("api") or {}

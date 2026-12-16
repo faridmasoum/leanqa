@@ -128,3 +128,82 @@ async def test_a_button_behind_the_dialog_is_not_clicked(core, site):
                        {"auto_audit": False, "close_dialogs": False, "step_timeout_ms": 1500})
     error = failed_step(detail)["error"]
     assert "covered by" in error and "“Edit product”" in error, error  # blocked, not a same-named stand-in
+
+
+# --- round 6b: role lookups on the page, Vue-style dialogs ----------------------------------------------------------
+async def test_differently_named_matches_on_the_page_fail_with_the_candidates(core, site):
+    detail = await run(core, site, "name: Save\nsteps:\n  - goto: /choices\n  - click: {role: button, name: Save}\n")
+    error = failed_step(detail)["error"]
+    assert "2 elements match" in error and "on the page" in error, error
+    assert "Save draft" in error and "Save and publish" in error, error
+
+
+async def test_the_exact_name_wins_and_a_repeated_control_keeps_the_first(core, site):
+    detail = await run(core, site, "name: Publish\nsteps:\n  - goto: /choices\n"
+                                   "  - click: {role: button, name: Publish}\n  - expect_text: Published one\n"
+                                   "  - click: {role: button, name: Remove}\n  - expect_text: Removed Chair\n")
+    assert detail["results"][0]["status"] == "passed", detail["results"][0]["error"]
+
+
+async def test_a_check_is_satisfied_by_any_of_several_matches(core, site):
+    detail = await run(core, site, "name: Visible\nsteps:\n  - goto: /choices\n"
+                                   "  - expect_visible: {role: button, name: Save}\n")
+    assert detail["results"][0]["status"] == "passed", detail["results"][0]["error"]
+
+
+async def test_a_dialog_over_a_backdrop_without_aria_modal_is_modal(core, site):
+    detail = await run(core, site, "name: Delete\nsteps:\n  - goto: /vue-dialog\n"
+                                   "  - click: {role: button, name: Delete}\n  - expect_text: Deleted in the dialog\n")
+    assert detail["results"][0]["status"] == "passed", detail["results"][0]["error"]
+
+
+# --- round 6b: a grouped refusal carries the body too ---------------------------------------------------------------
+async def test_a_refusal_without_signing_in_carries_the_body(core, site):
+    detail = await run(core, site, "name: Account\nsteps:\n  - goto: /whoami\n  - wait: 800\n")
+    refused = [i for i in detail["issues"] if "refused without signing in" in i["title"]]
+    assert refused, [i["title"] for i in detail["issues"]]
+    assert "The session cookie is missing." in refused[0]["details"]["response_body"], refused[0]["details"]
+
+
+# --- round 6b: the REST endpoint takes a scope and refuses unknown fields -------------------------------------------
+def test_rest_refuses_an_unknown_field_and_takes_the_scope(settings, db):
+    from fastapi.testclient import TestClient
+
+    from leanqa.server.app import create_app
+
+    with TestClient(create_app(core=LeanQA(settings, db)), base_url="http://localhost") as client:
+        refused = client.post("/api/agent/test", json={"url": "http://127.0.0.1:9", "pathz": ["/admin"]})
+        assert refused.status_code == 422 and "pathz" in refused.text, refused.text
+        scoped = client.post("/api/agent/test", json={"url": "http://127.0.0.1:9", "checks": ["bogus"]})
+        assert scoped.status_code == 200 and "bogus" in scoped.text, scoped.text  # the scope reached the run
+
+
+def test_the_cli_builds_a_scope():
+    import typer
+
+    from leanqa.cli import _cli_scope
+
+    assert _cli_scope(None, None, "", False) is None
+    assert _cli_scope(["/admin/*"], ["a11y"], "", True) == {"paths": ["/admin/*"], "checks": ["a11y"],
+                                                            "selector": "", "follow_links": True}
+    with pytest.raises(typer.Exit):
+        _cli_scope(None, None, "", True)
+
+
+# --- round 6b: every report says whether the requested checks ran ---------------------------------------------------
+def _summary(gaps: int, checks: list[str] | None) -> dict:
+    return {"coverage": {"count": 2, "gaps": gaps, "pages": [{"url": "http://x/"}, {"url": "http://x/a"}]},
+            **({"scope": {"paths": [], "checks": checks, "selector": "", "follow_links": False}} if checks else {})}
+
+
+def test_one_coverage_verdict_for_every_report():
+    from leanqa.reports import junit
+    from leanqa.scenarios.scope import NONE, coverage_verdict
+
+    assert coverage_verdict({}) is None
+    assert coverage_verdict(_summary(0, None))["state"] == "complete"
+    incomplete = coverage_verdict(_summary(3, ["a11y"]), "get_coverage('r1')")
+    assert incomplete["state"] == "incomplete" and "get_coverage('r1') says which" in incomplete["text"]
+    assert coverage_verdict(_summary(0, [NONE]))["state"] == "no_checks"
+    xml = junit({"results": [], "issues": [], "summary": _summary(3, ["a11y"]), "project": {"name": "p"}})
+    assert '<property name="coverage" value="incomplete"/>' in xml and 'name="coverage.gaps" value="3"' in xml

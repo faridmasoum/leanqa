@@ -242,7 +242,7 @@ class PageMonitor:
         elif status in (401, 403) and rtype in ("xhr", "fetch") and not self.ctx.signed_in:
             # Expected for a visitor who is not signed in: one finding for the whole API, not one per endpoint.
             origin = _origin(response.url)
-            self._add(Finding(
+            self._add_answer(request, response, Finding(
                 "network", "info", f"API requests are refused without signing in ({origin})",
                 f"Pages call the API before anyone has signed in and get HTTP {status}. This is expected for "
                 "protected data; if these pages should not call it at all for visitors, check them.\n\n"
@@ -258,7 +258,7 @@ class PageMonitor:
             # even send it: a separate area with its own sign-in or role (an admin or partner panel), not a session
             # that failed.
             section = _section(self.page.url)
-            self._add(Finding(
+            self._add_answer(request, response, Finding(
                 "network", "info", f"The signed-in account cannot use /{section}",
                 f"API calls made from the other parts of the site work with the session, but /{section} answers "
                 f"HTTP {status} (first: {request.method} {response.url.split('?')[0]}). It is probably a separate "
@@ -280,7 +280,7 @@ class PageMonitor:
             if endpoint not in self.denied[origin]:
                 self.denied[origin].append(endpoint)
             listing = "\n".join(f"- {e}" for e in self.denied[origin][:40])
-            self._add(Finding(
+            self._add_answer(request, response, Finding(
                 "network", "medium", f"The API refuses the signed-in session ({origin})",
                 f"LeanQA signed in, but requests to the API still get HTTP {status}. Usually the session token is "
                 "not sent, has expired, or belongs to an account without access. Pages that depend on this data "
@@ -302,7 +302,7 @@ class PageMonitor:
             # An API that answers "not found" with a JSON body usually means "nothing there" (an empty state),
             # not a broken address.
             path = urlsplit(response.url).path or "/"
-            self._add(Finding(
+            self._add_answer(request, response, Finding(
                 "network", "low", f"API answers 404 with JSON: GET {_short(response.url)}",
                 f"GET {response.url} returned HTTP 404 with a JSON body. Many APIs use this for an empty state "
                 "(\"nothing pending\"); if so, declare it in the project file so it is not reported again:\n"
@@ -337,6 +337,11 @@ class PageMonitor:
         self._add(finding)
         if rtype in ("document", "xhr", "fetch"):
             self._read_body(finding, request, response)
+
+    def _add_answer(self, request: Request, response: Response, finding: Finding) -> None:
+        """Add a finding about a refused answer, with what the server said in it."""
+        self._add(finding)
+        self._read_body(finding, request, response)
 
     def _read_body(self, finding: Finding, request: Request, response: Response) -> None:
         """Attach what the server said (the first 2 KB of the body) and which fields were sent (names only) to a

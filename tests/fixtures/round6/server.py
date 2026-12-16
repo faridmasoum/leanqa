@@ -42,7 +42,30 @@ MODAL = page("Products", """<h1>Products</h1>
 <button>Save draft</button><button>Save and publish</button>
 </div></div>""")
 
-PAGES = {"/": page("Home", "<h1>Home</h1>"), "/vanish": VANISH, "/save": SAVE, "/modal": MODAL}
+# Buttons on the page itself: two different names that both contain "Save", "Publish" next to "Publish all", and the
+# same "Remove" button on every row.
+CHOICES = page("Drafts", """<h1>Drafts</h1><p id='out'></p>
+<button>Save draft</button><button>Save and publish</button>
+<button onclick="document.getElementById('out').textContent='Published one'">Publish</button>
+<button onclick="document.getElementById('out').textContent='Published all'">Publish all</button>
+<table><tr><td>Chair</td><td><button onclick="document.getElementById('out').textContent='Removed Chair'">Remove</button>
+</td></tr><tr><td>Desk</td><td><button onclick="document.getElementById('out').textContent='Removed Desk'">Remove</button>
+</td></tr></table>""")
+
+# A dialog the way many Vue UI libraries build it: role=dialog, no aria-modal, over a backdrop that covers the window.
+VUE_DIALOG = page("Users", """<h1>Users</h1><p id='out'></p>
+<button onclick="document.getElementById('out').textContent='Deleted from the page'">Delete</button>
+<div class='overlay' style='position:fixed;inset:0;z-index:10'>
+<div class='backdrop' style='position:absolute;inset:0;background:rgba(0,0,0,.4)'></div>
+<div role='dialog' aria-labelledby='dt' style='position:absolute;top:30%;left:30%;background:#fff;padding:2em'>
+<h2 id='dt'>Remove user</h2>
+<button onclick="document.getElementById('out').textContent='Deleted in the dialog'">Delete</button></div></div>""")
+
+# A page that asks the API who is signed in, and is refused with a JSON body.
+WHOAMI = page("Account", """<h1>Account</h1><script>fetch('/api/me').then(r => r.json())</script>""")
+
+PAGES = {"/": page("Home", "<h1>Home</h1>"), "/vanish": VANISH, "/save": SAVE, "/modal": MODAL,
+         "/choices": CHOICES, "/vue-dialog": VUE_DIALOG, "/whoami": WHOAMI}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -59,7 +82,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
-        if path in PAGES:
+        if path == "/api/me":
+            self._send(401, json.dumps({"message": "Unauthenticated. The session cookie is missing."}),
+                       "application/json")
+        elif path in PAGES:
             self._send(200, PAGES[path])
         else:
             self._send(404, page("Not found", "<h1>Not found</h1>"))

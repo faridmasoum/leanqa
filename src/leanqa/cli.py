@@ -93,6 +93,12 @@ def run(
                                             "project file's *_env keys or ${NAME} in scenarios name); never stored. "
                                             "Repeat for several."),
     env_file: Path | None = typer.Option(None, "--env-file", help="A file of NAME=value lines, used like --secret."),
+    path: list[str] | None = typer.Option(None, "--path", help="Test only this path (e.g. /checkout or /admin/*). "
+                                          "Repeat for several."),
+    check: list[str] | None = typer.Option(None, "--check", help="Run only this check (a11y, seo, forms, ...; "
+                                           "\"scenarios\" for the scenarios alone). Repeat for several."),
+    selector: str = typer.Option("", "--selector", help="Test only this part of each page (a CSS selector)."),
+    follow_links: bool = typer.Option(False, "--follow-links", help="With --path: also open the pages they link to."),
 ) -> None:
     """Test a project or URL once, in the terminal. Exit code 1 when problems are found (with --fail-on: only new
     issues at that severity or worse), 2 when the run could not start."""
@@ -102,8 +108,21 @@ def run(
     exit_code = asyncio.run(_run(target, url, goal, ai, headed, yes, as_json, report, fail_on=fail_on,
                                  changed=list(changed or []), since=since, only_changed=only_changed,
                                  unattended=unattended, settings_json=settings_json, project_id=project_id,
-                                 secrets=_cli_secrets(secret, env_file)))
+                                 secrets=_cli_secrets(secret, env_file),
+                                 scope=_cli_scope(path, check, selector, follow_links)))
     raise typer.Exit(exit_code)
+
+
+def _cli_scope(paths: list[str] | None, checks: list[str] | None, selector: str,
+               follow_links: bool) -> dict[str, Any] | None:
+    """The part of the project to test, as test_website takes it; None for the whole project."""
+    if not paths and not checks and not selector:
+        if follow_links:
+            console.print("[red]--follow-links needs --path[/]")
+            raise typer.Exit(2)
+        return None
+    return {"paths": list(paths or []), "checks": list(checks or []), "selector": selector,
+            "follow_links": follow_links}
 
 
 def _cli_secrets(pairs: list[str] | None, env_file: Path | None) -> dict[str, str]:
@@ -145,7 +164,7 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
                as_json: bool, report: Path | None, *, fail_on: str | None = None, changed: list[str] | None = None,
                since: str | None = None, only_changed: bool = False, unattended: bool = False,
                settings_json: str | None = None, project_id: str | None = None,
-               secrets: dict[str, str] | None = None) -> int:
+               secrets: dict[str, str] | None = None, scope: dict[str, Any] | None = None) -> int:
     from .core import LeanQA, NotFound
     from .reports import render_report
     from .scenarios import generator
@@ -217,7 +236,7 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
     try:
         started = await core.start_run(project["id"], scenarios=scenarios, options={
             "ai_mode": ai, "auto_approve": yes, "settings": settings_override, "changed_files": changed or [],
-            "only_changed": only_changed}, secrets=secrets or None)
+            "only_changed": only_changed, **({"scope": scope} if scope else {})}, secrets=secrets or None)
         finished = await core.wait_run(started["id"])
         await asyncio.sleep(0.1)
     except ValueError as exc:
@@ -294,6 +313,14 @@ def _print_summary(detail: dict[str, Any], report: Path | None) -> None:
         f"{summary.get('pages', 0)} pages, {len(detail['issues'])} issues, {summary.get('duration_ms', 0) / 1000:.0f}s. "
         f"AI: {ai.get('calls', 0)} calls, ${ai.get('cost_usd', 0):.4f}."
     )
+    from .scenarios.scope import coverage_verdict, describe
+
+    if summary.get("scope"):
+        console.print(f"[dim]Scope: {escape(describe(summary['scope'], summary.get('visited'), summary.get('audits')))}[/]")
+    verdict = coverage_verdict(summary)
+    if verdict:
+        style = "yellow" if verdict["state"] == "incomplete" else "dim"
+        console.print(f"[{style}]{escape(verdict['text'])}[/]")
     notices = summary.get("notices") or []
     if notices:
         console.print("\n[bold yellow]Needs your attention[/] (LeanQA was not sure, so results may be incomplete):")

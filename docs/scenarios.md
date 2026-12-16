@@ -49,7 +49,7 @@ redesigns better than CSS.
 
 | Key | Finds | Example |
 |---|---|---|
-| `role` + `name` | An element by its accessible role and name. While a modal dialog (`aria-modal="true"` or a modal `<dialog>`) is open, it is looked up in the dialog only; several matches there fail with the candidates listed (add `exact: true` or `nth`). | `{role: button, name: Sign in}` |
+| `role` + `name` | An element by its accessible role and name. While a modal dialog is open (`aria-modal="true"`, a modal `<dialog>`, or a `role="dialog"` over a backdrop that covers the window), it is looked up in the dialog first. When a click or another action finds several elements with different names (`Save` matches "Save draft" and "Save and publish"), the one named exactly is used, else the step fails with the candidates listed (add `exact: true` or `nth`). The same control repeated, such as a Remove button on every row, uses the first. A check (`expect_visible`) is satisfied by any match. | `{role: button, name: Sign in}` |
 | `label` | A form field by its label | `{label: Email}` |
 | `placeholder` | A field by its placeholder | `{placeholder: Search}` |
 | `text` | An element by its visible text | `{text: Add to cart}` |

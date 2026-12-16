@@ -102,7 +102,7 @@ instead of `http://localhost:PORT`. Details, including how to give the panel acc
 git clone https://github.com/faridmasoum/leanqa.git
 cd leanqa
 make install      # uv venv + editable install with dev tools + Chromium
-make test         # optional: the test suite (about a minute)
+make test         # optional: the test suite (a few minutes, in parallel)
 make up           # the panel on http://localhost:7878
 ```
 
@@ -148,7 +148,10 @@ leanqa run http://localhost:3000
 
 Useful options: `--goal "forms"` (only what you ask for), `--yes` (pre-approve starting the app and
 submitting forms), `--headed` (show the browser), `--report report.html` (also `.xml` for JUnit and
-`.json`), `--ai off`. The exit code is 1 when the run failed, so it works in CI.
+`.json`), `--ai off`. To test one part: `--path /admin/*` (repeat for several), `--check a11y`
+(repeat; `--check scenarios` runs the scenarios alone), `--selector "#main"`, `--follow-links`. The
+summary then says whether every requested check ran. The exit code is 1 when the run failed, so it
+works in CI.
 
 ### The demo site (no app of your own needed)
 

@@ -5,8 +5,9 @@ A scenario is YAML: {name, steps: [...], viewport?: desktop|tablet|mobile, tags?
 role names an account declared in the project file (signin.roles, see get_project_file_format): the scenario runs
 signed in as that role. Without a role it runs signed out (and crawls run once more for every declared role).
 Each step is a single-key mapping. TARGET is {role, name} | {label} | {placeholder} | {text} | {testid} |
-{css} | {xpath} (prefer role/label/text; they survive redesigns). While a modal dialog (aria-modal) is open, {role, name} looks
-in the dialog only, and several matches there fail with the candidates listed (add exact: true or nth: N). selector is accepted as another name for css. Paths are relative to the project URL.
+{css} | {xpath} (prefer role/label/text; they survive redesigns). While a modal dialog is open, {role, name} looks in the
+dialog first. An action that finds several elements with different names uses the exactly named one, else fails with the
+candidates listed (add exact: true or nth: N); a control repeated on every row uses the first. selector is accepted as another name for css. Paths are relative to the project URL.
 A TARGET may add frame: "part of the frame's address or name" (e.g. {label: Card number, frame: js.stripe.com})
 to look only inside that iframe; without it, a field not found on the page is looked for in every iframe.
 

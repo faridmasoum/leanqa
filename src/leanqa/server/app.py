@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .. import __version__
 from ..ai.client import normalize_base_url
@@ -87,6 +87,9 @@ class ModelIn(BaseModel):
 
 
 class AgentTest(BaseModel):
+    # An unknown field is refused (422 naming it), not dropped: a dropped scope would test the whole site unasked.
+    model_config = ConfigDict(extra="forbid")
+
     url: str
     goal: str = ""
     scenarios: Any = None
@@ -95,6 +98,13 @@ class AgentTest(BaseModel):
     approve_side_effects: bool = False
     settings: Any = None
     unattended: bool = False
+    paths: Any = None
+    checks: Any = None
+    selector: str = ""
+    follow_links: bool = False
+    secrets: dict[str, str] | None = None
+    changed_files: Any = None
+    only_changed: bool = False
 
 
 class RunSetup(BaseModel):
