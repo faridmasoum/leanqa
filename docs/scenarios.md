@@ -53,7 +53,7 @@ redesigns better than CSS.
 | `label` | A form field by its label | `{label: Email}` |
 | `placeholder` | A field by its placeholder | `{placeholder: Search}` |
 | `text` | An element by its visible text | `{text: Add to cart}` |
-| `testid` | `data-testid` | `{testid: checkout}` |
+| `testid` | `data-testid`, then `data-test`, `data-cy`, `data-qa`, `data-test-id` (`testid_attribute` in leanqa.yml or the project settings goes first) | `{testid: checkout}` |
 | `alt` | An image by its alt text | `{alt: Company logo}` |
 | `title` | An element by its `title` attribute | `{title: Close}` |
 | `css` | A CSS selector | `{css: "#submit"}` |
@@ -215,7 +215,7 @@ Targets with no words (pure CSS or XPath) cannot be healed.
 
 LeanQA signs in by itself. When a page the run opens sends the browser to a sign-in screen, the screen
 is recognised from the page alone (a password field; or a phone, email or code field together with a
-sign-in address, a redirect, or a "Log in" / "ورود" heading or button), filled in and submitted. Flows
+sign-in address, a redirect, or a "Log in" / "Sign in" heading or button), filled in and submitted. Flows
 in several steps (email, then password; phone number, then a code sent by SMS, including one box per
 digit) are followed step by step. The pages that only showed the sign-in screen are then opened again,
 signed in, and every later scenario starts with the same session.
@@ -285,17 +285,17 @@ visual checks are repeated per viewport; the other audits run once per page.
 Targets match the text people see, so scenarios work in any language:
 
 ```yaml
-name: جستجوی محصول (موبایل)
+name: Produktsuche (mobil)
 viewport: mobile
-tags: [fa, rtl]
+tags: [de]
 steps:
-  - goto: /fa
-  - expect_text: فروشگاه نمونه
-  - fill: {target: {placeholder: جستجو}, value: کتاب}
+  - goto: /de
+  - expect_text: Beispielshop
+  - fill: {target: {placeholder: Suchen}, value: Buch}
   - press: Enter
   - expect_url: re:q=
-  - click: {role: link, name: ورود}
-  - expect_visible: {role: button, name: ورود به حساب}
+  - click: {role: link, name: Anmelden}
+  - expect_visible: {role: button, name: Konto öffnen}
 ```
 
 To make dates, numbers and `Accept-Language` match your audience, set the project's `locale` (for

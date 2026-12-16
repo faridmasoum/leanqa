@@ -46,6 +46,8 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
                          None),
     "pace": (str, None, "wait between pages: fast, normal, gentle (unset: the global page delay)",
              ("fast", "normal", "gentle")),
+    "testid_attribute": (str, None, "the attribute the app writes its test ids in, e.g. data-test or data-cy "
+                         "(unset: data-testid, then data-test, data-cy, data-qa, data-test-id)", None),
     "close_dialogs": (bool, True, "close cookie banners and similar dialogs that cover the page", None),
     "auto_signin": (bool, True, "sign in by itself when the start page asks", None),
     "signin_from_code": (bool, True, "look for test accounts in the project's code (seeders, fixtures)", None),

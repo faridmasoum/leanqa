@@ -189,7 +189,7 @@ async def test_unattended_takes_the_safe_answer_and_says_so(core, demo_url):
 
 async def test_the_answer_lists_only_what_is_new_and_stays_short(core, demo_url):
     project = await core.create_project(base_url=demo_url)
-    scenario = [Scenario.from_yaml("name: Pages\nsteps:\n  - goto: /\n  - goto: /about\n  - goto: /fa\n")]
+    scenario = [Scenario.from_yaml("name: Pages\nsteps:\n  - goto: /\n  - goto: /about\n  - goto: /rtl\n")]
     settings = {"unattended": True, "report": {"min_severity": "medium"}, "network": {"block_external": False}}
     first = await core.start_run(project["id"], scenarios=scenario, options={"agent": True, "settings": settings})
     await core.wait_run(first["id"], timeout=120)

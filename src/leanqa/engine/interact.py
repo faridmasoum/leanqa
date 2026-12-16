@@ -28,12 +28,13 @@ from playwright.async_api import Dialog, Locator, Page
 from . import human, js, overlays, unlock
 from .checks.monitor import PageMonitor
 from .context import RunContext, url_key, url_pattern
+from .netwatch import NetWatch
 
 PAGE_BUDGET = 12  # clicks per page
 GATE_BUDGET = 25  # extra clicks to satisfy a page whose main button waits for every item to be done
 GATE_STEPS = 4
-TOP_WORDS = re.compile(r"(back|scroll|go) to top|^\s*top\s*$|(برو|بازگشت|رفتن) به (بالا|ابتدا)|^\s*بالا\s*$", re.I)
-HOME_WORDS = re.compile(r"^\s*(home|homepage|خانه|صفحه اصلی|صفحهٔ اصلی)\s*$", re.I)
+TOP_WORDS = re.compile(r"(back|scroll|go) to top|^\s*top\s*$", re.I)
+HOME_WORDS = re.compile(r"^\s*(home|homepage)\s*$", re.I)
 FIELD_KINDS = {"input", "select", "radio", "checkbox", "choice"}  # what the page-level unlock may touch  # a box that turns into its next step after its main button is followed this far
 RUN_BUDGET = 200  # clicks per run
 DIALOG_BUDGET = 6  # clicks inside one dialog
@@ -42,11 +43,12 @@ SETTLE_MS = 150  # the first moment after a click; the rest is waited only while
 NETWORK_QUIET_MS = 800  # longest wait for the network to go idle after a click (polling apps never do)
 PAGE_TIME_S = 60.0  # clicking through one page stops after this long (project setting click_page_budget_s)
 GLOBAL_REGIONS = {"header", "nav", "footer", "float"}  # the same on every page: clicked once per run
-INNER_STEP = re.compile(r"next|continue|more|details|show|expand|بعدی|ادامه|بیشتر|جزئیات|نمایش", re.I)
+INNER_STEP = re.compile(r"next|continue|more|details|show|expand", re.I)
 RESULTS = {
     "dialog": "opened a dialog", "navigated": "opened another page", "left": "left the site",
     "changed": "changed the page", "native": "showed a browser dialog", "tab": "opened a new tab",
     "nothing": "did nothing", "failed": "could not be clicked",
+    "refetched": "asked the server again; nothing on the page changed",
 }
 
 
@@ -165,6 +167,13 @@ async def explore_page(page: Page, ctx: RunContext, monitor: PageMonitor, *,
     base = page.url
     allow_destructive = bool(ctx.project_settings.get("allow_destructive"))
     plan, risky = choose(await discover(page, ctx.scope.get("selector") or None), ctx, base, allow_destructive)
+    try:
+        modal = await page.evaluate(js.OPEN_MODAL)
+    except Exception:
+        modal = ""
+    if modal:  # a modal is open on purpose: only its own controls can be reached
+        _note_modal(ctx, base, modal)
+        plan = [c for c in plan if c.get("region") == "dialog"]
     ctx.cover(base, "clicks", "done" if plan else "skipped",
               "" if plan else ("only controls that look destructive were found" if risky else
                                "no clickable control was found"))
@@ -236,6 +245,8 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
     tabs_before = len(ctx.session.popups) if ctx.session is not None else 0
     native_before = len(native)
     mark = monitor.mark()
+    net = NetWatch.of(page)
+    net_mark = net.mark()
     url_before = page.url
     note = ""
     try:
@@ -263,6 +274,9 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
         return "failed"
     _count(ctx, "clicked")
     await _settle(page, ctx=ctx)
+    # Every xhr/fetch the click started, GETs too, waited for until answered: a "Today" button that asks for the
+    # same data again did send a request, even if the page looks the same afterwards.
+    fetched = await net.settle(net_mark, grace_ms=250, timeout_ms=4000)
     try:
         watch = await page.evaluate(js.WATCH_STOP)
     except Exception:
@@ -278,7 +292,9 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
             push(page.url)
         await back_to(page, ctx, base)
     else:
-        opened = [o for o in await overlays.probe(page) if overlays.fingerprint(o) not in before]
+        await overlays.wait_loading(page, ctx)  # a loading screen after the click is not a dialog it opened
+        opened = [o for o in await overlays.probe(page)
+                  if overlays.fingerprint(o) not in before and not overlays.is_loader(o)]
         if opened and inside is None:
             result = "dialog"
             await explore_dialog(page, ctx, monitor, opened[0], control, base, opener=opener, native=native)
@@ -306,6 +322,9 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
             if seen["page_errors"]:
                 why.append("threw an error")
             note = ", ".join(why)
+        elif fetched:
+            result = "refetched"
+            note = "sent " + _same_url_counts(fetched.urls) + "; the answer changed nothing visible"
         else:
             result = "nothing"
             if not (scroll_before < 5 and TOP_WORDS.search(control.get("label") or "")):
@@ -316,6 +335,30 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
 
 
 COVER_HTML = re.compile(r"(<[a-zA-Z][^>]*>)[^\n]*?intercepts pointer events")
+
+
+def _same_url_counts(urls: list[str], limit: int = 3) -> str:
+    """"GET /api/packer?date=… ×2, POST /x": requests to the same address counted, not listed twice."""
+    counts: dict[str, int] = {}
+    for text in urls:
+        text = text.replace(" (pending)", "").replace(" (failed)", "")
+        method, _, url = text.partition(" ")
+        parts = urlsplit(url)
+        key = f"{method} {parts.path}" + (f"?{parts.query[:60]}" if parts.query else "")
+        counts[key] = counts.get(key, 0) + 1
+    shown = [k + (f" ×{n}" if n > 1 else "") for k, n in list(counts.items())[:limit]]
+    more = f" and {len(counts) - limit} more" if len(counts) > limit else ""
+    return ", ".join(shown) + more
+
+
+def _note_modal(ctx: RunContext, base: str, title: str) -> None:
+    """A dialog is open on purpose over this page: say so once, and do not report the page behind it."""
+    if any(code.startswith("overlay") and base in (n.get("pages") or [n.get("url")])
+           for code, n in ctx.notices.items()):
+        return  # the dialog handling already told about this page's dialog: one message per dialog
+    ctx.notice(f"modal-open|{url_pattern(base)}", f"A dialog is open on {_path(base)}: «{title}»",
+               f"While «{title}» is open, the controls behind it cannot be reached, as intended. Only the dialog's "
+               "own controls were tried; the page behind it was not tested.", url=base)
 
 
 async def _report_covered(page: Page, ctx: RunContext, control: dict[str, Any], base: str, label: str,
@@ -332,8 +375,11 @@ async def _report_covered(page: Page, ctx: RunContext, control: dict[str, Any], 
     if (coverer or {}).get("hud") or "leanqa" in (html.group(1).lower() if html else ""):
         ctx.log(f"{label} on {_path(base)} was under LeanQA's own test bar; not reported", "warning")
         return
-    if coverer and coverer.get("offscreen"):
-        return  # it is not on the screen at all: a panel that is closed, not a covered control
+    if coverer and (coverer.get("offscreen") or coverer.get("hidden")):
+        return  # not on the screen at all (a closed panel, a skip link for screen readers): nothing covers it
+    if coverer and coverer.get("modal"):
+        _note_modal(ctx, base, coverer["modal"])
+        return  # a dialog opened on purpose: the page behind it is meant to be out of reach
     if coverer and coverer.get("tag"):
         name = coverer["tag"] + (f"#{coverer['id']}" if coverer.get("id") else "") \
             + (f".{coverer['cls']}" if coverer.get("cls") else "")

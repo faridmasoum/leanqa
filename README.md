@@ -240,6 +240,12 @@ REST index and admin menu (routes and screens registered in loops too), `signin.
 access matrix over the plugin's REST routes (`api_access`: signed out, lower roles, missing or wrong nonce).
 A captcha on sign-in is reported as such and that role's scenarios are skipped.
 
+**Each role is who it claims to be.** Between roles LeanQA signs out (`signin.logout_url`), clears cookies and
+storage on every origin the run used and opens a fresh tab. After signing in it checks the account: the answer of
+`identity_url` (or a current-user endpoint such as `/api/user`) must name the role's own account. A role signed in
+as someone else fails, its scenarios are listed as not reached, and the run cannot pass. Redirects to sign-in for
+pages a role may not open are a note, not an issue.
+
 **Only the project's own issues count.** `scope.scripts` (the project's scripts) and `scope.selectors` (what it
 draws) decide what is the project's: every issue carries `origin` (`own`, `third_party` or `site`) in every
 export, and only `own` issues decide pass/fail. Other plugins, the theme and trackers are grouped apart.
@@ -253,7 +259,8 @@ test_website(url="http://localhost:3000", paths=["/checkout"], checks=["forms", 
 ```
 
 Nothing outside those paths is opened, exactly those checks run, and accessibility, clicks and forms
-stay inside the component. `get_capabilities` lists every check and, just as plainly, what LeanQA does
+stay inside the component. `checks=["scenarios"]` runs only the scenarios given, with no audit at
+all. `get_capabilities` lists every check and, just as plainly, what LeanQA does
 not test, so an agent never reports something as tested that was not.
 
 **Everything a person does is reported.** Pausing, resuming or cancelling from the bar or the panel,
@@ -369,7 +376,12 @@ Each project can override most of these for itself, in its Settings tab or throu
 (`update_project_settings`).
 
 All variables, project settings and the data folder layout: [docs/configuration.md](docs/configuration.md).
-HTTP API: [docs/api.md](docs/api.md).
+HTTP API: [docs/api.md](docs/api.md); `GET /api/runs/{id}/issues` returns a run's issues as JSON (id, severity,
+rule, url, selector, role, evidence), the same as `list_issues(run_id, format='json')`.
+
+**Every run names the build it tested**: `app.version_url` or `app.version_command` in `leanqa.yml`, else the
+project's git commit, else a hash of the start page's assets. It is shown in the first lines of every report, so a
+result can be tied to the code it came from.
 
 ## Permissions and safety
 
@@ -385,6 +397,11 @@ HTTP API: [docs/api.md](docs/api.md).
 - **A crashed page fails its step.** An uncaught error from the app's own scripts, or an empty main area
   after a page load, fails the scenario even when the step's own check passed.
 - **Destructive forms are skipped** (delete, pay, checkout, ...) unless the project allows them.
+- **Settings and identifiers are left alone.** Forms that edit a slug, domain, handle, API key or the current
+  password, and forms on settings, profile or account pages, are never submitted (`forms.protect`, on by
+  default), so one run cannot break the next (a shop address that suddenly answers 404).
+- **Every write is listed.** Each POST, PUT, PATCH and DELETE a run sends to the app is in the report, with its
+  status, role, scenario and the action that sent it.
 - **Runs survive a server restart.** One server runs per data folder (a lock file). A run that was active when
   the server stopped is `interrupted`, keeps its finished scenarios, and `resume_run` runs only the rest. A run
   ends with one word everywhere: `passed`, `failed`, `interrupted` or `cancelled`.

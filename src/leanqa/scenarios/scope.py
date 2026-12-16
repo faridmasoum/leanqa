@@ -37,6 +37,9 @@ CHECKS: dict[str, str] = {
     "tablet": "the same pages and checks again at tablet size",
 }
 DEFAULT_CHECKS = (*PAGE_AUDITS, "clicks", "forms", "keyboard", "api")
+# checks=["scenarios"] / ["none"] / [] (explicitly empty): run only the given scenarios, no audits. Stored as NONE.
+NONE = "none"
+SCENARIOS_ONLY = ("none", "scenarios", "scenarios_only", "scenarios-only", "only_scenarios")
 
 
 class ScopeError(ValueError):
@@ -44,14 +47,20 @@ class ScopeError(ValueError):
 
 
 def clean_checks(checks: Any) -> list[str]:
+    """The check names asked for. None or "": every default check. "scenarios" or "none": no check at all, only
+    the given scenarios run (console errors and failed requests are still watched)."""
     if checks in (None, "", []):
         return list(DEFAULT_CHECKS)
     if isinstance(checks, str):
         checks = [c.strip() for c in checks.replace(";", ",").split(",")]
     names = [str(c).strip().lower() for c in checks if str(c).strip()]
+    if names and all(n in SCENARIOS_ONLY for n in names):
+        return [NONE]
+    names = [n for n in names if n not in SCENARIOS_ONLY]
     unknown = [n for n in names if n not in CHECKS]
     if unknown:
-        raise ScopeError(f"unknown checks {unknown}; known: {', '.join(CHECKS)}")
+        raise ScopeError(f"unknown checks {unknown}; known: {', '.join(CHECKS)}; or \"scenarios\" (also \"none\" "
+                         "or an empty list) to run only the given scenarios, without audits")
     return list(dict.fromkeys(names))
 
 
@@ -72,6 +81,11 @@ def clean_paths(paths: Any) -> list[str]:
             path = "/" + path
         out.append(path)
     return list(dict.fromkeys(out))
+
+
+def scenarios_only(checks: Any) -> bool:
+    """Was the run asked for its scenarios only, without any audit?"""
+    return list(checks or []) == [NONE]
 
 
 def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bool = False,
@@ -127,6 +141,8 @@ def describe(scope: dict[str, Any], visited: list[str] | None = None, audits: li
                 + "; watched for errors and failed requests, page audits only inside the requested paths)")
     if scope.get("selector"):
         line += f", inside {scope['selector']}"
+    if scenarios_only(scope.get("checks")):
+        return line + "; checks: none (only the given scenarios ran; console errors and failed requests were watched)"
     checks = list(scope.get("checks") or DEFAULT_CHECKS)
     if audits is not None:
         checks = [c for c in checks if c not in PAGE_AUDITS or c in audits]

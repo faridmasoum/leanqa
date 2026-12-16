@@ -195,6 +195,7 @@ The same protocol over HTTP, with plain-text answers:
 | `set_project_context` | `POST /api/agent/projects/{project_id}/context` |
 | `test_website` | `POST /api/agent/test` |
 | `wait_run` / `get_run` | `GET /api/agent/runs/{run_id}?wait_seconds=60` |
+| `list_issues(format='json')` | `GET /api/runs/{run_id}/issues?min_severity=&role=&origin=` (JSON) |
 | `answer_request` | `POST /api/agent/requests/{request_id}` with `{"answer": "..."}` or `{"decline": true}` |
 
 `GET /api/runs/{run_id}/progress` returns the progress as JSON, with `state`.

@@ -488,6 +488,11 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
         shutil.rmtree(core.settings.artifacts_dir / run_id, ignore_errors=True)
         return {"ok": True}
 
+    @app.get("/api/runs/{run_id}/issues")
+    async def run_issues(run_id: str, min_severity: str = "", role: str = "", origin: str = "") -> dict[str, Any]:
+        """A run's issues as JSON: id, severity, rule, url, selector, role and evidence for each."""
+        return core.run_issues(run_id, min_severity=min_severity, role=role, origin=origin)
+
     @app.get("/api/runs/{run_id}/report.{fmt}")
     async def report(run_id: str, fmt: str) -> Response:
         from ..reports import render_report

@@ -25,7 +25,8 @@ CREATE INDEX IF NOT EXISTS ix_scenarios_project ON scenarios(project_id);
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, options TEXT DEFAULT '{}',
     summary TEXT DEFAULT '{}', error TEXT DEFAULT '', created_at REAL NOT NULL,
-    started_at REAL, finished_at REAL, owner TEXT DEFAULT '', reason TEXT DEFAULT '', plan TEXT DEFAULT '[]'
+    started_at REAL, finished_at REAL, owner TEXT DEFAULT '', reason TEXT DEFAULT '', plan TEXT DEFAULT '[]',
+    build TEXT DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS ix_runs_project ON runs(project_id);
 CREATE TABLE IF NOT EXISTS results (
@@ -85,13 +86,14 @@ CREATE TABLE IF NOT EXISTS ai_usage (
 );
 """
 
-JSON_COLUMNS = {"settings", "analysis", "options", "summary", "steps", "details", "payload", "plan"}
+JSON_COLUMNS = {"settings", "analysis", "options", "summary", "steps", "details", "payload", "plan", "build"}
 BOOL_COLUMNS = {"enabled", "remember", "cached"}
 # Columns added after the first release: databases created earlier get them on open (there are no migrations).
 ADDED_COLUMNS = {
     "questions": {"kind": "TEXT DEFAULT 'question'", "payload": "TEXT DEFAULT '{}'", "expects": "TEXT DEFAULT 'text'"},
     "issues": {"rule": "TEXT DEFAULT ''", "stable": "TEXT DEFAULT ''", "ref": "TEXT DEFAULT ''"},
-    "runs": {"owner": "TEXT DEFAULT ''", "reason": "TEXT DEFAULT ''", "plan": "TEXT DEFAULT '[]'"},
+    "runs": {"owner": "TEXT DEFAULT ''", "reason": "TEXT DEFAULT ''", "plan": "TEXT DEFAULT '[]'",
+             "build": "TEXT DEFAULT '{}'"},
 }
 
 

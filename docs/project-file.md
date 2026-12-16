@@ -17,6 +17,8 @@ seeded accounts). Agents get the format with the MCP tool `get_project_file_form
 ```yaml
 version: 1
 unattended: true            # never wait for a person: anything not declared gets the safe answer (no, skip)
+testid_attribute: data-test  # where the app writes test ids ({testid: x} targets); unset: data-testid, then
+                            # data-test, data-cy, data-qa and data-test-id are all tried
 app:                        # LeanQA starts the app itself, on a throwaway database, and stops it afterwards
   manage: true              # may LeanQA run the commands below
   database: disposable      # required for `setup`: LeanQA never runs setup against a database you keep
@@ -27,19 +29,30 @@ app:                        # LeanQA starts the app itself, on a throwaway datab
   ready_url: "http://127.0.0.1:{port}/"   # must answer before testing starts
   teardown: []              # the server is stopped and {tmp} deleted anyway
   timeout_s: 120
+  version_url: /api/version # the build under test, recorded with every run and shown in the report (a version or
+                            # commit; JSON fields version/commit/build are read). Else version_command's output,
+                            # else the project folder's git commit, else a hash of the start page's assets.
+  version_command: "git describe --tags --always"
 forms:
   submit: true              # submit empty, invalid and hostile values into forms
   hosts: [localhost, 127.0.0.1]   # only when the app runs on one of these hosts
+  protect: true             # default: forms that edit identifiers (slug, domain, handle, API keys, current
+                            # password) or sit on settings/profile/account pages are never submitted, so a run
+                            # cannot change what the next runs depend on. false: test them (throwaway data only)
+  protect_fields: [store_code]     # more field names or labels to protect (regexes)
+  protect_paths: [/team/settings]  # more page paths to protect (regexes)
 signin:
   on_missing: skip          # a sign-in screen with no declared account: skip | ask
   repeat: crawl             # scenarios without a role run again per role: crawl (crawls only) | all
+  logout_url: /logout       # opened before switching roles (cookies, storage and the tab are reset anyway)
   roles:
-    admin: {identifier_env: QA_ADMIN_USER, password_env: QA_ADMIN_PASSWORD, login_url: /login, check_url: /admin}
+    admin: {identifier_env: QA_ADMIN_USER, password_env: QA_ADMIN_PASSWORD, login_url: /login, check_url: /admin,
+            identity_url: /api/user}   # must name this role's account, or the role fails
 network:
   block_external: true      # the browser sends nothing outside the app's host and `allow`
   allow: ["*.example-cdn.com"]
   expected:                 # answers the app gives on purpose: never reported as failed requests
-    - {path: /api/login/pending-company-selection, status: 404}
+    - {path: /api/cart, status: 404}   # "no cart yet": the app answers 404 until something is added
     - {path: /api/orders/*/status, method: PATCH, status: 409}
 routes:
   include: [/reports]       # always tested, even when nothing links there
@@ -51,6 +64,18 @@ report:
   min_severity: medium      # lower findings stay out of the default answer
   fail_on: high             # `leanqa run --fail-on` default
 ```
+
+## What a run records
+
+- **The build under test** (`app.version_url`, `app.version_command`, the project's git commit, or a hash of the
+  start page's assets): in the first lines of every report, so results can be tied to a build. A run on the same
+  build as the previous one says so.
+- **Who each role was**: after signing in, the role's account must be the one named by `identity_url` (or found
+  in a current-user answer such as `/api/user`). A role signed in as someone else fails, and so does the run.
+- **Every write**: each POST, PUT, PATCH and DELETE the run sent to the app, with its status, role, scenario and
+  the action that sent it (`summary.writes`, and "Writes this run made" in the HTML report).
+- **Steps not reached**: after a failed step, and for every scenario of a role that could not sign in; a run
+  never passes on steps it skipped.
 
 ## Running without a person
 

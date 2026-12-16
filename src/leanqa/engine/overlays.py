@@ -21,19 +21,18 @@ if TYPE_CHECKING:
 
 # Order matters: the first kind whose words match wins.
 KIND_WORDS: list[tuple[str, re.Pattern[str]]] = [
-    ("confirm", re.compile(r"are you sure|delete|remove (this|your)|permanently|log ?out|sign ?out|pay now|"
-                           r"مطمئن(ید|ی)|حذف|پاک کردن|خروج از حساب|پرداخت", re.I)),
+    ("confirm", re.compile(r"are you sure|delete|remove (this|your)|permanently|log ?out|sign ?out|pay now",
+                           re.I)),
     ("install", re.compile(r"install|add to home ?screen|home screen|get the app|download (the|our) app|open in app|"
-                           r"\bpwa\b|نصب|افزودن به صفحه|صفحه اصلی|دانلود اپ|اپلیکیشن را|وب ?اپ", re.I)),
-    ("cookies", re.compile(r"cookie|consent|gdpr|privacy preferences|کوکی", re.I)),
-    ("notifications", re.compile(r"notification|push|allow alerts|stay updated|اعلان|نوتیفیکیشن", re.I)),
-    ("update", re.compile(r"new version|update available|refresh to update|reload to|نسخه (جدید|جدیدی)|به‌?روزرسانی", re.I)),
-    ("newsletter", re.compile(r"newsletter|subscribe|sign up for|join our|خبرنامه|عضویت در", re.I)),
-    ("error", re.compile(r"something went wrong|an error occurred|error|failed|try again later|خطا|مشکلی پیش آمد|"
-                         r"ناموفق|دوباره تلاش", re.I)),
-    ("tour", re.compile(r"welcome|take a tour|get started|what'?s new|step \d+ of \d+|خوش ?آمدید|راهنما|شروع کنید", re.I)),
-    ("promo", re.compile(r"\d+ ?% off|discount|offer|sale|deal|coupon|تخفیف|پیشنهاد ویژه|جشنواره", re.I)),
-    ("rating", re.compile(r"rate (us|this)|feedback|how (was|did)|survey|نظرسنجی|امتیاز", re.I)),
+                           r"\bpwa\b", re.I)),
+    ("cookies", re.compile(r"cookie|consent|gdpr|privacy preferences", re.I)),
+    ("notifications", re.compile(r"notification|push|allow alerts|stay updated", re.I)),
+    ("update", re.compile(r"new version|update available|refresh to update|reload to", re.I)),
+    ("newsletter", re.compile(r"newsletter|subscribe|sign up for|join our", re.I)),
+    ("error", re.compile(r"something went wrong|an error occurred|error|failed|try again later", re.I)),
+    ("tour", re.compile(r"welcome|take a tour|get started|what'?s new|step \d+ of \d+", re.I)),
+    ("promo", re.compile(r"\d+ ?% off|discount|offer|sale|deal|coupon", re.I)),
+    ("rating", re.compile(r"rate (us|this)|feedback|how (was|did)|survey", re.I)),
 ]
 PURPOSE = {
     "install": "asks to install the web app (PWA)", "cookies": "cookie consent banner",
@@ -46,16 +45,59 @@ HARMLESS = {"install", "cookies", "notifications", "update", "newsletter", "erro
 # After a scenario opens an address, only these are closed: they block the page and are not what the scenario came
 # to see. A tour, an error or an unknown dialog may be exactly what the address opened (``?tour=start``).
 CONSENT = {"cookies", "newsletter", "notifications", "promo", "install", "rating", "update"}
-SIGNIN_HINT = re.compile(r"log ?in|sign ?in|password|verification code|ورود|رمز|کد تایید|کد تأیید|شماره (موبایل|همراه)", re.I)
+SIGNIN_HINT = re.compile(r"log ?in|sign ?in|password|verification code", re.I)
 
-DISMISS = re.compile(r"^(×|✕|✖|x)$|close|dismiss|not now|later|no,? thanks|skip|cancel|got it|^ok(ay)?$|understood|"
-                     r"بستن|بعدا|بعداً|فعلا نه|فعلاً نه|حالا نه|نه[، ]*ممنون|رد|انصراف|متوجه شدم|باشه|بیخیال|نمی ?خواهم", re.I)
-ACCEPT_COOKIES = re.compile(r"accept|agree|allow all|ok|قبول|موافقم|پذیرفتن", re.I)
-NEVER_CLICK = re.compile(r"delete|remove|pay|buy|purchase|subscribe|install|allow|enable|log ?out|sign ?out|"
-                         r"حذف|پرداخت|خرید|نصب|عضویت|فعال|اجازه|خروج", re.I)
+DISMISS = re.compile(r"^(×|✕|✖|x)$|close|dismiss|not now|later|no,? thanks|skip|cancel|got it|^ok(ay)?$|understood",
+                     re.I)
+ACCEPT_COOKIES = re.compile(r"accept|agree|allow all|ok", re.I)
+NEVER_CLICK = re.compile(r"delete|remove|pay|buy|purchase|subscribe|install|allow|enable|log ?out|sign ?out", re.I)
 CLOSE_CLASS = re.compile(r"close|dismiss|btn-x|icon-x", re.I)
 MAX_MODEL_QUESTIONS = 4
 DISMISS_MAX_LEN = 24  # longer labels are sentences, not "Not now" / "Close" buttons
+
+
+LOADING_WORDS = re.compile(r"\b(loading|please wait|one moment|preparing|signing you in|redirecting)\b|…\s*$|"
+                           r"\.\.\.\s*$", re.I)
+LOADING_WAIT_MS = 8000
+
+
+async def loading(page: Page) -> str:
+    """The text of a loading screen on the page now, or ""."""
+    try:
+        return await page.evaluate(js.LOADING) or ""
+    except Exception:
+        return ""
+
+
+async def wait_loading(page: Page, ctx: RunContext | None = None, timeout_ms: int = LOADING_WAIT_MS) -> str:
+    """Wait for a loading screen to go away. Returns "" once it is gone, or its text when it is still there after
+    ``timeout_ms`` (then a notice says so: a screen that loads forever is not a dialog that cannot be closed)."""
+    text = await loading(page)
+    if not text:
+        return ""
+    code = f"loading-stuck|{page.url.split('?')[0]}"
+    if ctx is not None and code in ctx.notices:
+        return text  # already waited it out once on this address: do not wait again for every click
+    waited = 0
+    while waited < timeout_ms:
+        await page.wait_for_timeout(250)
+        waited += 250
+        text = await loading(page)
+        if not text:
+            if ctx is not None:
+                ctx.log(f"waited {waited / 1000:.1f}s for a loading screen to go away")
+            return ""
+    if ctx is not None:
+        ctx.notice(code, f"A loading screen did not go away: «{text[:60]}»",
+                   f"«{text[:120]}» was still on {page.url} after {timeout_ms / 1000:.0f}s. Checks that need the "
+                   "page went ahead with the loading screen in front of it.", url=page.url)
+    return text
+
+
+def is_loader(overlay: dict[str, Any]) -> bool:
+    """A loading screen, not a dialog: no buttons, no fields, and words that say it is loading."""
+    return (not overlay.get("buttons") and not overlay.get("inputs")
+            and bool(LOADING_WORDS.search((overlay.get("text") or "")[:200])))
 
 
 async def probe(page: Page) -> list[dict[str, Any]]:
@@ -68,6 +110,8 @@ async def probe(page: Page) -> list[dict[str, Any]]:
 def classify(overlay: dict[str, Any]) -> str:
     """What the dialog is, from its words alone. ``unknown`` when nothing matches."""
     text = " ".join([overlay.get("text") or "", *(b.get("text", "") for b in overlay.get("buttons") or [])])
+    if is_loader(overlay):
+        return "loading"
     if overlay.get("inputs") and SIGNIN_HINT.search(text):
         return "signin"
     for kind, words in KIND_WORDS:
@@ -113,11 +157,15 @@ async def handle(page: Page, ctx: RunContext, mode: str = "all") -> int:
     a dialog: whatever blocks it, except a confirmation). Every dialog closed is listed in ``ctx.page_actions``."""
     if not page.url.startswith("http") or ctx.project_settings.get("close_dialogs") is False:
         return 0
+    await wait_loading(page, ctx)  # a loading screen is not a dialog: let it go away first
     overlays = await probe(page)
     still_open = 0
     for overlay in overlays:
         if ctx.signing_in and overlay.get("inputs"):
             continue  # while signing in, a dialog with fields is the sign-in step itself
+        if is_loader(overlay):
+            still_open += 1  # still loading after the wait (noted by wait_loading): nothing to close
+            continue
         if not await _handle_one(page, ctx, overlay, mode):
             still_open += 1
     return still_open

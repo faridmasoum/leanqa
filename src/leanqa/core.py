@@ -558,6 +558,44 @@ class LeanQA:
         run["paused"] = dict(ctx.paused) if ctx is not None and ctx.paused else None
         return run
 
+    def run_issues(self, run_id: str, min_severity: str = "", role: str = "", origin: str = "") -> dict[str, Any]:
+        """A run's issues in a stable, machine-readable shape (GET /api/runs/{id}/issues): ``id`` is the reference
+        the reports show (#...), stable across runs; ``selector`` the first affected element; ``role`` the role the
+        issue was found as ("" when signed out); ``evidence`` what proves it."""
+        run = self.run(run_id)  # NotFound for an unknown run
+        order = ["critical", "high", "medium", "low", "info"]
+        if min_severity and min_severity not in order:
+            raise ValueError(f"min_severity must be one of {', '.join(order)}")
+        floor = order.index(min_severity) if min_severity else len(order) - 1
+        rows = self.db.query("SELECT * FROM issues WHERE run_id = ? ORDER BY created_at", [run_id])
+        out = []
+        for row in rows:
+            details = row.get("details") or {}
+            roles = [str(r) for r in details.get("roles") or []]
+            item_origin = issue_origin(row)
+            if order.index(row["severity"]) > floor or (role and role not in roles) or \
+                    (origin and item_origin != origin):
+                continue
+            selectors = [str(s) for s in details.get("elements") or []]
+            if details.get("selector") and details["selector"] not in selectors:
+                selectors.insert(0, str(details["selector"]))
+            evidence = {k: v for k, v in details.items()
+                        if k in ("html", "resource", "status", "form", "payload", "link", "missing", "metrics",
+                                 "step", "healed", "occurrences", "viewport", "ratio", "after_step", "pages",
+                                 "covered_by", "control", "fields", "endpoint", "controls", "call_log")}
+            evidence["description"] = row["description"]
+            if row.get("screenshot"):
+                evidence["screenshot"] = f"/artifacts/{row['screenshot']}"
+            out.append({
+                "id": f"#{row['ref']}" if row.get("ref") else row["id"], "row_id": row["id"],
+                "severity": row["severity"], "rule": row.get("rule") or "", "kind": row["kind"],
+                "title": row["title"], "url": row["url"], "selector": selectors[0] if selectors else "",
+                "selectors": selectors, "role": roles[0] if roles else "", "roles": roles, "origin": item_origin,
+                "status": row.get("status") or "open", "scenario": row.get("scenario") or "", "evidence": evidence,
+            })
+        out.sort(key=lambda i: order.index(i["severity"]))
+        return {"run_id": run_id, "status": run["status"], "count": len(out), "issues": out}
+
     def progress(self, run_id: str, run: dict[str, Any] | None = None) -> dict[str, Any]:
         """How far a run is and how long it will still take (see engine.progress)."""
         ctx = self.contexts.get(run_id)
@@ -612,7 +650,8 @@ class LeanQA:
                      "selector": str(scope.get("selector") or "").strip(),
                      "follow_links": bool(scope.get("follow_links"))}
             options["scope"] = scope
-            if not scenarios and not scenario_ids:  # saved or given scenarios run as they are, kept inside the scope
+            if not scenarios and not scenario_ids and not scoping.scenarios_only(scope["checks"]):
+                # saved or given scenarios run as they are, kept inside the scope; checks "none" runs the saved ones
                 scenarios = scoping.scenarios_for_scope(scope["paths"], scope["checks"],
                                                         follow_links=scope["follow_links"],
                                                         selector=scope["selector"])

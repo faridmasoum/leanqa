@@ -106,7 +106,7 @@ False positives: possible for sites that block automated requests.
 | `http://` resources on an HTTPS page (mixed content) | medium | |
 | Password field on a page without HTTPS | high | Not reported for local addresses. |
 | Cookies that look like sessions (`sess`, `token`, `auth`, `sid`, `jwt` in the name) without `Secure` or `HttpOnly`, on HTTPS | medium | Possible: a name match is a guess. |
-| Development or debug controls visible to everyone (`[DEV] …`, `QA …`, "debug", "skip login", «بدون لاگین») | low on local addresses, medium otherwise | Possible when a label merely mentions debugging. LeanQA never clicks these controls: a QA panel can move the account to another state. |
+| Development or debug controls visible to everyone (`[DEV] …`, `QA …`, "debug", "skip login", "without login") | low on local addresses, medium otherwise | Possible when a label merely mentions debugging. LeanQA never clicks these controls: a QA panel can move the account to another state. |
 
 "Local" means `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, `host.docker.internal` and `*.local`.
 These checks look at what the browser sees; they are not a penetration test.
@@ -200,7 +200,7 @@ app gets Persian names, `09…` mobile numbers, national ids with a valid check 
 codes) and fit each field's rules: `type`, `min`/`max`/`step`, `minlength`/`maxlength`, `pattern`
 (satisfied with a regex generator) and the validation rules read from the project's code (Laravel form
 requests, zod schemas: `digits:6`, `in:a,b`, `regex:`, `min`/`max`), matched by the field's `name` or, for
-fields without one, by what the field means (a «نام مستعار» field and a `nickname` rule). Values the project's own tests send
+fields without one, by what the field means (a "Display name" field and a `nickname` rule). Values the project's own tests send
 for a field are used when they fit. Then, for each rule a field states, one value that breaks exactly
 that rule is sent with every other field valid (empty when required, one below the minimum and one above
 the maximum, a digit short, letters in a digits-only field, outside the allowed choices, not matching

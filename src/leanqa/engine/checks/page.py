@@ -202,6 +202,8 @@ async def audit_images(page: Page, ctx: RunContext) -> None:
     images: list[dict[str, Any]] = await page.evaluate(js.IMAGES)
     suspects: list[dict[str, Any]] = []
     for img in images:
+        if img.get("hidden"):
+            continue  # in a closed modal or a collapsed panel: nobody sees it, whatever it holds
         if not img["visible"] and not (img["complete"] and img["nw"] == 0):
             continue
         name = img["src"].split("?")[0].rsplit("/", 1)[-1][:60] or "image"
@@ -632,6 +634,8 @@ async def audit_security(page: Page, ctx: RunContext) -> None:
                 where += f" → {d['href'][:80]}"
             if d.get("section"):
                 where += f" in “{d['section']}”"
+            if d.get("kind") == "widget":
+                return f"- {d['text']} {where} (a developer tool that debug mode leaves in the page)".replace("  ", " ")
             why = f"its text contains “{d['match']}”" if d.get("match") else "its text reads like a developer control"
             return f"- «{d['text']}» {where} ({why})".replace("  ", " ")
 

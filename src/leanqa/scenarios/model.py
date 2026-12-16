@@ -333,7 +333,7 @@ def _check_value(action: str, value: Any) -> Any:
     return value
 
 
-SECRET_FIELD = re.compile(r"pass(word|code|phrase)?|secret|token|otp|one.time|pin\b|رمز|کلمه عبور", re.I)
+SECRET_FIELD = re.compile(r"pass(word|code|phrase)?|secret|token|otp|one.time|pin\b", re.I)
 
 
 def _short(value: Any, limit: int = 70) -> str:

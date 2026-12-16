@@ -96,7 +96,7 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 | `get_run_summary(run_id)` | A finished run as JSON: verdicts for scenarios and audit, failed scenarios, new findings on the changed pages and elsewhere. |
 | `wait_run(run_id, wait_seconds?)` | Wait for a run without spending tokens: returns when it finishes or needs input. |
 | `get_run(run_id, wait_seconds?)` | Status and report of a run; with `wait_seconds` it waits like `wait_run`. |
-| `list_issues(run_id, severity?, kind?, limit?, new_only?, group?, min_severity?)` | Issues of a run, worst first, one line per rule (with its pages) by default. `new_only`: only issues not in the baseline. |
+| `list_issues(run_id, severity?, kind?, limit?, new_only?, group?, min_severity?, format?)` | Issues of a run, worst first, one line per rule (with its pages) by default. `new_only`: only issues not in the baseline. `format='json'`: the machine-readable list (`id, severity, rule, url, selector, role, evidence` per issue), the same as `GET /api/runs/{run_id}/issues`. |
 | `get_issue(issue_id)` | Full detail of one issue, including the screenshot's URL and file path. |
 | `answer_request(request_id, answer?, decline?)` | Answer a `REQUEST #id` a paused run sent the agent, or decline it. |
 | `answer_requests(answers)` | Answer several requests in one call. |
@@ -287,8 +287,9 @@ test_website(url, paths=["/checkout", "/cart"], checks=["forms", "a11y", "api"],
   opened, and routes outside the paths are not reported as untested.
 - `checks`: any of `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`,
   `clicks`, `forms`, `keyboard`, `slow_network`, `nav_resilience`, `not_found`, `api`, `mobile`, `tablet`.
-  Default: every page check plus `clicks`, `forms`, `keyboard` and `api`. Console errors and failed
-  requests are always watched.
+  Default: every page check plus `clicks`, `forms`, `keyboard` and `api`. `checks=["scenarios"]` (also
+  `"none"` or `[]`) runs only the scenarios you pass, with no audit. Console errors and failed requests are
+  always watched.
 - `selector`: one component. Accessibility, clicks and forms stay inside it; the other page checks still
   look at the whole page and say so in the coverage (`(whole page)`).
 - `follow_links`: also the pages those pages link to, inside the same paths.

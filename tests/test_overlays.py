@@ -15,10 +15,10 @@ from leanqa.engine import overlays
 from leanqa.scenarios.model import Scenario
 
 INSTALL = """<div id="m" style="position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:1000">
-<div style="background:#fff;margin:20vh auto;width:320px;padding:20px" dir="rtl">
-<p>برای تجربه بهتر، اپلیکیشن را روی صفحه اصلی گوشی نصب کنید</p>
-<button onclick="fetch('/installed')">نصب</button>
-<button onclick="document.getElementById('m').remove()">بعداً</button></div></div>"""
+<div style="background:#fff;margin:20vh auto;width:320px;padding:20px" >
+<p>For a better experience, add the app to your home screen</p>
+<button onclick="fetch('/installed')">Install</button>
+<button onclick="document.getElementById('m').remove()">Later</button></div></div>"""
 ODD = """<div role="dialog" aria-modal="true" style="position:fixed;top:20%;left:20%;width:60%;background:#fff;z-index:50">
 <p>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p><button>Proceed</button></div>"""
 
@@ -75,10 +75,10 @@ EXPLORE = "name: Explore\nsteps:\n  - crawl: {max_pages: 6, audits: [], use_rout
 
 # --- recognising dialogs from their words ----------------------------------------------------------------------
 def test_classify_and_pick_a_harmless_button():
-    persian = {"text": "اپلیکیشن را روی صفحه اصلی نصب کنید", "inputs": 0,
-               "buttons": [{"text": "نصب"}, {"text": "بعداً"}]}
-    assert overlays.classify(persian) == "install"
-    assert overlays.dismiss_button(persian, "install") == 1  # never the install button itself
+    install = {"text": "Add the app to your home screen", "inputs": 0,
+               "buttons": [{"text": "Install"}, {"text": "Later"}]}
+    assert overlays.classify(install) == "install"
+    assert overlays.dismiss_button(install, "install") == 1  # never the install button itself
 
     cookies = {"text": "We use cookies to improve the site", "inputs": 0,
                "buttons": [{"text": "Settings"}, {"text": "Accept all"}]}
@@ -122,7 +122,7 @@ async def test_install_prompt_is_named_closed_and_reported_once(core):
     assert len(found) == 1 and "install" in found[0]["title"], [i["title"] for i in detail["issues"]]
     assert installed == 0  # the install button is never pressed
     logs = [e["message"] for e in _events(core, detail["id"]) if e.get("type") == "log"]
-    assert any("closed the dialog" in m and "by clicking «بعداً»" in m for m in logs), logs
+    assert any("closed the dialog" in m and "by clicking «Later»" in m for m in logs), logs
     assert not detail["summary"]["notices"]
 
 
@@ -192,10 +192,10 @@ def test_dismiss_prefers_the_x_over_a_sentence_with_a_dismiss_word():
     from leanqa.engine.overlays import dismiss_button
 
     overlay = {"buttons": [
-        {"text": "الان خیلی استرس دارم، بعداً که اوضاع آرام شد ترک می‌کنم", "aria": "", "cls": "w-full p-4"},
+        {"text": "I am too stressed right now, I will quit later when things calm down", "aria": "", "cls": "w-full p-4"},
         {"text": "", "aria": "", "cls": "p-2 rounded-full", "icon": True},
-        {"text": "بعداً", "aria": "", "cls": "px-3"},
+        {"text": "Later", "aria": "", "cls": "px-3"},
     ]}
     assert dismiss_button(overlay, "info") == 1
     overlay["buttons"].pop(1)
-    assert dismiss_button(overlay, "info") == 1  # the short «بعداً», never the sentence
+    assert dismiss_button(overlay, "info") == 1  # the short «Later», never the sentence

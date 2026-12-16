@@ -16,41 +16,40 @@ import string
 from dataclasses import dataclass, field
 from typing import Any
 
-PERSIAN_CHARS = re.compile(r"[؀-ۿ]")
+ARABIC_CHARS = re.compile("[\u0600-\u06ff]")
 HEBREW_CHARS = re.compile(r"[֐-׿]")
 CYRILLIC_CHARS = re.compile(r"[Ѐ-ӿ]")
 CJK_CHARS = re.compile(r"[一-鿿]")
 KANA_CHARS = re.compile(r"[぀-ヿ]")
 LOCALES = {
-    "fa": "fa_IR", "ar": "ar_SA", "he": "he_IL", "de": "de_DE", "fr": "fr_FR", "es": "es_ES", "it": "it_IT",
+    "ar": "ar_SA", "he": "he_IL", "de": "de_DE", "fr": "fr_FR", "es": "es_ES", "it": "it_IT",
     "pt": "pt_BR", "nl": "nl_NL", "tr": "tr_TR", "ru": "ru_RU", "uk": "uk_UA", "pl": "pl_PL", "zh": "zh_CN",
     "ja": "ja_JP", "ko": "ko_KR", "hi": "hi_IN", "id": "id_ID", "sv": "sv_SE", "en": "en_US",
 }
-DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-PERSIAN_ONLY = re.compile(r"[پچژگکی]")  # letters Arabic does not use
+DIGITS = str.maketrans("".join(chr(0x0660 + i) for i in range(10)), "0123456789")  # Arabic-Indic digits
 
-# What a field is for, recognised from its words (English and Persian). The first match wins.
+# What a field is for, recognised from its words. The first match wins.
 SEMANTICS: list[tuple[str, re.Pattern[str]]] = [
-    ("otp", re.compile(r"one-time-code|\botp\b|verification|verify|کد ?(تایید|تأیید|فعال ?سازی|یک ?بار)", re.I)),
-    ("email", re.compile(r"e-?mail|ایمیل|پست الکترونیک", re.I)),
-    ("password", re.compile(r"password|passwd|رمز ?عبور|گذرواژه", re.I)),
-    ("national_id", re.compile(r"national[-_ ]?(id|code)|melli|ssn|کد ?ملی|شماره ?ملی", re.I)),
-    ("postal_code", re.compile(r"postal|zip|post ?code|کد ?پستی", re.I)),
-    ("invite", re.compile(r"referr|invit|promo|coupon|voucher|معرف|دعوت|تخفیف", re.I)),
-    ("phone", re.compile(r"phone|mobile|\btel\b|cell|msisdn|موبایل|همراه|تلفن|شماره ?(تماس|موبایل|همراه)", re.I)),
-    ("nickname", re.compile(r"nick[-_ ]?name|alias|display[-_ ]?name|نام ?مستعار|لقب", re.I)),
-    ("first_name", re.compile(r"first[-_ ]?name|given[-_ ]?name|fname|^name ?first|(?<!خانوادگی)\bنام\b(?! ?خانوادگی)(?! ?کاربری)", re.I)),
-    ("last_name", re.compile(r"last[-_ ]?name|family|surname|lname|نام ?خانوادگی|فامیل", re.I)),
-    ("username", re.compile(r"user[-_ ]?name|login|نام ?کاربری", re.I)),
-    ("full_name", re.compile(r"full[-_ ]?name|your name|^name$|\bname\b|nickname|اسم|نام ?(و|کامل)|نام", re.I)),
-    ("company", re.compile(r"company|organi[sz]ation|business|شرکت|سازمان", re.I)),
-    ("city", re.compile(r"\bcity\b|town|شهر", re.I)),
-    ("address", re.compile(r"address|street|آدرس|نشانی", re.I)),
-    ("age", re.compile(r"\bage\b|سن\b", re.I)),
-    ("amount", re.compile(r"amount|price|cost|sum|مبلغ|قیمت|هزینه", re.I)),
-    ("url", re.compile(r"url|website|link|وب ?سایت|لینک", re.I)),
-    ("title", re.compile(r"title|subject|عنوان|موضوع", re.I)),
-    ("search", re.compile(r"search|query|جستجو", re.I)),
+    ("otp", re.compile(r"one-time-code|\botp\b|verification|verify", re.I)),
+    ("email", re.compile(r"e-?mail", re.I)),
+    ("password", re.compile(r"password|passwd", re.I)),
+    ("national_id", re.compile(r"national[-_ ]?(id|code)|melli|ssn", re.I)),
+    ("postal_code", re.compile(r"postal|zip|post ?code", re.I)),
+    ("invite", re.compile(r"referr|invit|promo|coupon|voucher", re.I)),
+    ("phone", re.compile(r"phone|mobile|\btel\b|cell|msisdn", re.I)),
+    ("nickname", re.compile(r"nick[-_ ]?name|alias|display[-_ ]?name", re.I)),
+    ("first_name", re.compile(r"first[-_ ]?name|given[-_ ]?name|fname|^name ?first", re.I)),
+    ("last_name", re.compile(r"last[-_ ]?name|family|surname|lname", re.I)),
+    ("username", re.compile(r"user[-_ ]?name|login", re.I)),
+    ("full_name", re.compile(r"full[-_ ]?name|your name|^name$|\bname\b|nickname", re.I)),
+    ("company", re.compile(r"company|organi[sz]ation|business", re.I)),
+    ("city", re.compile(r"\bcity\b|town", re.I)),
+    ("address", re.compile(r"address|street", re.I)),
+    ("age", re.compile(r"\bage\b", re.I)),
+    ("amount", re.compile(r"amount|price|cost|sum", re.I)),
+    ("url", re.compile(r"url|website|link", re.I)),
+    ("title", re.compile(r"title|subject", re.I)),
+    ("search", re.compile(r"search|query", re.I)),
 ]
 
 
@@ -113,20 +112,15 @@ def locale_for(lang: str = "", text: str = "") -> str:
     """The Faker locale for a page: its ``lang`` attribute, or else the script most of its text is written in."""
     code = (lang or "").lower().replace("_", "-")
     if code:
-        if code in ("fa", "fa-ir", "per") or code.startswith("fa-"):
-            return "fa_IR"
         base = code.split("-")[0]
-        if base in LOCALES:
-            if base == "en" or base == "ar":
-                pass  # many Persian sites keep lang="en" or "ar": the text decides below
-            else:
-                return LOCALES[base]
+        if base in LOCALES and base != "en":  # many sites keep lang="en" whatever they are written in
+            return LOCALES[base]
     sample = text[:4000]
-    if PERSIAN_CHARS.search(sample):
-        arabic_letters = len(PERSIAN_CHARS.findall(sample))
+    if ARABIC_CHARS.search(sample):
+        arabic_letters = len(ARABIC_CHARS.findall(sample))
         latin = len(re.findall(r"[A-Za-z]", sample))
         if arabic_letters >= latin * 0.3:
-            return "fa_IR" if PERSIAN_ONLY.search(sample) else "ar_SA"
+            return "ar_SA"
     if HEBREW_CHARS.search(sample):
         return "he_IL"
     if CYRILLIC_CHARS.search(sample):
@@ -137,18 +131,6 @@ def locale_for(lang: str = "", text: str = "") -> str:
         return "zh_CN"
     base = code.split("-")[0] if code else "en"
     return LOCALES.get(base, "en_US")
-
-
-def iran_national_id(rng: random.Random) -> str:
-    """A 10-digit Iranian national id with a correct check digit."""
-    while True:
-        digits = [rng.randint(0, 9) for _ in range(9)]
-        if len(set(digits)) == 1:
-            continue
-        total = sum(d * (10 - i) for i, d in enumerate(digits))
-        rest = total % 11
-        check = rest if rest < 2 else 11 - rest
-        return "".join(map(str, digits)) + str(check)
 
 
 class TestData:
@@ -163,10 +145,6 @@ class TestData:
         self.values = values or {}
         self.rng = random.Random(seed)
         self._faker: Any = None
-
-    @property
-    def persian(self) -> bool:
-        return self.locale.startswith("fa")
 
     @property
     def faker(self) -> Any:
@@ -212,7 +190,7 @@ class TestData:
 
     def code_rules(self, item: dict[str, Any]) -> dict[str, Any]:
         """The project's validation rule for this field: by its name, or (fields without a name, common in
-        single-page apps) by what it means, e.g. a «نام مستعار» field and a ``nickname`` rule."""
+        single-page apps) by what it means, e.g. a "Display name" field and a ``nickname`` rule."""
         by_name = self.rules.get(_norm(item.get("name") or ""))
         if by_name or item.get("name"):
             return by_name or {}
@@ -272,10 +250,9 @@ class TestData:
         return fallback
 
     def _mobile(self, item: dict[str, Any], rules: Rules) -> str:
-        hint = self.words(item)
         placeholder = item.get("placeholder") or ""
         local = rules.maxlength == 10 or placeholder.strip().startswith("9") or "9xx" in placeholder.lower()
-        if self.persian or PERSIAN_CHARS.search(hint) or placeholder.startswith("09") or "09" in (rules.pattern or ""):
+        if placeholder.startswith("09") or "09" in (rules.pattern or ""):  # a national format with a leading 0
             body = "9" + self.rng.choice(["12", "13", "19", "35", "36", "01", "02", "21"]) + \
                 "".join(self.rng.choices(string.digits, k=7))
             return body if local else "0" + body
@@ -288,12 +265,12 @@ class TestData:
 
     @staticmethod
     def example_number(text: str) -> float | None:
-        """The number a placeholder gives as an example ("e.g. 50,000", "مثلاً ۵۰٬۰۰۰"), with any digits."""
+        """The number a placeholder gives as an example ("e.g. 50,000"), with any digits."""
         digits = (text or "").translate(DIGITS)
-        match = re.search(r"\d[\d,٬'\s]*(?:[.٫]\d+)?", digits)
+        match = re.search(r"\d[\d,'\s]*(?:\.\d+)?", digits)
         if not match:
             return None
-        return _num(re.sub(r"[,٬'\s]", "", match.group(0)).replace("٫", "."))
+        return _num(re.sub(r"[,'\s]", "", match.group(0)))
 
     def _number(self, rules: Rules, semantic: str, example: float | None = None) -> str:
         if example is not None and example > 0 and rules.min is None and rules.max is None:
@@ -424,10 +401,8 @@ class TestData:
             length = rules.digits or rules.maxlength if (rules.maxlength or 0) <= 8 else 6
             return "".join(self.rng.choices(string.digits, k=length or 6))
         if semantic == "national_id":
-            return iran_national_id(self.rng) if self.persian else "".join(self.rng.choices(string.digits, k=9))
+            return "".join(self.rng.choices(string.digits, k=9))
         if semantic == "postal_code":
-            if self.persian:
-                return "".join(self.rng.choices("13456789", k=10))
             return self._f("postcode", "94107")
         if semantic == "url":
             return "https://example.com"
@@ -462,7 +437,7 @@ class TestData:
         if semantic == "invite":
             return token.upper()[:5]
         if semantic == "search":
-            return "تست" if self.persian else "test"
+            return "test"
         if semantic == "title":
             return self._sentence(4)
         if semantic == "message":
@@ -499,10 +474,6 @@ class TestData:
             out.append(("letters instead of a phone number", "phone!!"))
             valid = self._mobile(item, rules)
             out.append(("a phone number that is too short", valid[: max(3, len(valid) // 2)]))
-        elif semantic == "national_id" and self.persian:
-            good = iran_national_id(self.rng)
-            bad = good[:-1] + str((int(good[-1]) + 1) % 10)
-            out.append(("a national id with a wrong check digit", bad))
         if rules.digits:
             out.append((f"{rules.digits - 1} digits instead of {rules.digits}",
                         "".join(self.rng.choices(string.digits, k=max(1, rules.digits - 1)))))
@@ -583,4 +554,4 @@ async def page_locale(page: Any, ctx: Any) -> str:
     return locale
 
 
-__all__ = ["TestData", "Rules", "locale_for", "iran_national_id", "for_run", "page_locale"]
+__all__ = ["TestData", "Rules", "locale_for", "for_run", "page_locale"]

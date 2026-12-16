@@ -27,7 +27,8 @@ GRACE_WIDGET_MS = 700  # a field that says it suggests: its debounce can be long
 GRACE_PLAIN_MS = 60  # a field known to be plain
 MAX_QUERIES = 4  # different texts tried before a suggesting field is given up
 TYPED = ("text", "search", "email", "tel", "url", "input")  # types typed key by key (others take fill())
-SEED = {"fa": "محمد", "ar": "محمد", "ru": "санкт", "de": "berlin", "fr": "paris", "es": "san"}
+SEED = {"ar": "\u0645\u062d\u0645\u062f",  # "Muhammad" in Arabic: a common first word
+        "ru": "санкт", "de": "berlin", "fr": "paris", "es": "san"}
 SEED_DEFAULT = "san"
 
 

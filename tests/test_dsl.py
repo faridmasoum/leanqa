@@ -27,7 +27,7 @@ steps:
 @pytest.mark.parametrize("raw, field, value", [
     ("#submit", "css", "#submit"), ("Sign in", "text", "Sign in"), ("//div[@id='x']", "xpath", "//div[@id='x']"),
     ("text=Hello", "text", "Hello"), ("button.primary > span", "css", "button.primary > span"),
-    ("سلام دنیا", "text", "سلام دنیا"),
+    ("こんにちは 世界", "text", "こんにちは 世界"),
 ])
 def test_string_targets(raw, field, value):
     assert getattr(Target.parse(raw), field) == value
@@ -57,7 +57,7 @@ def test_export_to_pytest_playwright_is_valid_python():
     from leanqa.scenarios.export import to_pytest
 
     scenario = Scenario.from_yaml("""
-name: "Sign in (ورود)"
+name: "Sign in (ログイン)"
 viewport: mobile
 steps:
   - goto: login

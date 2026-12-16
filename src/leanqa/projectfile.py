@@ -44,6 +44,10 @@ class AppSpec(_Strict):
     setup: list[str] = Field(default_factory=list)
     teardown: list[str] = Field(default_factory=list)
     timeout_s: int = Field(default=120, ge=5, le=1800)
+    # The build under test, recorded with every run: the text of version_url (a version or commit), else the
+    # output of version_command, else the project's git commit, else a hash of the start page's assets.
+    version_url: str = ""
+    version_command: str = ""
 
     @field_validator("env", mode="before")
     @classmethod
@@ -56,6 +60,11 @@ class AppSpec(_Strict):
 class FormsSpec(_Strict):
     submit: bool | None = None  # submit test data (empty, invalid, hostile values) into forms
     hosts: list[str] = Field(default_factory=lambda: list(LOCAL_HOSTS))  # only on these hosts
+    # Never submit forms that edit settings or identifiers (a slug, a domain, a username, API keys, a profile or
+    # settings page): changing them breaks the next runs (a shop's address that now answers 404).
+    protect: bool = True
+    protect_fields: list[str] = Field(default_factory=list)  # more field names or labels to protect (regexes)
+    protect_paths: list[str] = Field(default_factory=list)  # more page paths to protect (regexes)
 
 
 class RoleSpec(_Strict):
@@ -65,6 +74,8 @@ class RoleSpec(_Strict):
     extra_env: str = ""  # another code the sign-in screen asks for (an invitation code)
     login_url: str = ""  # where to sign in (default: the start page, which usually sends there)
     check_url: str = ""  # a page only this role can open: proves the sign-in worked
+    identity_url: str = ""  # answers with the signed-in user (e.g. /api/user): must name this role's account
+    identity: str = ""  # text that proves who is signed in (default: the identifier's value)
 
 
 class SigninSpec(_Strict):
@@ -75,6 +86,7 @@ class SigninSpec(_Strict):
     # ${NAME} in scenarios name. Never stored, never echoed. Keep it out of version control.
     env_file: str = ""
     preset: Literal["", "wordpress"] = ""  # known sign-in screens: login address, fields and success check
+    logout_url: str = ""  # opened before signing in as the next role, so the app ends the previous session too
 
     @model_validator(mode="after")
     def _apply_preset(self) -> SigninSpec:
@@ -128,8 +140,8 @@ class ScopeSpec(_Strict):
 
 
 class ExpectedAnswer(_Strict):
-    """An answer the app gives on purpose (e.g. 404 for "nothing pending"): not reported as a failed request."""
-    path: str  # a path, * matches any part: /api/login/pending-company-selection, /api/orders/*/status
+    """An answer the app gives on purpose (e.g. 404 for "no cart yet"): not reported as a failed request."""
+    path: str  # a path, * matches any part: /api/cart, /api/orders/*/status
     status: int | list[int]
     method: str = ""  # any method when empty
 
@@ -156,6 +168,9 @@ class ReportSpec(_Strict):
 class ProjectFile(_Strict):
     version: int = 1
     unattended: bool = False  # never wait for a person: whatever was not declared gets the safe answer
+    # The attribute the app writes test ids in ({testid: x} targets): e.g. data-test, data-cy. Unset: data-testid,
+    # then data-test, data-cy, data-qa and data-test-id are all tried.
+    testid_attribute: str = ""
     app: AppSpec | None = None
     forms: FormsSpec = Field(default_factory=FormsSpec)
     signin: SigninSpec = Field(default_factory=SigninSpec)
@@ -406,6 +421,8 @@ passed as `settings` to run_project / test_website; they win over the file. It n
 
 version: 1
 unattended: true            # never wait for a person: anything not declared gets the safe answer (no, skip)
+testid_attribute: data-test  # where the app writes test ids ({testid: x} targets); unset: data-testid, then
+                            # data-test, data-cy, data-qa and data-test-id are all tried
 app:                        # LeanQA starts the app itself, on a throwaway database, and stops it afterwards
   manage: true              # may LeanQA run the commands below
   database: disposable      # required for `setup`: LeanQA never runs setup against a database you keep
@@ -416,23 +433,37 @@ app:                        # LeanQA starts the app itself, on a throwaway datab
   ready_url: "http://127.0.0.1:{port}/"   # must answer before testing starts
   teardown: []              # the server is stopped and {tmp} deleted anyway
   timeout_s: 120
+  version_url: /api/version # the build under test, recorded with every run and shown in the report (a version or
+                            # commit; JSON fields version/commit/build are read). Else version_command's output,
+                            # else the project folder's git commit, else a hash of the start page's assets.
+  version_command: "git describe --tags --always"
 forms:
   submit: true              # submit empty, invalid and hostile values into forms
   hosts: [localhost, 127.0.0.1]   # only when the app runs on one of these hosts
+  protect: true             # default: forms that edit identifiers (slug, domain, handle, API keys, current
+                            # password) or sit on settings/profile/account pages are never submitted, so a run
+                            # cannot change what the next runs depend on. false: test them (throwaway data only)
+  protect_fields: [store_code]     # more field names or labels to protect (regexes)
+  protect_paths: [/team/settings]  # more page paths to protect (regexes)
 signin:
   on_missing: skip          # a sign-in screen with no declared account: skip | ask
   repeat: crawl             # scenarios without a role run again per role: crawl (crawls only) | all
   env_file: .leanqa.env     # NAME=value lines read when a run starts (keep it out of git); never stored or echoed
   preset: wordpress         # optional: /wp-login.php, #user_login / #user_pass / #wp-submit, check /wp-admin/profile.php
+  logout_url: /logout       # opened before switching roles, so the app ends the previous session too (cookies and
+                            # storage of every origin are cleared and a fresh tab is used either way)
   roles:                    # each role signs in once; its pages get the same checks as public ones
-    admin: {identifier_env: QA_ADMIN_USER, password_env: QA_ADMIN_PASSWORD, login_url: /login, check_url: /admin}
+    admin: {identifier_env: QA_ADMIN_USER, password_env: QA_ADMIN_PASSWORD, login_url: /login, check_url: /admin,
+            identity_url: /api/user}   # must name this role's account, or the role fails (wrong user signed in).
+                            # Without it, common current-user endpoints and the page are searched for the
+                            # identifier; finding another role's account there fails the role too.
   # *_env names are looked up in: run_project/test_website `secrets` (this run only), then env_file, then
   # LeanQA's environment. Scenarios may type them as ${NAME}.
 network:
   block_external: true      # the browser sends nothing outside the app's host and `allow`; blocked hosts are listed
   allow: ["*.example-cdn.com"]
   expected:                 # answers the app gives on purpose: never reported as failed requests
-    - {path: /api/login/pending-company-selection, status: 404}   # "nothing pending"
+    - {path: /api/cart, status: 404}   # "no cart yet": the app answers 404 until something is added
     - {path: /api/orders/*/status, method: PATCH, status: 409}      # * matches any part of the path
 routes:
   include: [/reports]       # always tested, even when nothing links there

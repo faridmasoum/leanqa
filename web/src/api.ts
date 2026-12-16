@@ -8,7 +8,7 @@ export type IssueStatus = "open" | "ignored" | "fixed";
 export type RunStatus =
   | "queued" | "starting" | "running" | "waiting_permission" | "waiting_agent" | "waiting_signin" | "paused"
   | "passed" | "failed" | "cancelled" | "interrupted";
-export type StepStatus = "running" | "passed" | "healed" | "failed" | "skipped";
+export type StepStatus = "running" | "passed" | "healed" | "failed" | "skipped" | "not_reached";
 export type ScenarioSource = "project-test" | "smart" | "ai" | "agent" | "manual";
 
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low", "info"];
@@ -181,6 +181,7 @@ export interface Run {
   started_at: number | null;
   finished_at: number | null;
   project_name?: string;
+  build?: { label?: string; same_as_previous?: boolean };
 }
 
 export interface Step {

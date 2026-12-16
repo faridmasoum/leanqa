@@ -31,7 +31,7 @@ SIGNIN_PATH = re.compile(
     r"(^|/)(wp-login|log[-_]?in|sign[-_]?in|signon|auth|authenticate|otp|verify|verification|two[-_]?factor|2fa|mfa)(/|$|\.|\?)",
     re.I,
 )
-SIGNIN_WORDS = re.compile(r"log ?in|sign ?in|welcome back|verify|verification|one[- ]time|ورود|وارد شوید|کد تایید|کد تأیید", re.I)
+SIGNIN_WORDS = re.compile(r"log ?in|sign ?in|welcome back|verify|verification|one[- ]time", re.I)
 KINDS = ("identifier", "password", "otp", "extra")  # extra: e.g. an invitation code asked during sign-in
 LABELS = {"identifier": "Username, email or phone number", "password": "Password", "otp": "Verification code",
           "extra": "Code"}
@@ -767,8 +767,97 @@ def _label(kind: str, screen: LoginScreen) -> str:
     if kind == "extra" and field_ and field_["label"]:
         return field_["label"][:60]
     if kind == "identifier" and field_:
-        if field_["type"] == "tel" or re.search(r"phone|mobile|tel|شماره|موبایل|تلفن", field_["label"], re.I):
+        if field_["type"] == "tel" or re.search(r"phone|mobile|tel", field_["label"], re.I):
             return "Phone number"
         if field_["type"] == "email" or "mail" in field_["label"]:
             return "Email"
     return LABELS[kind]
+
+
+# --- who is signed in ----------------------------------------------------------------------------------------------
+# Addresses many apps answer with the signed-in user (Laravel Sanctum's /api/user, Rails, Django, Next.js...).
+WHOAMI_PATHS = ("/api/user", "/api/me", "/api/auth/me", "/api/auth/user", "/api/v1/me", "/api/profile", "/me",
+                "/user", "/api/auth/session")
+WHOAMI_JS = r"""async (urls) => {
+  const out = [];
+  for (const url of urls) {
+    try {
+      const r = await fetch(url, {credentials: 'include', headers: {'Accept': 'application/json',
+                                  'X-Requested-With': 'XMLHttpRequest'}});
+      const type = r.headers.get('content-type') || '';
+      if (r.ok && /json|text\/plain/.test(type)) out.push((await r.text()).slice(0, 20000));
+    } catch (e) {}
+  }
+  return out;
+}"""
+
+
+def _names(text: str, value: str) -> bool:
+    """Does the text name this identifier as a whole word (not "admin" inside "Admin panel"... unless it is it)?"""
+    return bool(re.search(r"(?<![\w.@+-])" + re.escape(value) + r"(?![\w@-]|\.\w)", text or "", re.I))
+
+
+def _distinctive(value: str) -> bool:
+    """An identifier that names one account wherever it appears: an email, a phone number, a long user name."""
+    return "@" in value or sum(ch.isdigit() for ch in value) >= 6 or len(value) >= 10
+
+
+def mask(value: str) -> str:
+    """An identifier shown without giving it away: a***@example.com, 0912***43."""
+    if "@" in value:
+        name, _, domain = value.partition("@")
+        return f"{name[:1]}***@{domain}"
+    return value[:3] + "***" + value[-2:] if len(value) > 6 else "***"
+
+
+async def verify_identity(page: Page, ctx: RunContext, role: str, spec: Any) -> dict[str, Any]:
+    """Check that the account signed in is the role's own. Looks for the role's identifier (or ``identity``) in the
+    answer of ``identity_url``, else in common "current user" endpoints and the page's text.
+
+    Returns ``{"status": "confirmed" | "unconfirmed" | "mismatch", "shown": masked identifier, "where": source,
+    "problem": text}``. With ``identity_url`` or ``identity`` declared the check is strict: not found is a failure.
+    Without, only finding another declared role's identifier (and not this one's) is a failure."""
+    state = ctx.auth
+    expect = (spec.identity or (state.values.get("identifier") if state else "") or "").strip()
+    others: dict[str, str] = {}
+    for name, other in (ctx.spec.signin.roles.items() if ctx.spec is not None else []):
+        if name != role and other.identifier_env:
+            value = secret(ctx, other.identifier_env)
+            if value and value.strip().lower() != expect.lower():
+                others[name] = value.strip()
+    strict = bool(spec.identity_url or spec.identity)
+    sources: list[tuple[str, str]] = []
+    urls = [ctx.resolve(spec.identity_url)] if spec.identity_url else [ctx.resolve(p) for p in WHOAMI_PATHS]
+    try:
+        bodies = await page.evaluate(WHOAMI_JS, urls)
+    except Exception:
+        bodies = []
+    sources += [("identity_url" if spec.identity_url else "current-user endpoint", b) for b in bodies or []]
+    if not spec.identity_url:
+        try:
+            sources.append(("page", await page.evaluate("() => document.body ? document.body.innerText : ''")))
+        except Exception:
+            pass
+    result: dict[str, Any] = {"status": "unconfirmed", "shown": mask(expect) if expect else "", "where": "",
+                              "problem": ""}
+    if not expect:
+        result["problem"] = "no identifier to look for (set signin.roles.<role>.identity)"
+        if strict:
+            result["status"] = "mismatch"
+        return result
+    trusted = strict or _distinctive(expect)
+    for where, text in sources:
+        if _names(text, expect) and (trusted or where != "page"):
+            result.update(status="confirmed", where=where)
+            return result
+    for where, text in sources:
+        for name, value in others.items():
+            if _distinctive(value) and _names(text, value):
+                result.update(status="mismatch", where=where,
+                              problem=f"signed in as “{name}” ({mask(value)}), not “{role}” ({mask(expect)})")
+                return result
+    if strict:
+        result.update(status="mismatch", where="identity_url" if spec.identity_url else "page",
+                      problem=f"{mask(expect)} was not found in "
+                              + (f"the answer of {spec.identity_url}" if spec.identity_url else "the page"))
+    return result

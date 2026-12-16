@@ -19,7 +19,13 @@ from playwright.async_api import ConsoleMessage, Page, Request, Response
 from ..context import RunContext, url_key
 from ..netwatch import NetWatch
 
+# A post to a sign-in or sign-out address starts or ends a session: listed with the writes, not a data change.
+SIGNIN_WRITE = re.compile(r"(^|/)(wp-login|log[-_]?in|log[-_]?out|sign[-_]?in|sign[-_]?out|signon|session|"
+                          r"sanctum/csrf-cookie|otp|two[-_]?factor|2fa|mfa)(/|$|\.)", re.I)
+
 NOISE = ("favicon.ico",)
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+MAX_WRITES = 2000
 UNREACHABLE = ("ERR_CONNECTION_REFUSED", "ERR_NAME_NOT_RESOLVED", "ERR_ADDRESS_UNREACHABLE", "ERR_CONNECTION_RESET",
                "NS_ERROR_CONNECTION_REFUSED", "Could not connect")
 SIGNED_OUT = re.compile(r"unauthenticated|unauthori[sz]ed|not authenticated|\b401\b|token (is )?(missing|expired)", re.I)
@@ -58,6 +64,7 @@ class PageMonitor:
         self.submissions: list[dict[str, Any]] = []
         self.rate_limits: dict[str, dict[str, float]] = {}  # "POST /path" -> {"limit", "remaining", "at"}
         self._tasks: set[asyncio.Future[Any]] = set()
+        self._writes: dict[Request, dict[str, Any]] = {}  # write requests waiting for their answer
         self._handlers = {
             "console": self._on_console, "pageerror": self._on_page_error, "response": self._on_response,
             "requestfailed": self._on_request_failed, "request": self._on_request, "crash": self._on_crash,
@@ -104,6 +111,15 @@ class PageMonitor:
             self.ctx.recent_requests.append(f"{request.method} {request.url}")
         if request.method != "GET":
             self.requests.append((request.method, request.url))
+        if request.method in WRITE_METHODS and self.ctx.same_origin(request.url) and len(self.ctx.writes) < MAX_WRITES:
+            # Anything that may have changed the app's data is listed in the report, with what sent it.
+            entry = {"method": request.method, "url": request.url[:300], "path": urlsplit(request.url).path,
+                     "status": None, "scenario": self.ctx.scenario, "role": self.ctx.role or "",
+                     "action": self.ctx.action or self.ctx.current_step or "",
+                     "signin": bool(self.ctx.signing_in or SIGNIN_WRITE.search(urlsplit(request.url).path)),
+                     "at": round(time.time(), 3)}
+            self.ctx.writes.append(entry)
+            self._writes[request] = entry
 
     def _on_console(self, message: ConsoleMessage) -> None:
         if self.muted or message.type != "error":
@@ -149,6 +165,9 @@ class PageMonitor:
     def _on_response(self, response: Response) -> None:
         request = response.request
         status = response.status
+        write = self._writes.pop(request, None)
+        if write is not None:
+            write["status"] = status
         if request.resource_type == "document" and request.frame == self.page.main_frame:
             try:
                 self.ctx.main_headers[response.url] = {k.lower(): v for k, v in response.headers.items()}

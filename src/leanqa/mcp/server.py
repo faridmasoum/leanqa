@@ -62,8 +62,8 @@ Protocol {protocol.PROTOCOL_VERSION}, when the user says "connect to LeanQA":
    resume_run(run_id) to run only the unfinished ones in the same run (pass the same secrets again). A run ends
    with one outcome word everywhere: passed | failed | interrupted | cancelled. Only one LeanQA server runs per
    data folder: a second `leanqa up` says which process holds it.
-8. STATE done: read issues with list_issues / get_issue (grouped by rule; min_severity to narrow), fix the
-   code, run again to verify. Read the COVERAGE and SCOPE lines before you say something was tested: SCOPE
+8. STATE done: read issues with list_issues / get_issue (grouped by rule; min_severity to narrow; format='json'
+   or GET /api/runs/RUN_ID/issues for a machine-readable list), fix the code, run again to verify. Read the COVERAGE and SCOPE lines before you say something was tested: SCOPE
    INCOMPLETE means some checks did not run on some pages; get_coverage(run_id) says which and why. Never
    report a part as tested when the coverage says it was not.
 
@@ -219,11 +219,20 @@ def _why_failed(summary: dict[str, Any]) -> str:
                     "blocking": blocking}
     blocking = int(verdicts.get("blocking") or 0)
     audit = f"audit: {blocking} blocking issue{'s' if blocking != 1 else ''} (critical/high)"
-    if verdicts.get("scenarios") == "failed" and verdicts.get("audit") == "failed":
-        return f"scenarios failed; {audit}"
+    parts = []
+    if verdicts.get("roles") == "failed":
+        failed = summary.get("roles_failed") or {}
+        parts.append(f"role{'s' if len(failed) != 1 else ''} {', '.join(failed) or '?'} could not sign in as "
+                     "themselves")
+    if verdicts.get("scenarios") == "failed":
+        parts.append("scenarios failed")
     if verdicts.get("audit") == "failed":
-        return f"{audit}; scenarios passed"
-    return "scenarios failed; audit passed"
+        parts.append(audit)
+    if not parts:
+        return "scenarios failed; audit passed"
+    if verdicts.get("scenarios") != "failed":
+        parts.append("scenarios passed")
+    return "; ".join(parts)
 
 
 def _issue_pages(issue: dict[str, Any]) -> list[str]:
@@ -276,8 +285,42 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
         "changed_pages": paths,
         "blocked_hosts": [b["host"] for b in summary.get("blocked") or []],
         "untested_routes": (summary.get("untested") or {}).get("total", 0),
-        "notices": [{"title": n["title"], "detail": n["detail"]} for n in summary.get("notices") or []],
+        "notices": [{"title": n["title"], "detail": n["detail"], "level": n.get("level", "attention")}
+                    for n in summary.get("notices") or []],
     }
+
+
+def _run_facts(summary: dict[str, Any]) -> list[str]:
+    """What the run was tested against and what it did: the build, who each role really was, the steps it never
+    reached, and every write it sent to the app."""
+    lines: list[str] = []
+    build = summary.get("build") or {}
+    if build.get("label") and not build["label"].startswith("unknown"):
+        lines.append(f"Build: {build['label']}" + (" (same build as the previous run)" if build.get("same_as_previous")
+                                                   else ""))
+    for role, who in (summary.get("identities") or {}).items():
+        if who.get("status") == "confirmed":
+            lines.append(f"Role {role}: signed in as {who.get('shown')} (confirmed by the {who.get('where')}).")
+        elif who.get("status") == "mismatch":
+            lines.append(f"Role {role}: WRONG ACCOUNT, {who.get('problem')}; its pages were not tested.")
+        else:
+            lines.append(f"Role {role}: signed in; the account could not be confirmed (set identity_url).")
+    for role, why in (summary.get("roles_failed") or {}).items():
+        if (summary.get("identities") or {}).get(role, {}).get("status") != "mismatch":
+            lines.append(f"Role {role}: could not sign in ({clip(why, 200)}); its pages were not tested.")
+    not_reached = summary.get("not_reached") or {}
+    if not_reached:
+        total = sum(len(v) for v in not_reached.values())
+        named = "; ".join(f"{name}: {len(steps)}" for name, steps in list(not_reached.items())[:4])
+        lines.append(f"Not reached: {total} step{'s' if total != 1 else ''} never ran ({named}).")
+    writes = summary.get("writes") or {}
+    changes = int(writes.get("total") or 0) - int(writes.get("signin") or 0)  # signing in is not a data change
+    if changes > 0:
+        shown = ", ".join(f"{w['method']} {w['path']}" + (f" ×{w['count']}" if w.get("count", 1) > 1 else "")
+                          for w in (writes.get("grouped") or []) if not w.get("signin"))[:300]
+        lines.append(f"Writes: {changes} request{'s' if changes != 1 else ''} that may change data ({shown}); all "
+                     "in summary.writes.")
+    return lines
 
 
 def _healed_steps(run: dict[str, Any]) -> int:
@@ -432,9 +475,13 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         lines.append(f"REST access: {access['routes']} routes × {len(access.get('identities') or [])} identities "
                      f"({', '.join(access.get('identities') or [])}) from {access.get('source', '')}; "
                      f"{access.get('open', 0)} answer a caller below their owner.")
-    for notice in (summary.get("notices") or [])[:3]:
+    lines += _run_facts(summary)
+    notices = summary.get("notices") or []
+    for notice in [n for n in notices if n.get("level", "attention") != "info"][:3]:
         hint = " [a text model would decide this]" if notice.get("needs_model") else ""
         lines.append(f"Note: {notice['title']}{hint}. {clip(notice['detail'], 320)}")
+    for notice in [n for n in notices if n.get("level") == "info"][:2]:  # expected behaviour, kept short
+        lines.append(f"Info: {notice['title']}.")
     if any(re.search(r"^\s*- audit\b", str(item.get("yaml") or ""), re.M) for item in run.get("plan") or []):
         lines.append("Audit steps checked the page as it was at that step, without reloading it; each finding "
                      "names the step it was taken after (get_issue).")
@@ -716,6 +763,8 @@ def _scope(paths: Any, checks: Any, selector: str, follow_links: bool) -> dict[s
 
     paths = scoping.clean_paths(_as_list(paths) if isinstance(paths, str) else paths)
     named = _as_list(checks) if isinstance(checks, str) else (checks or [])
+    if isinstance(checks, list | tuple) and not checks:
+        named = [scoping.NONE]  # an explicit checks=[]: the given scenarios only, no audits
     if not paths and not named and not selector:
         return None
     return {"paths": paths, "checks": scoping.clean_checks(named), "selector": (selector or "").strip(),
@@ -1065,6 +1114,7 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         To test only part of the project (exactly that, nothing else is opened):
         paths: pages to test, e.g. ["/checkout", "/cart"]; "/admin" also covers what is under it.
         checks: which kinds of test (get_capabilities lists them), e.g. ["a11y", "forms"]. Default: all.
+                ["scenarios"] (or "none", or []): run only the scenarios given, no audits.
         selector: one component on those pages (CSS selector): accessibility, clicks and forms stay inside it.
         follow_links: also test the pages those pages link to, inside the same paths.
         The report then says, per page and check, what ran and what did not and why (get_coverage).
@@ -1147,14 +1197,22 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
     @mcp.tool()
     def list_issues(run_id: str, severity: str = "", kind: str = "", limit: int = 40, new_only: bool = False,
                     group: bool = True, min_severity: str = "", third_party: bool = False,
-                    origin: str = "own") -> str:
+                    origin: str = "own", format: str = "text") -> str:  # noqa: A002
         """Issues of a run, worst first. By default one line per rule, with the pages it was found on (group=false:
         one line per page). Filter by severity (exactly: critical|high|medium|low|info), min_severity (that or
         worse; default: the project's report.min_severity, else everything), kind (console|network|a11y|layout|
         image|link|form|security|seo|perf|i18n|visual|assertion|locator|coverage|load), or new_only=true for those
         not in the baseline. origin: own (default: the project under test), third_party (other plugins, the theme,
         trackers: outside scope.scripts / scope.selectors), site (headers, cookies, SEO, speed of the whole site,
-        when a scope is declared) or all. third_party=true is origin='third_party'."""
+        when a scope is declared) or all. third_party=true is origin='third_party'. format='json': the run's issues
+        as JSON (id, severity, rule, url, selector, role, evidence), the same as GET /api/runs/{run_id}/issues."""
+        if format == "json":
+            try:
+                data = core.run_issues(run_id, min_severity=min_severity or severity,
+                                       origin="" if origin == "all" else ("third_party" if third_party else origin))
+            except (NotFound, ValueError) as exc:
+                return str(exc)
+            return json.dumps(data, ensure_ascii=False)[:200000]
         try:
             issues = core.compare(run_id)["new"] if new_only else core.run_detail(run_id)["issues"]
             if not min_severity and not severity:
@@ -1222,6 +1280,8 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         lines += ["", issue["description"]]
         if details:
             lines += ["", "Details:"] + [f"- {key}: {str(value)[:400]}" for key, value in details.items()]
+        if raw.get("call_log"):  # the browser's own account of what it tried, whole
+            lines += ["", "Browser call log:", str(raw["call_log"])]
         by_page = raw.get("elements_by_page") or {}
         if by_page:
             lines += ["", "Elements per page:"] + [f"- {_path(url)}: {', '.join(map(str, found))[:300]}"
@@ -1765,7 +1825,8 @@ def capabilities_text() -> str:
     lines += [f"- {name}: {about}" for name, about in CHECKS.items()]
     lines += [
         "Always, on every page opened: console errors, uncaught exceptions, failed requests (4xx/5xx), crashes.",
-        f"Default checks: {', '.join(DEFAULT_CHECKS)}.",
+        f"Default checks: {', '.join(DEFAULT_CHECKS)}. checks=[\"scenarios\"] (or \"none\", or []): only the "
+        "scenarios given run, with no audits; console errors and failed requests are still watched.",
         "",
         "TEST ONLY PART OF A PROJECT: paths=[\"/checkout\"] (nothing else is opened), checks=[...], "
         "selector=\"#cart\" (one component), follow_links=true (also linked pages inside the paths). After a change: "

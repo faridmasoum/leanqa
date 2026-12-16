@@ -30,18 +30,26 @@ state-changing requests from other websites, because it is able to start process
   from the inside: the server stopped, or the browser could not start; finished results are kept, and
   `POST /api/runs/{id}/resume` runs only the unfinished scenarios. Rows written as `error` by older versions are
   read as `interrupted`.
-- `summary` (when finished): `{status, scenarios: {total, passed, failed}, issues: {total, by_severity, by_kind},
-  pages, duration_ms, ai: {calls, cached, cost_usd, tokens_in, tokens_out}}`.
+- `summary` (when finished): `{status, verdicts: {scenarios, audit, roles, blocking}, scenarios: {total, passed,
+  failed}, issues: {total, by_severity, by_kind}, pages, duration_ms, ai: {calls, cached, cost_usd, tokens_in,
+  tokens_out}, writes: {total, grouped, items}, build?, identities?, roles_failed?, not_reached?}`.
+  `writes` lists every POST/PUT/PATCH/DELETE the run sent to the app (method, path, status, scenario, role, the
+  action that sent it). `build` is the build under test (`{label, source, commit?, version?, assets?,
+  same_as_previous}`). `identities[role]` says who was found signed in (`confirmed | unconfirmed | mismatch`). A run
+  is `failed` when a role could not sign in as itself or no scenario ran at all; `not_reached` lists the steps per
+  scenario that never ran (their status is `not_reached`).
 - `options.scenarios`: names of the scenarios in the run.
 - `GET /api/runs/{id}` adds `results`, `issues`, `questions` (pending), `permissions` (pending), `project: {id, name, base_url}`,
   `progress: {percent, phase, scenario, scenario_index, scenario_total, step_index, step_total, elapsed_s, eta_s}`.
 - `GET /api/runs` rows add `project_name`.
 
 **Result** `{id, run_id, scenario_id, name, source, status, duration_ms, steps, error}`;
-`steps[]`: `{index, label, status, duration_ms, error, note, screenshot?}`, status `passed | healed | failed | skipped`.
+`steps[]`: `{index, label, status, duration_ms, error, note, screenshot?}`, status `passed | healed | failed | skipped |
+not_reached` (after a failed step, or every step of a scenario whose role could not sign in).
 
 **Issue** `{id, run_id, project_id, scenario, severity, kind, title, description, url, screenshot, details,
-fingerprint, rule, stable, status, created_at}`. `rule` groups issues of the same kind (one report
+fingerprint, rule, stable, ref, status, created_at}`. `ref` is the reference the reports show (`#ref`), stable
+across runs. `rule` groups issues of the same kind (one report
 line per rule); `stable` is the key the baseline compares across runs. `details.roles` lists the roles
 that found it.
 - `severity`: `critical | high | medium | low | info`.
@@ -51,6 +59,13 @@ that found it.
 - `details.viewport` is always present; `details.occurrences` counts repeats. Visual issues have
   `details.baseline`, `details.current`, `details.diff` (artifact paths) and `details.ratio`.
 - `status`: `open | ignored | fixed`.
+
+**RunIssue** (`GET /api/runs/{id}/issues`, also `list_issues(run_id, format='json')`): `{id, row_id, severity,
+rule, kind, title, url, selector, selectors, role, roles, origin, status, scenario, evidence}`. `id` is `#ref`
+(stable across runs; `get_issue` takes it), `row_id` the database row; `selector` is the first affected element
+(`selectors` all of them); `role` the first role that found it (`""` signed out); `evidence` holds `description`,
+`screenshot` (an `/artifacts/...` URL) and the detail keys that prove the finding (`html`, `resource`, `status`,
+`payload`, `covered_by`...). Sorted worst first.
 
 **Permission** `{id, project_id, run_id, kind, detail, status, remember, created_at}`;
 `kind`: `run_command | submit_forms`; `status`: `pending | allowed | denied`. The list adds `project_name`.
@@ -97,6 +112,7 @@ that found it.
 | POST | `/api/runs/{id}/hide-bar` | `{by?}` | `{ok}`: the person hid the test bar; turns `show_bar` off and is reported to the agent |
 | DELETE | `/api/runs/{id}` | | `{ok}` |
 | GET | `/api/runs/{id}/report.html` \| `.xml` \| `.json` | | file |
+| GET | `/api/runs/{id}/issues` | `?min_severity=&role=&origin=` | `{run_id, status, count, issues: [RunIssue]}` (404 for an unknown run) |
 | POST | `/api/runs/{id}/baseline` | `{issue_ids?}` | `{accepted}` (later runs report only new issues) |
 | POST | `/api/runs/{id}/setup` | `{start_app?, submit_forms?, signin?}` | answers the run's `run_setup` permission |
 | GET | `/api/issues?project_id=&run_id=&severity=&kind=&status=` | | Issue[] (without `run_id`: each project's latest finished run) |

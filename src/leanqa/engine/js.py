@@ -13,6 +13,47 @@ HELPERS = r"""
     const s = getComputedStyle(el);
     return s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.01;
   };
+  // Hidden by a parent: inert, hidden from assistive technology, a closed dialog or details, or a parent that is
+  // not displayed, invisible or faded out.
+  q.hiddenTree = (el) => {
+    if (!el || !el.closest) return true;
+    if (el.closest('[inert], [aria-hidden=true], [hidden], dialog:not([open]), details:not([open]) > :not(summary)')) return true;
+    for (let node = el.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) < 0.05) return true;
+    }
+    return false;
+  };
+  // Cut out of view by a parent that hides its overflow (a collapsed sidebar, a width-0 panel).
+  q.clipped = (el) => {
+    if (!el || !el.getBoundingClientRect) return true;
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;  // no box of its own: nothing for a parent to cut off
+    let left = r.left, top = r.top, right = r.right, bottom = r.bottom;
+    for (let node = el.parentElement; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (s.overflowX === 'visible' && s.overflowY === 'visible' && s.clipPath === 'none') continue;
+      const b = node.getBoundingClientRect();
+      if (s.overflowX !== 'visible' || s.clipPath !== 'none') { left = Math.max(left, b.left); right = Math.min(right, b.right); }
+      if (s.overflowY !== 'visible' || s.clipPath !== 'none') { top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); }
+      if (right - left < 1 || bottom - top < 1) return true;
+    }
+    return false;
+  };
+  // Visually hidden on purpose, for screen readers only (a "Skip to content" link): a box of a pixel or two, or
+  // a clip that leaves nothing.
+  q.srOnly = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const s = getComputedStyle(el);
+    if (s.position !== 'absolute' && s.position !== 'fixed') return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 2 || r.height <= 2) return true;
+    const clip = (s.clip || '').replace(/\s+/g, '');
+    if (/^rect\(0(px)?,0(px)?,0(px)?,0(px)?\)$/.test(clip) || /^rect\(1px,1px,1px,1px\)$/.test(clip)) return true;
+    return /inset\(50%\)|inset\(100%\)|circle\(0/.test(s.clipPath || '');
+  };
+  // Really on screen for a sighted user.
+  q.rendered = (el) => q.visible(el) && !q.hiddenTree(el) && !q.clipped(el) && !q.srOnly(el);
   q.path = (el) => {
     if (!el || el.nodeType !== 1) return '';
     if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) return '#' + CSS.escape(el.id);
@@ -54,7 +95,8 @@ HEAL_CANDIDATES = r"""
     h1: 'heading', h2: 'heading', h3: 'heading', img: 'img', label: 'label' };
   const inputRole = { checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', range: 'slider',
     search: 'searchbox' };
-  const sel = 'a,button,input,select,textarea,summary,label,[role],[onclick],[data-testid],[data-test],h1,h2,h3,img[alt]';
+  const sel = 'a,button,input,select,textarea,summary,label,[role],[onclick],[data-testid],[data-test],[data-cy],[data-qa],[data-test-id],h1,h2,h3,img[alt]';
+  const testAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa', 'data-test-id'];
   const out = [];
   let i = 0;
   for (const el of document.querySelectorAll(sel)) {
@@ -74,7 +116,8 @@ HEAL_CANDIDATES = r"""
       placeholder: el.getAttribute('placeholder') || '',
       name: el.getAttribute('name') || '',
       dom_id: el.id || '',
-      testid: el.getAttribute('data-testid') || el.getAttribute('data-test') || '',
+      testid: (testAttrs.map(a => el.getAttribute(a)).find(Boolean)) || '',
+      testid_attr: testAttrs.find(a => el.getAttribute(a)) || '',
       title: el.getAttribute('title') || '',
       alt: el.getAttribute('alt') || '',
     });
@@ -153,12 +196,17 @@ IMAGES = r"""
   const q = window.__leanqa;
   const out = [];
   for (const img of document.images) {
+    // An empty src attribute resolves to the page's own address: nothing was asked for, so nothing is broken.
+    const attr = (img.getAttribute('src') || '').trim();
+    const srcset = (img.getAttribute('srcset') || '').trim();
+    if (!attr && !srcset) continue;
     const src = img.currentSrc || img.src || '';
     if (!src) continue;
     const r = img.getBoundingClientRect();
     const shown = q.visible(img);
     const item = { src, selector: q.path(img), alt: img.getAttribute('alt'), w: Math.round(r.width), h: Math.round(r.height),
       nw: img.naturalWidth, nh: img.naturalHeight, complete: img.complete, visible: shown,
+      hidden: q.hiddenTree(img) || (getComputedStyle(img).display === 'none') || q.clipped(img),
       fit: getComputedStyle(img).objectFit, svg: /\.svg(\?|$)/i.test(src) || src.startsWith('data:image/svg') };
     out.push(item);
     if (out.length >= 150) break;
@@ -290,9 +338,9 @@ FORMS = r"""
   const scope = opts.root ? document.querySelector(opts.root) : document;
   if (!scope) return [];
   const body = document.body;
-  const danger = /delete|remove|destroy|pay\b|purchase|checkout|place order|unsubscribe|deactivate|cancel account|send (code|sms|otp)|get code|resend|حذف|پرداخت|دریافت کد|ارسال کد|ارسال مجدد|supprimer|eliminar|löschen/i;
-  const submitWord = /submit|send|save|ok\b|apply|add|create|update|confirm|continue|next|search|register|sign ?up|ثبت|ذخیره|ارسال|تایید|تأیید|اعمال|افزودن|ایجاد|ادامه|بعدی|جستجو|ویرایش/i;
-  const skipWord = /cancel|close|back|dismiss|reset|clear|انصراف|بستن|بازگشت|لغو|پاک/i;
+  const danger = /delete|remove|destroy|pay\b|purchase|checkout|place order|unsubscribe|deactivate|cancel account|send (code|sms|otp)|get code|resend|supprimer|eliminar|löschen/i;
+  const submitWord = /submit|send|save|ok\b|apply|add|create|update|confirm|continue|next|search|register|sign ?up/i;
+  const skipWord = /cancel|close|back|dismiss|reset|clear/i;
   const field = (el) => {
     const tag = el.tagName.toLowerCase();
     if (!['input', 'textarea', 'select'].includes(tag)) return null;
@@ -364,7 +412,8 @@ FORMS = r"""
       fields, submit: submit ? q.path(submit) : '', submit_text: submitText,
       search: box.getAttribute('role') === 'search' || fields.every((f) => f.type === 'search'),
       danger: danger.test(submitText) || danger.test(isForm ? (box.getAttribute('action') || '') : ''),
-      novalidate: isForm ? box.noValidate : true });
+      novalidate: isForm ? box.noValidate : true,
+      heading: ((box.querySelector('legend, h1, h2, h3') || (box.closest('section, article, [role=dialog], main') || document.body).querySelector('h1, h2, h3, legend') || {}).textContent || '').trim().slice(0, 80) });
   }
   return out;
 }
@@ -376,10 +425,10 @@ LOGIN_PROBE = r"""
   const q = window.__leanqa;
   const words = (el) => [el.getAttribute('name'), el.id, el.getAttribute('placeholder'), el.getAttribute('aria-label'),
     el.getAttribute('autocomplete'), el.labels && el.labels.length ? q.text(el.labels[0], 60) : ''].join(' ').toLowerCase();
-  const otpWord = /otp|one[-_ ]?time|verif|\bcode\b|\bpin\b|token|کد ?(تایید|تأیید|فعال ?سازی|ورود|یک ?بار|ارسال ?شده|پیامک)|رمز ?(یک ?بار|پویا)/i;
+  const otpWord = /otp|one[-_ ]?time|verif|\bcode\b|\bpin\b|token/i;
   // Codes that are data, not a sign-in step: a postal code, a national id, a discount.
-  const notOtp = /postal|zip|post ?code|country|area|national|discount|کد ?پستی|کد ?ملی|کد ?تخفیف|کد ?کشور|پیش ?شماره/i;
-  const extraWord = /invit|referr|promo|coupon|voucher|دعوت|معرف|تخفیف/i;
+  const notOtp = /postal|zip|post ?code|country|area|national|discount/i;
+  const extraWord = /invit|referr|promo|coupon|voucher/i;
   // Inputs are often transparent overlays on top of custom boxes (one-time codes): opacity does not hide them.
   const shown = (el) => {
     const r = el.getBoundingClientRect();
@@ -387,7 +436,7 @@ LOGIN_PROBE = r"""
     const s = getComputedStyle(el);
     return s.visibility !== 'hidden' && s.display !== 'none';
   };
-  const idWord = /user|e-?mail|login|phone|mobile|\btel\b|cell|msisdn|account|شماره|موبایل|تلفن|همراه|ایمیل|نام کاربری|کاربر/i;
+  const idWord = /user|e-?mail|login|phone|mobile|\btel\b|cell|msisdn|account/i;
   const fields = [];
   let other = 0;
   for (const el of document.querySelectorAll('input, textarea')) {
@@ -401,11 +450,11 @@ LOGIN_PROBE = r"""
     if (type === 'password' && !/new-password/.test(auto)) kind = 'password';
     else if (extraWord.test(hint)) kind = 'extra';
     else if (auto === 'one-time-code' || (max > 0 && max <= 1 && /numeric|tel|number|text/.test((el.getAttribute('inputmode') || type))) || (otpWord.test(hint) && !idWord.test(hint) && !notOtp.test(hint))
-        || (/کد|رمز|code/i.test(hint) && !notOtp.test(hint) && !idWord.test(hint) && max >= 4 && max <= 8
+        || (/code/i.test(hint) && !notOtp.test(hint) && !idWord.test(hint) && max >= 4 && max <= 8
             && /numeric|tel|number/.test(el.getAttribute('inputmode') || type))) kind = 'otp';
     else if (['email', 'tel'].includes(type) || /username|email|tel/.test(auto) || idWord.test(hint)) kind = 'identifier';
     else if (type === 'search' || el.tagName === 'TEXTAREA') { other++; continue; }
-    else if (/name|first|last|address|city|زبان|نام خانوادگی/.test(hint)) { other++; continue; }
+    else if (/name|first|last|address|city/.test(hint)) { other++; continue; }
     if (!kind) { other++; continue; }
     if (type === 'password' && /new-password/.test(auto)) { other++; continue; }
     const r = el.getBoundingClientRect();
@@ -416,8 +465,8 @@ LOGIN_PROBE = r"""
   if (pwd > 1) {  // a sign-up form asks for the password twice: not a sign-in
     return { fields: [], other: other + fields.length, submit: null, heading: '', error: '', signup: true };
   }
-  const submitWord = /log ?in|sign ?in|continue|next|submit|send|verify|confirm|get code|enter|ورود|ادامه|ارسال|تایید|تأیید|بعدی|دریافت کد|وارد/i;
-  const skipWord = /google|apple|facebook|github|microsoft|twitter|forgot|فراموش|register|sign ?up|ثبت ?نام|create account|resend|send again|again|back|cancel|change|مجدد|دوباره|بازگشت|ویرایش|تغییر|انصراف/i;
+  const submitWord = /log ?in|sign ?in|continue|next|submit|send|verify|confirm|get code|enter/i;
+  const skipWord = /google|apple|facebook|github|microsoft|twitter|forgot|register|sign ?up|create account|resend|send again|again|back|cancel|change/i;
   let submit = null;
   const scope = fields.length ? (document.querySelector(fields[0].selector) || {}).closest?.('form, [role=dialog], main, section, div') : null;
   const buttons = Array.from(document.querySelectorAll('button, input[type=submit], input[type=button], [role=button], a[role=button]'))
@@ -587,7 +636,7 @@ ACTIONS = r"""
     }
     return false;
   };
-  const danger = /delete|remove|destroy|erase|\bpay\b|payment|purchase|\bbuy\b|checkout|place order|order now|unsubscribe|subscribe|install|log ?out|sign ?out|deactivate|cancel (account|subscription|order)|send (code|sms|otp)|resend|get code|حذف|پاک ?کردن|پرداخت|خرید|نصب|عضویت|خروج|لغو اشتراک|ارسال (مجدد|کد)|دریافت کد|غیر ?فعال ?سازی|supprimer|eliminar|löschen/i;
+  const danger = /delete|remove|destroy|erase|\bpay\b|payment|purchase|\bbuy\b|checkout|place order|order now|unsubscribe|subscribe|install|log ?out|sign ?out|deactivate|cancel (account|subscription|order)|send (code|sms|otp)|resend|get code|supprimer|eliminar|löschen/i;
   const SEL = 'button, input[type=button], [role=button], [role=tab], [role=menuitem], [role=menuitemradio], ' +
     '[role=menuitemcheckbox], [role=switch], [role=option], [role=treeitem], [role=link], summary, a:not([href]), ' +
     'a[href^="#"], a[href^="javascript:" i], [onclick], [aria-haspopup]:not([aria-haspopup=false]), [aria-expanded], ' +
@@ -653,6 +702,8 @@ ACTIONS = r"""
     for (const t of taken) if (t.contains(el) || el.contains(t)) return;
     if (el.closest('[data-leanqa-hud]') || el.disabled || el.getAttribute('aria-disabled') === 'true') return;
     if (!q.visible(el) || unreachable(el)) return;
+    // For screen readers only (a skip link) or cut out of view by its panel: nobody can click it now.
+    if (q.srOnly(el) || q.clipped(el)) return;
     const tag = el.tagName.toLowerCase();
     const form = el.closest('form');
     const submit = !!form && (el.type === 'submit' || (tag === 'button' && !el.getAttribute('type')));
@@ -701,19 +752,79 @@ ACTIONS = r"""
 }
 """
 
+# A loading screen that is on screen right now ("" when none): something busy (aria-busy, a progress bar) or a
+# large box with no controls whose words say it is loading. Its text, so a wait can say what it waited for.
+LOADING = r"""
+() => {
+  const q = window.__leanqa;
+  const words = /\b(loading|please wait|one moment|preparing|signing you in|redirecting)\b|…\s*$|\.\.\.\s*$/i;
+  const big = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height >= innerWidth * innerHeight * 0.25; };
+  for (const el of document.querySelectorAll('[aria-busy=true], [role=progressbar], [role=status], [class*=loading i], [class*=loader i], [class*=spinner i], [class*=splash i], [id*=loading i], [id*=loader i], [role=dialog], [aria-modal=true], body *')) {
+    if (el.closest('[data-leanqa-hud]') || !q.visible(el) || q.hiddenTree(el)) continue;
+    const text = q.text(el, 120);
+    const controls = el.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea').length;
+    if (controls) continue;
+    if (el.getAttribute('aria-busy') === 'true' && big(el)) return text || 'busy';
+    if (el.getAttribute('role') === 'progressbar' && (big(el.parentElement || el) || words.test(text))) return text || 'progress bar';
+    if (text && text.length <= 80 && words.test(text) && (big(el) || getComputedStyle(el).position === 'fixed')) return text;
+  }
+  return '';
+}
+"""
+
+# The title of a modal dialog that is open over the page ("" when none): an aria-modal box, a <dialog> opened with
+# showModal(), or a role=dialog box with a backdrop that covers most of the screen.
+OPEN_MODAL = r"""
+() => {
+  const q = window.__leanqa;
+  for (const d of document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')) {
+    if (!q.visible(d) || q.hiddenTree(d)) continue;
+    let modal = d.getAttribute('aria-modal') === 'true';
+    try { modal = modal || d.matches(':modal'); } catch (e) {}
+    if (!modal) {  // a role=dialog box over a full-screen backdrop
+      const corner = document.elementFromPoint(4, 4);
+      const box = corner && corner.getBoundingClientRect();
+      modal = !!corner && !d.contains(corner) && getComputedStyle(corner).position === 'fixed'
+        && box.width >= innerWidth * 0.9 && box.height >= innerHeight * 0.9;
+    }
+    if (!modal) continue;
+    const by = d.getAttribute('aria-labelledby');
+    const named = by && document.getElementById(by);
+    return ((named && q.text(named, 80)) || d.getAttribute('aria-label') || (d.querySelector('h1, h2, h3') || {}).textContent
+      || q.text(d, 60) || 'dialog').trim().slice(0, 80);
+  }
+  return '';
+}
+"""
+
 # What lies on top of a control at its centre, when Playwright says something intercepts its clicks.
 COVERER = r"""
 (sel) => {
   const el = document.querySelector(sel);
   if (!el) return null;
+  const q = window.__leanqa;
+  // Not meant to be seen: for screen readers only, inert or cut off by its panel. Nothing "covers" it.
+  const hidden = !!(q && (q.srOnly(el) || q.clipped(el) || q.hiddenTree(el)));
   const r = el.getBoundingClientRect();
   const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-  if (!top) return { offscreen: true };
+  if (!top) return { offscreen: true, hidden };
   const box = top.getBoundingClientRect();
   const cls = typeof top.className === 'string' ? top.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
+  // A dialog that is open on purpose and lies over the page: the page behind it is not reachable, by design.
+  let modal = '';
+  for (const d of document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')) {
+    if (!q || !q.visible(d) || d.contains(el)) continue;
+    const backdrop = d.parentElement && d.parentElement !== document.body ? d.parentElement : d;
+    if (d.contains(top) || backdrop.contains(top) || d.matches('dialog[open]:modal') || d.getAttribute('aria-modal') === 'true') {
+      const named = d.getAttribute('aria-labelledby') && document.getElementById(d.getAttribute('aria-labelledby'));
+      modal = ((named && q.text(named, 80)) || d.getAttribute('aria-label') || (d.querySelector('h1, h2, h3') || {}).textContent
+        || q.text(d, 60) || 'dialog').trim().slice(0, 80);
+      break;
+    }
+  }
   return { tag: top.tagName.toLowerCase(), id: top.id || '', cls, w: Math.round(box.width), h: Math.round(box.height),
            hud: !!top.closest('[data-leanqa-hud], leanqa-hud') || top.tagName.toLowerCase() === 'leanqa-hud',
-           inside: el.contains(top) || top.contains(el) };
+           inside: el.contains(top) || top.contains(el), hidden, modal };
 }
 """
 
@@ -818,32 +929,62 @@ CURRENT_ITEM = r"""
 }
 """
 
-# Buttons and links that are clearly for developers: "[DEV] ...", "debug", "skip login", "بدون لاگین"...
+# Buttons and links that are clearly for developers ("[DEV] ...", "debug", "skip login", "without login"), and
+# developer widgets a framework leaves in the page when debug mode is on (Laravel Debugbar, Symfony's toolbar and
+# dumps, Xdebug output, Telescope or Clockwork links, an Ignition or Whoops error page). Words that only start like a
+# developer tag ("Dev's Special", "QA Burger", dev.user@example.com) are content, not controls.
 DEBUG_CONTROLS = r"""
 () => {
   const q = window.__leanqa;
-  const words = /^\s*\[(dev|debug|test|qa)\]|^\s*(qa|dev|debug)\b|\b(debug|dev only|test only|bypass|skip (login|sign[- ]?in|auth))\b|without (login|sign[- ]?in)|(بدون|بی) ?(لاگین|ورود)|حالت توسعه|دیباگ/i;
+  const words = /^\s*\[(dev|debug|test|qa)\]|^\s*(qa|dev|debug)\s*(mode|panel|tools?|only|menu|login|bypass)\b|\b(debug mode|debug panel|dev only|test only|bypass (login|auth|sign[- ]?in|payment|checks?)|skip (login|sign[- ]?in|auth))\b|without (login|sign[- ]?in)/i;
   const out = [];
   const seen = new Set();
   // Text that comes from data (a visitor called "QA Free Test" in a list of conversations) is not a control's name.
   const dataRow = (el) => el.closest('td, th, tr, tbody, [role=row], [role=gridcell], [role=cell], [role=listitem], [role=option], [role=treeitem]')
     || (el.closest('li') && el.closest('li').parentElement && el.closest('li').parentElement.children.length > 3
         && !el.closest('nav, header, [role=menu], [role=menubar], [role=toolbar]'));
-  for (const el of document.querySelectorAll('button, a[href], [role=button]')) {
-    if (!q.visible(el) || el.closest('[data-leanqa-hud]') || dataRow(el)) continue;
-    const text = (q.text(el, 80) || el.getAttribute('aria-label') || '').trim();
-    const match = text && text.match(words);
-    if (!match || seen.has(text)) continue;
-    seen.add(text);
-    // Where it is, so it can be judged without the screenshot: the element, its id/classes/link, its section.
+  // One of three or more look-alike items (menu cards, product tiles): its text is data.
+  const shape = (n) => n.tagName + '.' + (typeof n.className === 'string' ? n.className.trim().split(/\s+/).sort().join('.') : '');
+  const repeated = (el) => {
+    for (let node = el, i = 0; node && node.parentElement && i < 4; node = node.parentElement, i++) {
+      const same = Array.from(node.parentElement.children).filter((c) => shape(c) === shape(node));
+      if (same.length >= 3) return true;
+    }
+    return false;
+  };
+  const describe = (el, text, match, kind) => {
     const tag = el.tagName.toLowerCase();
     const id = el.id ? '#' + el.id : '';
-    const cls = (el.getAttribute('class') || '').trim().split(/\s+/).filter(Boolean).slice(0, 3).map((c) => '.' + c).join('');
+    const cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\s+/).filter(Boolean).slice(0, 3).map((c) => '.' + c).join('');
     const href = tag === 'a' ? el.getAttribute('href') || '' : '';
     const section = el.closest('section, form, nav, header, footer, [role=dialog], [id]');
     const heading = section && section !== el ? (section.querySelector('h1, h2, h3, legend')?.textContent || '').trim().slice(0, 60) : '';
-    out.push({ text, match: match[0].trim(), element: `<${tag}${id}${cls}>`, href, section: heading,
-               selector: q.path ? q.path(el) : '' });
+    return { text, match, element: `<${tag}${id}${cls}>`, href, section: heading, kind, selector: q.path ? q.path(el) : '' };
+  };
+  for (const el of document.querySelectorAll('button, a[href], [role=button]')) {
+    if (!q.visible(el) || el.closest('[data-leanqa-hud]') || dataRow(el) || repeated(el)) continue;
+    const text = (q.text(el, 80) || el.getAttribute('aria-label') || '').trim();
+    if (!text || text.includes('@')) continue;  // an email address is someone's account, not a developer control
+    const match = text.match(words);
+    if (!match || seen.has(text)) continue;
+    seen.add(text);
+    out.push(describe(el, text, match[0].trim(), 'control'));
+  }
+  const widgets = [
+    ['.phpdebugbar, [class^="phpdebugbar"]', 'Laravel Debugbar'],
+    ['.sf-toolbar, .sf-toolbarreset, [id^="sfwdt"]', 'Symfony web debug toolbar'],
+    ['pre.sf-dump', 'a dump() output'],
+    ['.xdebug-var-dump, .xdebug-error', 'Xdebug output'],
+    ['a[href*="/telescope"]', 'a link to Laravel Telescope'],
+    ['a[href*="/clockwork"]', 'a link to Clockwork'],
+    ['.Whoops, #whoops-container, .whoops-container', 'a Whoops error page'],
+  ];
+  for (const [selector, name] of widgets) {
+    const el = document.querySelector(selector);
+    if (el && !el.closest('[data-leanqa-hud]') && !seen.has(name)) { seen.add(name); out.push(describe(el, name, name, 'widget')); }
+  }
+  if (/\bIgnition\b|^Whoops!/i.test(document.title) || document.querySelector('script[src*="ignition" i], [class*="ignition" i]')) {
+    out.push(describe(document.body, 'an Ignition error page (APP_DEBUG is on)', 'Ignition', 'widget'));
   }
   return out.slice(0, 10);
 }
@@ -864,12 +1005,12 @@ IN_VIEW = r"""
 }
 """
 
-# A box's clock: time readouts (0:12, ۰:۱۲) and progress values, to see whether something is playing.
+# A box's clock: time readouts (0:12) and progress values, to see whether something is playing.
 BOX_CLOCK = r"""
 (root) => {
   const box = root ? document.querySelector(root) : document.body;
   if (!box) return null;
-  const digits = (s) => s.replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+  const digits = (s) => s.replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x660));  // Arabic-Indic digits
   const times = (digits(box.innerText || '').match(/\b\d{1,2}:\d{2}\b/g) || []).join(' ');
   const bars = Array.from(box.querySelectorAll('[role=progressbar], progress, [aria-valuenow]'))
     .map((b) => b.getAttribute('aria-valuenow') || b.value || '').join(' ');
@@ -888,7 +1029,7 @@ DIALOG_CHECK = r"""
   const box = el.closest('[role=dialog], [role=alertdialog], dialog, [aria-modal=true]') || el;
   const byId = (ids) => (ids || '').split(/\s+/).map((id) => document.getElementById(id)).filter(Boolean).map((x) => q.text(x, 60)).join(' ');
   const name = (box.getAttribute('aria-label') || byId(box.getAttribute('aria-labelledby')) || '').trim();
-  const closeWord = /close|dismiss|cancel|بستن|انصراف|×|✕|✖/i;
+  const closeWord = /close|dismiss|cancel|×|✕|✖/i;
   const closer = Array.from(box.querySelectorAll('button, [role=button], a')).some((b) =>
     q.visible(b) && (closeWord.test(q.text(b, 20)) || closeWord.test(b.getAttribute('aria-label') || '') || /close/i.test(typeof b.className === 'string' ? b.className : '')
                      || (!(b.innerText || '').trim() && !!b.querySelector('svg[class*="lucide-x" i], svg[class*="close" i], svg[class*="times" i], svg[class*="xmark" i], [class*="icon-x" i]'))));
@@ -936,7 +1077,7 @@ FIELD_FEEDBACK = r"""
 SUCCESS_TEXT = r"""
 () => {
   const q = window.__leanqa;
-  const words = /success|saved|thank|sent|created|updated|done|موفق|ثبت شد|ذخیره شد|ارسال شد|انجام شد|با تشکر/i;
+  const words = /success|saved|thank|sent|created|updated|done/i;
   for (const el of document.querySelectorAll('[role=status], [role=alert], [aria-live], .toast, .alert, .snackbar, [class*="success" i], [class*="toast" i], [class*="notif" i]')) {
     if (q.visible(el) && words.test(q.text(el, 200))) return q.text(el, 120);
   }
@@ -957,9 +1098,15 @@ GATES = r"""
   const out = [];
   let n = 0;
   for (const b of box.querySelectorAll('button, [role=button], input[type=submit], input[type=button]')) {
-    if (!q.visible(b) || b.closest('[data-leanqa-hud]')) continue;
+    // Inert, hidden from assistive technology, cut off by a collapsed panel or for screen readers only: not
+    // a button anyone is waiting on.
+    if (!q.rendered(b) || b.closest('[data-leanqa-hud]')) continue;
     const s = getComputedStyle(b);
-    const off = b.disabled || b.getAttribute('aria-disabled') === 'true' || s.cursor === 'not-allowed' || s.pointerEvents === 'none';
+    // pointer-events / cursor are inherited: only a value set on the button itself says the button is off.
+    const parentStyle = b.parentElement ? getComputedStyle(b.parentElement) : null;
+    const ownPointer = s.pointerEvents === 'none' && !(parentStyle && parentStyle.pointerEvents === 'none');
+    const ownCursor = s.cursor === 'not-allowed' && !(parentStyle && parentStyle.cursor === 'not-allowed');
+    const off = b.disabled || b.getAttribute('aria-disabled') === 'true' || ownCursor || ownPointer;
     if (!off) continue;
     const r = b.getBoundingClientRect();
     const label = (q.text(b, 80) || b.value || b.getAttribute('aria-label') || '').trim();
@@ -991,7 +1138,7 @@ GATE_REASON = r"""
   const clean = (t) => (t || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   const label = clean(b.innerText || b.value || b.getAttribute('aria-label'));
   const state = /\b(current|your|active|selected|installed|subscribed|owned)\b.{0,20}\b(plan|version|tier|package|subscription)?|nothing to (save|update)|no changes|up to date|already/i;
-  const out = { reason: '', save: /\b(save|update|apply|publish|submit|store|confirm)\b|ذخیره|ثبت|اعمال/i.test(label),
+  const out = { reason: '', save: /\b(save|update|apply|publish|submit|store|confirm)\b/i.test(label),
                 form: !!b.closest('form') };
   const own = [b.getAttribute('title'), b.getAttribute('data-tooltip'), b.getAttribute('data-tip'),
                b.getAttribute('data-title'), b.getAttribute('aria-description')];
@@ -1053,8 +1200,8 @@ UNLOCK_SCAN = r"""
   if (!box) return [];
   const gate = opts.gate ? document.querySelector(opts.gate) : null;
   for (const old of document.querySelectorAll('[data-leanqa-u]')) old.removeAttribute('data-leanqa-u');
-  const closeWord = /^(×|✕|✖|x)$|close|dismiss|cancel|back|بستن|انصراف|بازگشت|لغو|برگشت/i;
-  const danger = /delete|remove|destroy|\bpay\b|purchase|\bbuy\b|log ?out|sign ?out|unsubscribe|حذف|پرداخت|خرید|خروج|لغو اشتراک/i;
+  const closeWord = /^(×|✕|✖|x)$|close|dismiss|cancel|back/i;
+  const danger = /delete|remove|destroy|\bpay\b|purchase|\bbuy\b|log ?out|sign ?out|unsubscribe/i;
   const out = [];
   let n = 0;
   const seen = new Set();
@@ -1164,7 +1311,7 @@ PRIMARY = r"""
   const box = root ? document.querySelector(root) : null;
   if (!box) return null;
   for (const old of document.querySelectorAll('[data-leanqa-gate]')) old.removeAttribute('data-leanqa-gate');
-  const closeWord = /^(×|✕|✖|x)$|close|dismiss|cancel|back|later|بستن|انصراف|بازگشت|لغو|برگشت|بعدا/i;
+  const closeWord = /^(×|✕|✖|x)$|close|dismiss|cancel|back|later/i;
   const width = box.getBoundingClientRect().width || innerWidth;
   const found = Array.from(box.querySelectorAll('button, [role=button], input[type=submit]')).filter((b) => {
     if (!q.visible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
@@ -1224,9 +1371,9 @@ SUGGESTIONS = r"""
   if (opts.stop && watch && watch.observer) watch.observer.disconnect();
   for (const old of document.querySelectorAll('[data-leanqa-s]')) old.removeAttribute('data-leanqa-s');
   for (const old of document.querySelectorAll('[data-leanqa-m]')) old.removeAttribute('data-leanqa-m');
-  const none = /no (results?|matches|options|data|items|suggestions)|nothing (was )?found|not found|no .{1,30} found|keine (ergebnisse|treffer)|aucun résultat|sin resultados|ningún|nessun|نتیجه‌?ای (یافت|پیدا) نشد|موردی (یافت|پیدا) نشد|یافت نشد|پیدا نشد|لا توجد|لا نتائج/i;
-  const loading = /loading|searching|please (enter|type)|enter \d+ or more|\d+ or more characters|type to search|start typing|cargando|buscando|chargement|recherche en cours|lädt|wird geladen|در حال (جستجو|بارگذاری|بارگزاری)|درحال|لطفا.{0,20}(وارد|تایپ)|حداقل|جاري/i;
-  const placeholder = /^\s*(--|—|\.\.\.|…|select\b|choose|pick one|please (select|choose)|none$|seleccion|wähle|choisir|انتخاب کنید|انتخاب|اختر)/i;
+  const none = /no (results?|matches|options|data|items|suggestions)|nothing (was )?found|not found|no .{1,30} found|keine (ergebnisse|treffer)|aucun résultat|sin resultados|ningún|nessun/i;
+  const loading = /loading|searching|please (enter|type)|enter \d+ or more|\d+ or more characters|type to search|start typing|cargando|buscando|chargement|recherche en cours|lädt|wird geladen/i;
+  const placeholder = /^\s*(--|—|\.\.\.|…|select\b|choose|pick one|please (select|choose)|none$|seleccion|wähle|choisir)/i;
   const cls = (n) => (n && typeof n.className === 'string') ? n.className : '';
   const off = (n) => n.getAttribute('aria-disabled') === 'true' || n.hasAttribute('disabled')
     || /(^|\s|-)(disabled|is-disabled|ui-state-disabled)(\s|$)/.test(cls(n)) || /results__group|__message|optgroup|dropdown-header/.test(cls(n))
@@ -1333,7 +1480,7 @@ FIELD_STATE = r"""
 # events the library listens to.
 SET_SELECT = r"""
 (s) => {
-  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir|انتخاب|اختر)/i;
+  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir)/i;
   const options = [...s.options];
   let i = options.findIndex((o) => !o.disabled && o.value !== '' && !placeholder.test(o.text));
   if (i < 0) i = options.findIndex((o) => !o.disabled && o.value !== '');
@@ -1350,7 +1497,7 @@ SET_SELECT = r"""
 # The real option a <select> holds now ('' when it shows its placeholder).
 SELECT_CHOICE = r"""
 (s) => {
-  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir|انتخاب|اختر)/i;
+  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir)/i;
   const o = s.options[s.selectedIndex];
   return o && o.value !== '' && !placeholder.test(o.text) ? o.text.trim().slice(0, 60) : '';
 }

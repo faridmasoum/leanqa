@@ -168,6 +168,12 @@ class RunContext:
     role_cookies: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # role -> its session cookies
     discovered_routes: list[str] = field(default_factory=list)  # pages found on the live site, not in the code
     api_access: dict[str, Any] = field(default_factory=dict)  # summary of the REST access matrix
+    # role -> who was found signed in: {"status": confirmed | unconfirmed | mismatch, "shown", "where", "problem"}
+    identities: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failed_roles: dict[str, str] = field(default_factory=dict)  # role -> why it could not sign in (or prove who)
+    # Every request that may have changed the app's data (POST/PUT/PATCH/DELETE to the app), in order.
+    writes: list[dict[str, Any]] = field(default_factory=list)
+    build: dict[str, Any] = field(default_factory=dict)  # the build of the app under test (engine.build)
     # url key -> check -> {"status": "done" | "skipped", "reason": ...}: what was checked on each page, and what
     # was not and why. Reported to the agent (get_coverage), so silence never reads as "fine".
     coverage: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
@@ -472,8 +478,11 @@ class RunContext:
 
     # --- notices: what LeanQA could not decide, said plainly ------------------
     def notice(self, code: str, title: str, detail: str = "", *, needs_model: str | None = None, url: str = "",
-               screenshot: str = "") -> dict[str, Any]:
-        """Tell the user about something LeanQA was unsure of or had to give up on. Once per ``code``."""
+               screenshot: str = "", level: str = "attention") -> dict[str, Any]:
+        """Tell the user about something LeanQA was unsure of or had to give up on. Once per ``code``.
+
+        ``level``: "attention" (the default: listed under "Needs your attention") or "info" (expected behaviour
+        worth knowing, listed apart as a note)."""
         known = self.notices.get(code)
         if known is not None:
             known["count"] += 1
@@ -482,6 +491,7 @@ class RunContext:
             return known
         item = {"code": code, "title": title[:200], "detail": detail[:2000], "needs_model": needs_model or "",
                 "url": url, "pages": [url] if url else [], "screenshot": screenshot, "count": 1,
+                "level": level if level in ("attention", "info") else "attention",
                 "scenario": self.scenario, "ts": time.time()}
         self.notices[code] = item
         self.event({"type": "notice", "notice": item})

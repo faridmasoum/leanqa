@@ -70,7 +70,7 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
             await signin(ctx, session)
         ctx.progress.set_phase("scenarios")
         current_role = ""
-        failed_roles: dict[str, str] = {}
+        failed_roles = ctx.failed_roles
         for index, (scenario_id, source, scenario) in enumerate(scenarios, 1):
             result: dict[str, Any] | None = None
             for attempt in range(2):  # a scenario cut short by closing the window runs again once
@@ -208,6 +208,8 @@ def _origin_of(url: str) -> str:
 async def sign_in_as(ctx: RunContext, session: BrowserSession, role: str) -> str:
     """Sign out completely, then sign in as a declared role. Returns why it failed ("" when signed in)."""
     spec = ctx.spec.signin.roles[role]
+    if ctx.signed_in and ctx.spec.signin.logout_url:
+        await _log_out(ctx, session)
     await session.forget_state(_origin_of(ctx.base_url))
     ctx.signed_in, ctx.role = False, role
     ctx.audited.clear()  # the same address shows other content to this role: audit it again
@@ -243,6 +245,20 @@ async def sign_in_as(ctx: RunContext, session: BrowserSession, role: str) -> str
         verify = ctx.resolve(spec.check_url) if spec.check_url else (start if redirected else "")
         ok = await auth.ensure_signed_in(page, ctx, session, screen, verify=verify)
         if ok:
+            from . import overlays
+
+            await overlays.wait_loading(page, ctx)  # a "Loading dashboard" screen after signing in
+            identity = await auth.verify_identity(page, ctx, role, spec)
+            ctx.identities[role] = identity
+            if identity["status"] == "mismatch":
+                ok = False
+                state.failed = f"the wrong account is signed in: {identity['problem']}"
+            elif identity["status"] == "confirmed":
+                ctx.log(f"signed in as {role}: {identity['shown']} confirmed by the {identity['where']}")
+            else:
+                ctx.log(f"signed in as {role}; who is signed in could not be confirmed (no current-user answer named "
+                        f"{identity['shown'] or 'the account'}; set signin.roles.{role}.identity_url)", "warning")
+        if ok:
             try:
                 await _read_admin_menu(ctx, page, role)
             except Exception as exc:
@@ -259,15 +275,55 @@ async def sign_in_as(ctx: RunContext, session: BrowserSession, role: str) -> str
     return ""
 
 
+async def _log_out(ctx: RunContext, session: BrowserSession) -> None:
+    """End the previous role's session in the app itself (signin.logout_url), not only in the browser."""
+    url = ctx.resolve(ctx.spec.signin.logout_url)
+    page = await session.acquire_page()
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=10000)
+        await page.evaluate("""async (url) => { try { await fetch(url, {method: 'POST', credentials: 'include',
+          headers: {'X-Requested-With': 'XMLHttpRequest', 'X-XSRF-TOKEN': decodeURIComponent(
+          (document.cookie.match(/XSRF-TOKEN=([^;]+)/) || [])[1] || '')}}); } catch (e) {} }""", url)
+        ctx.log(f"signed out at {url}")
+    except Exception as exc:
+        ctx.log(f"signing out at {url} did not work ({str(exc).splitlines()[0][:120]}); the browser state is "
+                "cleared anyway", "warning")
+    finally:
+        await session.release_page(page)
+
+
 def _role_failed(ctx: RunContext, role: str, problem: str) -> None:
     ctx.notice(f"role-failed|{role}", f"Could not sign in as “{role}”",
                f"{problem}. Pages only this role can open were not tested.")
 
 
+def _writes_summary(ctx: RunContext) -> dict[str, Any]:
+    """Every request that may have changed the app's data: the total, grouped by method and path, and the first
+    200 one by one (with the scenario, role and action that sent them)."""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for write in ctx.writes:
+        key = (write["method"], write["path"])
+        group = grouped.setdefault(key, {"method": write["method"], "path": write["path"], "count": 0,
+                                         "statuses": [], "signin": True})
+        group["count"] += 1
+        group["signin"] = group["signin"] and bool(write.get("signin"))  # only signing in sent it
+        if write.get("status") is not None and write["status"] not in group["statuses"]:
+            group["statuses"].append(write["status"])
+    return {"total": len(ctx.writes), "signin": sum(1 for w in ctx.writes if w.get("signin")), "grouped": sorted(grouped.values(), key=lambda g: -g["count"])[:100],
+            "items": [{k: v for k, v in w.items() if k != "url"} for w in ctx.writes[:200]]}
+
+
+def _not_reached(scenario: Scenario, done: int, why: str) -> list[dict[str, Any]]:
+    """The steps after the last one that ran: recorded, so a report shows what was never tested."""
+    return [{"index": number, "label": step.label(), "status": "not_reached", "duration_ms": 0, "error": "",
+             "note": why} for number, step in enumerate(scenario.steps, 1) if number > done]
+
+
 def _skipped(ctx: RunContext, scenario_id: str, source: str, scenario: Scenario, index: int, total: int,
              why: str) -> dict[str, Any]:
     result = {"id": new_id(), "run_id": ctx.run_id, "scenario_id": scenario_id, "name": scenario.name,
-              "source": source, "status": "skipped", "duration_ms": 0, "steps": [], "error": why}
+              "source": source, "status": "skipped", "duration_ms": 0, "steps": _not_reached(scenario, 0, why),
+              "error": why}
     ctx.db.insert("results", result)
     ctx.progress.scenario_started(index)
     ctx.progress.scenario_ended(index)
@@ -511,6 +567,19 @@ async def _report_pages_behind_signin(ctx: RunContext) -> None:
             continue
         listing = "\n".join(f"- {url}" for url in sorted(sources)[:40])
         state = ctx.auth
+        from .crawler import _owner_role
+
+        owner = _owner_role(ctx)
+        if ctx.signed_in and ctx.role and owner and ctx.role != owner:
+            # A role sent to sign in from pages it may not open: the app refuses it as it should. A note, not an
+            # issue (the role that owns these pages is tested on them separately).
+            ctx.notice(f"behind-signin|{key}|{ctx.role}",
+                       f"{len(sources)} pages sent the role “{ctx.role}” to {urlsplit(landing).path}",
+                       f"These pages are not open to “{ctx.role}”, as expected for a role that is not "
+                       f"“{owner}”; their content was not tested as “{ctx.role}”.\n\n{listing}",
+                       url=landing, level="info")
+            ctx.behind_signin += len(sources)
+            continue
         if ctx.signed_in:
             title = f"{len(sources)} pages still send to {urlsplit(landing).path} after signing in"
             advice = ("LeanQA signed in, but these pages still asked to sign in, so they were not tested. "
@@ -581,6 +650,7 @@ async def preflight(ctx: RunContext, session: BrowserSession) -> None:
         while blank and time.monotonic() < deadline:
             await page.wait_for_timeout(250)
             blank = await page.evaluate(BLANK_JS)
+        await _record_build(ctx, page)
     finally:
         page.remove_listener("requestfailed", on_failed)
         await session.release_page(page, blank=False)  # signing in checks this same page: no reload, no flash
@@ -608,6 +678,24 @@ async def preflight(ctx: RunContext, session: BrowserSession) -> None:
         ctx.log(f"pre-flight: {ctx.base_url} shows no content; findings on blank pages are skipped", "warning")
     elif failed:
         ctx.log("pre-flight: some scripts or styles failed to load: " + ", ".join(failed), "warning")
+
+
+async def _record_build(ctx: RunContext, page: Page) -> None:
+    """Note which build of the app this run tests, and whether the previous run tested the same one."""
+    from . import build as builds
+
+    try:
+        found = await builds.detect(ctx, page)
+    except Exception as exc:
+        ctx.log(f"the build under test could not be read: {str(exc).splitlines()[0][:160]}", "warning")
+        return
+    previous = ctx.db.one(
+        "SELECT build FROM runs WHERE project_id = ? AND id != ? AND build NOT IN ('', '{}') "
+        "ORDER BY created_at DESC LIMIT 1", [ctx.project["id"], ctx.run_id])
+    found["same_as_previous"] = builds.same_build(found, (previous or {}).get("build") or {})
+    ctx.build = found
+    ctx.db.update("runs", ctx.run_id, {"build": found})
+    ctx.log(f"build under test: {found['label']}")
 
 
 def _maybe_load(ctx: RunContext) -> dict[str, Any]:
@@ -657,12 +745,27 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
     failed_for_sure = sum(r["status"] == "failed" and r["source"] != "ai" for r in results)
     skipped = sum(r["status"] == "skipped" for r in results)
     blocking = by_severity.get("critical", 0) + by_severity.get("high", 0)
-    status = "cancelled" if cancelled else ("failed" if failed_for_sure or blocking else "passed")
+    # A role that could not sign in (or signed in as someone else) left its pages untested: the run cannot pass on
+    # the strength of what it skipped. Nor can a run in which no scenario ran at all.
+    roles_failed = dict(ctx.failed_roles)
+    nothing_ran = bool(results) and all(r["status"] == "skipped" for r in results)
+    status = "cancelled" if cancelled else (
+        "failed" if failed_for_sure or blocking or roles_failed or nothing_ran else "passed")
+    not_reached = {r["name"]: [s["label"] for s in r.get("steps") or [] if s.get("status") == "not_reached"]
+                   for r in results}
     return {
         "status": status,
-        # Two verdicts behind the one status: the scenarios' own checks, and what the audits found (critical/high).
-        "verdicts": {"scenarios": "failed" if failed_for_sure else "passed",
-                     "audit": "failed" if blocking else "passed", "blocking": blocking},
+        # The verdicts behind the one status: the scenarios' own checks, what the audits found (critical/high), and
+        # whether every declared role signed in as itself.
+        "verdicts": {"scenarios": "failed" if failed_for_sure or nothing_ran else "passed",
+                     "audit": "failed" if blocking else "passed", "blocking": blocking,
+                     **({"roles": "failed" if roles_failed else "passed"} if declared_roles(ctx) else {})},
+        **({"roles_failed": roles_failed} if roles_failed else {}),
+        "writes": _writes_summary(ctx),
+        **({"build": ctx.build} if ctx.build else {}),
+        **({"identities": ctx.identities} if ctx.identities else {}),
+        **({"not_reached": {k: v[:20] for k, v in not_reached.items() if v}}
+           if any(not_reached.values()) else {}),
         **({"stopped": ctx.stop_info} if cancelled and ctx.stop_info else {}),
         "scenarios": {"total": len(results), "passed": sum(r["status"] == "passed" for r in results),
                       "failed": failed - skipped, **({"skipped": skipped} if skipped else {})},
@@ -807,6 +910,9 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                     raise BrowserGone("the browser was closed during this scenario, so it could not finish") from exc
                 record["status"] = "failed"
                 record["error"] = _explain(exc)
+                log = getattr(exc, "call_log", "") or call_log(exc)
+                if log:
+                    record["call_log"] = log
                 cause = await _crash_cause(monitor, page_errors_from)
                 if cause and "the page crashed" not in record["error"]:
                     record["error"] += f"\nProbably because the page crashed: {cause}"
@@ -843,7 +949,8 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                     + ("\n\nThis scenario was written by a model. Check that the expectation itself is right "
                        "before treating this as a defect; edit or delete the scenario if it is not." if by_model else ""),
                     page=page, screenshot=shot,
-                    details={"step": number, "steps": [s.label() for s in scenario.steps], "source": source},
+                    details={"step": number, "steps": [s.label() for s in scenario.steps], "source": source,
+                             **({"call_log": record["call_log"]} if record.get("call_log") else {})},
                     fingerprint=f"assertion|{scenario.name}|{number}|{ctx.viewport}",
                 )
             steps.append(record)
@@ -896,6 +1003,8 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             parts = urlsplit(ctx.base_url)
             await session.reset_state(f"{parts.scheme}://{parts.netloc}")
 
+    steps += _not_reached(scenario, len(steps), "an earlier step failed" if status == "failed" else
+                          "the scenario was cancelled" if status == "cancelled" else "the scenario stopped")
     result = ctx.redact({
         "id": new_id(), "run_id": ctx.run_id, "scenario_id": scenario_id, "name": scenario.name, "source": source,
         "status": status, "duration_ms": int((time.time() - started) * 1000), "steps": steps, "error": error,
@@ -1050,11 +1159,14 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             except steps.StepError as exc:
                 raise StepFailed(str(exc)) from None
         case "click":
-            await _unblocked(page, ctx, lambda: human.click(page, locator, ctx, timeout=timeout))  # type: ignore[arg-type]
+            await _blocked_says_by_what(page, locator, lambda: _unblocked(
+                page, ctx, lambda: human.click(page, locator, ctx, timeout=timeout)))  # type: ignore[arg-type]
         case "dblclick":
-            await human.dblclick(page, locator, ctx, timeout=timeout)  # type: ignore[arg-type]
+            await _blocked_says_by_what(page, locator, lambda: human.dblclick(
+                page, locator, ctx, timeout=timeout))  # type: ignore[arg-type]
         case "hover":
-            await human.hover(page, locator, ctx, timeout=timeout)  # type: ignore[arg-type]
+            await _blocked_says_by_what(page, locator, lambda: human.hover(
+                page, locator, ctx, timeout=timeout))  # type: ignore[arg-type]
         case "fill":
             note = await _fill_step(page, ctx, locator, step, "" if value is None else str(value), timeout) or note
             try:
@@ -1068,7 +1180,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             except Exception:
                 await locator.select_option(value=str(value), timeout=timeout)  # type: ignore[union-attr]
         case "check":
-            await locator.check(timeout=timeout)  # type: ignore[union-attr]
+            await _blocked_says_by_what(page, locator, lambda: locator.check(timeout=timeout))  # type: ignore[union-attr]
         case "uncheck":
             await locator.uncheck(timeout=timeout)  # type: ignore[union-attr]
         case "upload":
@@ -1165,9 +1277,9 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             if actual != str(value):
                 raise StepFailed(f"expected the field to contain “{value}” but it contains “{actual}”")
         case "expect_count":
-            from .locator import build_locators
+            from .locator import build_locators, testid_attribute
             wanted = int(value)
-            candidates = build_locators(page, step.target)  # type: ignore[arg-type]
+            candidates = build_locators(page, step.target, testid_attribute(ctx))  # type: ignore[arg-type]
             async def count_ok() -> bool:
                 return any([await c.count() == wanted for c in candidates])
             if not await _wait_until(count_ok, timeout):
@@ -1331,6 +1443,64 @@ async def _fill_step(page: Page, ctx: RunContext, locator: Any, step: Step, text
 
     await _unblocked(page, ctx, act)
     return done[-1].describe() if done else ""
+
+
+class ActionBlocked(StepFailed):
+    """A click that timed out because something else lies over its target; the message names it."""
+
+    def __init__(self, message: str, call_log: str = "") -> None:
+        super().__init__(message)
+        self.call_log = call_log
+
+
+def call_log(exc: BaseException) -> str:
+    """Playwright's own account of what it tried (the "Call log" lines), kept whole for get_issue."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(exc))
+    _, found, rest = text.partition("Call log:")
+    return rest.strip()[:6000] if found else ""
+
+
+async def covered_by(page: Page, locator: Any) -> str:
+    """What lies over the centre of ``locator``'s element: "<div class=backdrop> (1280×720) of the open dialog
+    “Choose a company”". Empty when nothing else is there or it cannot be told."""
+    marker = '[data-leanqa-cover="1"]'
+    try:
+        await locator.first.evaluate("el => el.setAttribute('data-leanqa-cover', '1')", timeout=1000)
+        found = await page.evaluate(js.COVERER, marker)
+    except Exception:
+        return ""
+    finally:
+        try:
+            await page.evaluate("s => document.querySelectorAll(s).forEach(e => e.removeAttribute('data-leanqa-cover'))",
+                                marker)
+        except Exception:
+            pass
+    if not found or found.get("inside") or found.get("hud"):
+        return ""
+    if found.get("offscreen"):
+        return "its centre is outside the window, so nothing there can be clicked"
+    name = f"<{found['tag']}" + (f" id={found['id']}" if found.get("id") else "") \
+        + (f" class={found['cls']}" if found.get("cls") else "") + ">"
+    text = f"{name} ({found.get('w', 0)}×{found.get('h', 0)})"
+    if found.get("modal"):
+        text += f" of the open dialog “{found['modal']}”"
+    return text
+
+
+async def _blocked_says_by_what(page: Page, locator: Any, act: Any) -> None:
+    """Run a pointer action; when it times out or is intercepted, say which element covers the target."""
+    try:
+        await act()
+    except Exception as exc:
+        message = str(exc)
+        if "intercepts pointer events" not in message and "Timeout" not in message:
+            raise
+        cover = await covered_by(page, locator)
+        if not cover:
+            raise
+        first = _explain(exc).splitlines()[0] if _explain(exc) else "the action timed out"
+        raise ActionBlocked(f"{first}: the target is covered by {cover}. Close or finish that first (a step "
+                            "before this one), or target the control inside it.", call_log(exc)) from exc
 
 
 async def _unblocked(page: Page, ctx: RunContext, act: Any) -> None:
