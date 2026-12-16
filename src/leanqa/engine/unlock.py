@@ -31,14 +31,14 @@ ACTION_BUDGET = 30  # actions per box
 ROUNDS = 3  # passes over the box while it keeps changing (a quiz shows the next question)
 SETTLE_MS = 350
 MAX_WAIT_S = 150  # a box that plays something (an audio lesson, a countdown) is waited for, at most this long
-PLAY = re.compile(r"play|start|پخش|شروع|گوش", re.I)
+PLAY = re.compile(r"play|start", re.I)
 FAST = re.compile(r"^\s*(2|1\.75|1\.5)\s*[x×]\s*$", re.I)
 # Never pressed, even when it becomes usable: it deletes, pays, signs out or sends a code (SMS, email).
 DANGER = re.compile(
     r"delete|remove|destroy|erase|\bpay\b|payment|purchase|\bbuy\b|checkout|place order|unsubscribe|log ?out|sign ?out|"
-    r"deactivate|send (a |the )?(code|sms|otp)|resend|get (a |the )?code|verification code|"
-    r"حذف|پاک ?کردن|پرداخت|خرید|خروج|لغو اشتراک|ارسال (مجدد|کد)|دریافت کد|کد تایید|کد تأیید|غیر ?فعال", re.I)
-ADD_WORD = re.compile(r"^\+$|add|insert|plus|افزودن|اضافه|ثبت|\+", re.I)
+    r"deactivate|send (a |the )?(code|sms|otp)|resend|get (a |the )?code|verification code",
+    re.I)
+ADD_WORD = re.compile(r"^\+$|add|insert|plus|\+", re.I)
 
 
 @dataclass
@@ -353,7 +353,7 @@ async def report_stuck(page: Page, ctx: RunContext, outcome: Unlock, where: str,
         "If the step needs something else, show what is missing next to the button; if it should be usable, its "
         "condition is broken.", page=page, highlight=gate.get("selector"),
         details={"button": label, "tried": outcome.tried[:30]},
-        fingerprint=f"interaction|gate|{base}|{re.sub(r'[0-9۰-۹]+', '#', label)[:60]}",
+        fingerprint=f"interaction|gate|{base}|{re.sub(r'[0-9]+', '#', label)[:60]}",
     )
 
 

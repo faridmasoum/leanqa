@@ -287,19 +287,70 @@ class ApiChecks:
         }
 
 
-def _secret_fields(data: Any, depth: int = 0, found: set[str] | None = None) -> set[str]:
+# Objects that describe fields rather than hold their values: validation errors, rules, labels.
+DESCRIBING = re.compile(r"^(errors?|messages?|rules|validation(_?errors)?|violations|constraints|labels|"
+                        r"placeholders|hints|help|fields|schema|schemas|properties|parameters|definitions|"
+                        r"components|descriptions?|translations?|i18n|lang)$", re.I)
+RULE_TEXT = re.compile(r"^[a-z_]+(:[^\s|]+)?(\|[a-z_]+(:[^\s|]+)?)+$|^(required|nullable|string|confirmed)$", re.I)
+
+
+# Keys that make an object a description of a field (a form schema, an OpenAPI parameter), not a record.
+DESCRIPTOR_KEYS = {"type", "label", "description", "placeholder", "required", "format", "title", "hint", "help",
+                   "input", "inputtype", "component", "widget", "validation", "rules", "example", "examples"}
+# Values that name a kind of field or hide one, never a secret themselves.
+FIELD_WORDS = {"string", "text", "password", "secret", "hidden", "required", "nullable", "null", "none", "true",
+               "false", "masked", "redacted", "encrypted", "hash", "hashed", "sensitive", "confidential"}
+# Shapes a stored secret has: password hashes, tokens and keys.
+SECRET_FORMATS = re.compile(
+    r"^\$(2[abxy]?|argon2(id|i|d)|pbkdf2[\w-]*|scrypt|[156])\$"  # bcrypt, argon2, pbkdf2, crypt(3) hashes
+    r"|^eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}$"  # a JWT
+    r"|^(sk|pk|rk)_(live|test)_[\w]{8,}$|^AKIA[0-9A-Z]{16}$|^gh[pousr]_[A-Za-z0-9]{30,}$|^xox[abpr]-[\w-]{10,}$"
+    r"|^[a-f0-9]{32,}$|^[A-Za-z0-9+/_-]{32,}={0,2}$"  # hex digests, long random tokens
+)
+
+
+def _looks_like_text(value: str) -> bool:
+    """A sentence ("The password must be at least 8 characters.") or a rule ("required|min:8"), not a secret."""
+    return value.count(" ") >= 2 or bool(RULE_TEXT.match(value))
+
+
+def _secret_value(value: str) -> bool:
+    """Whether a value looks like a real secret, judged on the value alone: a known hash or token format, or a
+    single word of 6+ characters that mixes letters with digits or symbols (``hunter22``). A label ("Password",
+    "Your password"), a type name ("string") or a mask ("********") is not."""
+    value = value.strip()
+    if len(value) < 6 or any(ch.isspace() for ch in value) or RULE_TEXT.match(value):
+        return False
+    if value.lower() in FIELD_WORDS or len(set(value)) <= 2:  # "password", "********", "xxxxxx"
+        return False
+    if SECRET_FORMATS.match(value):
+        return True
+    letters = any(ch.isalpha() for ch in value)
+    others = any(ch.isdigit() for ch in value) or any(not ch.isalnum() for ch in value)
+    return letters and others
+
+
+def _is_descriptor(data: dict[str, Any]) -> bool:
+    """A description of a field ({"type": "password", "label": "Password", "required": true}), not a record."""
+    keys = {str(k).lower().replace("_", "") for k in data}
+    return len(keys & DESCRIPTOR_KEYS) >= 2 or ("type" in keys and "name" in keys)
+
+
+def _secret_fields(data: Any, depth: int = 0, found: set[str] | None = None, describing: bool = False) -> set[str]:
     found = set() if found is None else found
     if depth > 6 or len(found) > 20:
         return found
     if isinstance(data, dict):
+        describing = describing or _is_descriptor(data)
         for key, value in data.items():
-            if SECRET_KEYS.match(str(key)) and isinstance(value, str) and len(value) >= 4:
-                found.add(str(key))
+            if SECRET_KEYS.match(str(key)) and isinstance(value, str):
+                if not describing and not _looks_like_text(value) and _secret_value(value):
+                    found.add(str(key))
             elif isinstance(value, (dict, list)):
-                _secret_fields(value, depth + 1, found)
+                _secret_fields(value, depth + 1, found, describing or bool(DESCRIBING.match(str(key))))
     elif isinstance(data, list):
         for item in data[:50]:
-            _secret_fields(item, depth + 1, found)
+            _secret_fields(item, depth + 1, found, describing)
     return found
 
 

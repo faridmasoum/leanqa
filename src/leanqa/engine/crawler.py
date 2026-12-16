@@ -20,7 +20,8 @@ SKIP_LINK = re.compile(
     re.I,
 )
 MAX_PER_PATTERN = 3
-SAME_LANDING = 4  # this many addresses in a row ending on the same page: say so instead of looping quietly
+SAME_LANDING = 4
+SIGNIN_PATH = re.compile(r"/(log-?in|sign-?in|auth|wp-login\.php|account/login|users?/sign_in)\b", re.I)  # this many addresses in a row ending on the same page: say so instead of looping quietly
 
 
 class BrowserGone(RuntimeError):
@@ -186,14 +187,7 @@ async def crawl(page: Page, ctx: RunContext, monitor: PageMonitor, *, start: lis
             landing = url_key(final)
             landing_streak = (landing, landing_streak[1] + 1) if landing_streak[0] == landing else (landing, 1)
             if landing_streak[1] == SAME_LANDING:
-                ctx.notice(
-                    f"same-landing|{landing}", f"Many addresses end on the same page: {urlsplit(final).path or '/'}",
-                    f"{SAME_LANDING} addresses in a row were sent to {final}"
-                    + (" even though LeanQA signed in" if ctx.signed_in else "")
-                    + ". LeanQA keeps going but cannot test their content. Usually the app needs a sign-in it "
-                    "did not get (check the sign-in details), or these routes need data or a role the test account "
-                    "does not have.", url=final,
-                )
+                _note_same_landing(ctx, landing, final)
         else:
             landing_streak = ("", 0)
         if ctx.same_origin(final) and status < 400:
@@ -422,3 +416,39 @@ async def _title(page: Page) -> str:
         return (await page.title())[:120]
     except Exception:
         return ""
+
+
+def _owner_role(ctx: RunContext) -> str:
+    """The role every route belongs to: audits.api_access.owner, else the first declared role."""
+    spec = ctx.spec
+    if spec is None or not spec.signin.roles:
+        return ""
+    access = spec.audits.api_access
+    owner = access.owner if not isinstance(access, bool) else ""
+    return owner or next(iter(spec.signin.roles))
+
+
+def _note_same_landing(ctx: RunContext, landing: str, final: str) -> None:
+    """Several addresses in a row ended on the same page. When that page is the sign-in screen and the run is signed
+    out, or signed in as a role that is not the routes' owner, the app is doing its job: a note, not a problem."""
+    path = urlsplit(final).path or "/"
+    role = ctx.role or ""
+    owner = _owner_role(ctx)
+    expected = bool(SIGNIN_PATH.search(path)) and (not ctx.signed_in or (role and owner and role != owner))
+    who = f"the role “{role}”" if role and ctx.signed_in else "a visitor who is not signed in"
+    if expected:
+        ctx.notice(
+            f"same-landing|{landing}|{role}", f"{SAME_LANDING}+ addresses sent {who} to {path}",
+            f"{SAME_LANDING} addresses in a row sent {who} to {final}. That is the expected answer for pages "
+            f"{who} may not open, so it is not a problem; their content was not tested as {who}.",
+            url=final, level="info",
+        )
+        return
+    ctx.notice(
+        f"same-landing|{landing}", f"Many addresses end on the same page: {path}",
+        f"{SAME_LANDING} addresses in a row were sent to {final}"
+        + (f" even though LeanQA signed in{f' as “{role}”' if role else ''}" if ctx.signed_in else "")
+        + ". LeanQA keeps going but cannot test their content. Usually the app needs a sign-in it "
+        "did not get (check the sign-in details), or these routes need data or a role the test account "
+        "does not have.", url=final,
+    )

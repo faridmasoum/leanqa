@@ -7,7 +7,9 @@ which the runner awaits after every step.
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,7 +19,13 @@ from playwright.async_api import ConsoleMessage, Page, Request, Response
 from ..context import RunContext, url_key
 from ..netwatch import NetWatch
 
+# A post to a sign-in or sign-out address starts or ends a session: listed with the writes, not a data change.
+SIGNIN_WRITE = re.compile(r"(^|/)(wp-login|log[-_]?in|log[-_]?out|sign[-_]?in|sign[-_]?out|signon|session|"
+                          r"sanctum/csrf-cookie|otp|two[-_]?factor|2fa|mfa)(/|$|\.)", re.I)
+
 NOISE = ("favicon.ico",)
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+MAX_WRITES = 2000
 UNREACHABLE = ("ERR_CONNECTION_REFUSED", "ERR_NAME_NOT_RESOLVED", "ERR_ADDRESS_UNREACHABLE", "ERR_CONNECTION_RESET",
                "NS_ERROR_CONNECTION_REFUSED", "Could not connect")
 SIGNED_OUT = re.compile(r"unauthenticated|unauthori[sz]ed|not authenticated|\b401\b|token (is )?(missing|expired)", re.I)
@@ -34,6 +42,7 @@ class Finding:
     details: dict[str, Any] = field(default_factory=dict)
     fingerprint: str | None = None
     rule: str | None = None
+    at: float = 0.0  # when the request was answered: a later success of the same request makes it expected
 
 
 class PageMonitor:
@@ -41,6 +50,7 @@ class PageMonitor:
         self.page = page
         self.ctx = ctx
         self.pending: list[Finding] = []
+        self.held: list[Finding] = []  # refused form requests waiting for the next check (flush, judge_held)
         self.muted = False
         self.requests: list[tuple[str, str]] = []  # (method, url) of non-GET requests, for form checks
         self.page_errors = 0
@@ -54,6 +64,7 @@ class PageMonitor:
         self.submissions: list[dict[str, Any]] = []
         self.rate_limits: dict[str, dict[str, float]] = {}  # "POST /path" -> {"limit", "remaining", "at"}
         self._tasks: set[asyncio.Future[Any]] = set()
+        self._writes: dict[Request, dict[str, Any]] = {}  # write requests waiting for their answer
         self._handlers = {
             "console": self._on_console, "pageerror": self._on_page_error, "response": self._on_response,
             "requestfailed": self._on_request_failed, "request": self._on_request, "crash": self._on_crash,
@@ -100,6 +111,15 @@ class PageMonitor:
             self.ctx.recent_requests.append(f"{request.method} {request.url}")
         if request.method != "GET":
             self.requests.append((request.method, request.url))
+        if request.method in WRITE_METHODS and self.ctx.same_origin(request.url) and len(self.ctx.writes) < MAX_WRITES:
+            # Anything that may have changed the app's data is listed in the report, with what sent it.
+            entry = {"method": request.method, "url": request.url[:300], "path": urlsplit(request.url).path,
+                     "status": None, "scenario": self.ctx.scenario, "role": self.ctx.role or "",
+                     "action": self.ctx.action or self.ctx.current_step or "",
+                     "signin": bool(self.ctx.signing_in or SIGNIN_WRITE.search(urlsplit(request.url).path)),
+                     "at": round(time.time(), 3)}
+            self.ctx.writes.append(entry)
+            self._writes[request] = entry
 
     def _on_console(self, message: ConsoleMessage) -> None:
         if self.muted or message.type != "error":
@@ -145,6 +165,9 @@ class PageMonitor:
     def _on_response(self, response: Response) -> None:
         request = response.request
         status = response.status
+        write = self._writes.pop(request, None)
+        if write is not None:
+            write["status"] = status
         if request.resource_type == "document" and request.frame == self.page.main_frame:
             try:
                 self.ctx.main_headers[response.url] = {k.lower(): v for k, v in response.headers.items()}
@@ -168,8 +191,18 @@ class PageMonitor:
             self.ctx.api_ok_sections.add(_section(self.page.url))
             if "authorization" in request.headers:
                 self.ctx.api_bearer = True  # the app sends its session as a token header
+        if request.resource_type in ("document", "xhr", "fetch"):
+            if status < 400:
+                self.ctx.answered_ok.add((request.method, urlsplit(response.url).path or "/"))
+            self.ctx.responses.append({"method": request.method, "url": response.url, "status": status,
+                                       "path": urlsplit(response.url).path or "/", "t": time.time()})
         if status < 400 or any(noise in response.url for noise in NOISE):
             return
+        if any(request_matches(e, request.method, response.url, status) for e in self.ctx.expected_requests):
+            return  # the scenario declared this answer (expect_request): it is the expected result
+        if self.ctx.spec is not None and any(request_matches(e.model_dump(), request.method, response.url, status)
+                                             for e in self.ctx.spec.network.expected):
+            return  # the project declared this answer (network.expected): the app gives it on purpose
         if request.resource_type == "document" and request.frame == self.page.main_frame and \
                 status in self.ctx.expected_status.get(url_key(response.url), ()):
             return  # the scenario said this page must answer with this status (goto expect_status)
@@ -265,11 +298,30 @@ class PageMonitor:
             return
         elif status in (401, 403):
             severity, title = "low", f"Request denied ({status}): {request.method} {_short(response.url)}"
+        elif status == 404 and request.method == "GET" and rtype in ("xhr", "fetch") and _is_json(response):
+            # An API that answers "not found" with a JSON body usually means "nothing there" (an empty state),
+            # not a broken address.
+            path = urlsplit(response.url).path or "/"
+            self._add(Finding(
+                "network", "low", f"API answers 404 with JSON: GET {_short(response.url)}",
+                f"GET {response.url} returned HTTP 404 with a JSON body. Many APIs use this for an empty state "
+                "(\"nothing pending\"); if so, declare it in the project file so it is not reported again:\n"
+                f"  network: {{expected: [{{path: {path}, status: 404}}]}}\n"
+                "(or answer 200 with an empty result, which is what clients expect).",
+                self.page.url, {"resource": response.url, "status": status, "method": request.method,
+                                "resource_type": rtype},
+                fingerprint=f"network|GET|404|{response.url.split('?')[0]}",
+            ))
+            return
         elif rtype in DOC_TYPES or rtype in ("font", "media"):
             severity, title = "medium", f"Request failed ({status}): {request.method} {_short(response.url)}"
         else:
             severity, title = "low", f"Request failed ({status}): {request.method} {_short(response.url)}"
         main_document = rtype == "document" and request.frame == self.page.main_frame
+        # A form's request refused with a validation status may be what the scenario checks next (the error text).
+        validation = status in (400, 409, 422) and request.method != "GET" and rtype in ("xhr", "fetch", "document")
+        # A refused change may be sent again (after a confirmation, a fix of the values): wait to see.
+        retryable = 400 <= status < 500 and request.method != "GET" and rtype in ("xhr", "fetch")
         fingerprint = f"network|{request.method}|{status}|{response.url.split('?')[0]}"
         if main_document and status < 500:
             fingerprint = f"link|{url_key(response.url)}"  # same finding as the broken-link check
@@ -277,8 +329,10 @@ class PageMonitor:
             "network", severity, title,
             f"{request.method} {response.url} returned HTTP {status} ({rtype}).",
             response.url if main_document else self.page.url,
-            {"resource": response.url, "status": status, "method": request.method, "resource_type": rtype},
-            fingerprint=fingerprint,
+            {"resource": response.url, "status": status, "method": request.method, "resource_type": rtype,
+             **({"validation_answer": True} if validation else {}),
+             **({"retryable": True, "after_step": self.ctx._step_label()} if retryable or validation else {})},
+            fingerprint=fingerprint, at=time.time(),
         ))
 
     async def _retry_from_body(self, response: Response) -> None:
@@ -426,9 +480,46 @@ class PageMonitor:
             if flat:
                 entry["errors"] = {str(k): str(v)[:200] for k, v in list(flat.items())[:10]}
 
-    async def flush(self) -> int:
+    async def flush(self, hold_validation: bool = False) -> int:
+        """Turn the findings so far into issues. With ``hold_validation``, a refused change (a 4xx answer to a
+        request that is not GET) is kept back: a later check may show it was the expected answer, or the same
+        request may be sent again and succeed (see judge_held)."""
         await self.settle()  # API answers still being read add their findings first
         findings, self.pending = self.pending, []
+        if hold_validation:
+            self.held += [f for f in findings if f.details.get("retryable")]
+            findings = [f for f in findings if not f.details.get("retryable")]
+        return await self._store(findings)
+
+    def _retried(self, finding: Finding) -> bool:
+        """The same request (method and path) was answered with success after this refusal."""
+        method = finding.details.get("method")
+        path = urlsplit(str(finding.details.get("resource"))).path or "/"
+        return any(r["method"] == method and r["path"] == path and r["status"] < 400 and r["t"] >= finding.at
+                   for r in self.ctx.responses)
+
+    async def judge_held(self, expected: bool, final: bool = True) -> list[str]:
+        """Decide on the refusals held back. A refusal followed by a success of the same request (a confirm
+        and retry) is dropped. ``expected``: a check passed after it, so a refused form (400/409/422) was the
+        answer the scenario wanted, and is dropped too. The rest is stored when ``final`` (a failed step, the end
+        of the scenario) and kept back otherwise. Returns what was dropped."""
+        held, self.held = self.held, []
+        dropped: list[str] = []
+        store: list[Finding] = []
+        for f in held:
+            retried = self._retried(f)
+            if retried or (expected and f.details.get("validation_answer")):
+                dropped.append(f"{f.details.get('method')} {urlsplit(str(f.details.get('resource'))).path} "
+                               f"answered {f.details.get('status')}" + (", then succeeded when sent again"
+                                                                         if retried else ""))
+            elif final:
+                store.append(f)
+            else:
+                self.held.append(f)
+        await self._store(store)
+        return dropped
+
+    async def _store(self, findings: list[Finding]) -> int:
         added = 0
         for finding in findings:
             issue = await self.ctx.add_issue(
@@ -438,6 +529,29 @@ class PageMonitor:
             )
             added += issue is not None
         return added
+
+
+def _is_json(response: Response) -> bool:
+    try:
+        return "json" in (response.headers.get("content-type") or "")
+    except Exception:
+        return False
+
+
+def request_matches(expected: dict[str, Any], method: str, url: str, status: int | None) -> bool:
+    """A response matches an expect_request declaration: same path (a * matches any part), the method when given,
+    and one of the statuses when given (``status`` None: any status)."""
+    path = urlsplit(url).path or "/"
+    want = str(expected.get("path") or "")
+    want_path = urlsplit(want).path if want.startswith("http") else want.split("?")[0]
+    if not (path.rstrip("/") == want_path.rstrip("/") or fnmatch.fnmatch(path, want_path)):
+        return False
+    if expected.get("method") and str(expected["method"]).upper() != method.upper():
+        return False
+    wanted = expected.get("status")
+    if status is None or wanted is None:
+        return True
+    return status in (wanted if isinstance(wanted, list) else [wanted])
 
 
 STACK_URL = re.compile(r"(https?://[^\s)\"']+?)(?::\d+){0,2}(?=[\s)\"']|$)")

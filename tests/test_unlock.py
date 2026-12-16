@@ -50,7 +50,7 @@ async def test_signs_in_with_the_account_and_code_from_the_code(core, demo_url):
     demo.STATE["otp_ok"] = demo.STATE["otp_wrong"] = 0
     project = await core.create_project(path=str(FIXTURE), base_url=demo_url)
     scenario = Scenario.from_yaml(
-        "name: Home\nsteps:\n  - goto: /otp-home\n  - expect_text: خوش آمدید\n")
+        "name: Home\nsteps:\n  - goto: /otp-home\n  - expect_text: Welcome home\n")
     started = await core.start_run(project["id"], scenarios=[scenario], options={"auto_approve": True})
     run = await core.wait_run(started["id"], timeout=180)
     detail = core.run_detail(started["id"])
@@ -86,7 +86,7 @@ async def test_fills_the_field_a_page_button_waits_for(core, demo_url):
     started = await core.start_run(project["id"], scenarios=[scenario], options={"auto_approve": True})
     await core.wait_run(started["id"], timeout=180)
     titles = [i["title"] for i in core.run_detail(started["id"])["issues"]]
-    assert demo.STATE["nickname"], titles  # typed a nickname, then pressed «شروع مسیر»
+    assert demo.STATE["nickname"], titles  # typed a nickname, then pressed «Start the journey»
     assert not any("never becomes usable" in t for t in titles), titles
 
 
@@ -95,7 +95,7 @@ async def test_a_rate_limited_signin_is_retried_with_the_same_details(core, demo
 
     demo.STATE.update(otp_ok=0, otp_wrong=0, otp_throttle=1, otp_throttled=0)
     project = await core.create_project(path=str(FIXTURE), base_url=demo_url)
-    scenario = Scenario.from_yaml("name: Home\nsteps:\n  - goto: /otp-home\n  - expect_text: خوش آمدید\n")
+    scenario = Scenario.from_yaml("name: Home\nsteps:\n  - goto: /otp-home\n  - expect_text: Welcome home\n")
     started = await core.start_run(project["id"], scenarios=[scenario], options={"auto_approve": True})
     run = await core.wait_run(started["id"], timeout=180)
     detail = core.run_detail(started["id"])

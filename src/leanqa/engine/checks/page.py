@@ -202,6 +202,8 @@ async def audit_images(page: Page, ctx: RunContext) -> None:
     images: list[dict[str, Any]] = await page.evaluate(js.IMAGES)
     suspects: list[dict[str, Any]] = []
     for img in images:
+        if img.get("hidden"):
+            continue  # in a closed modal or a collapsed panel: nobody sees it, whatever it holds
         if not img["visible"] and not (img["complete"] and img["nw"] == 0):
             continue
         name = img["src"].split("?")[0].rsplit("/", 1)[-1][:60] or "image"
@@ -507,6 +509,21 @@ def _attr(link: str, page_url: str) -> str:
 
 
 # --- SEO / document basics --------------------------------------------------
+SEARCH_ONLY = {"Page has no meta description", "Page has no main heading (h1)"}
+
+
+async def _private_page(page: Page, ctx: RunContext) -> bool:
+    """A sign-in screen, or a page seen signed in (by LeanQA or by the scenario): not one a search engine indexes."""
+    from ..auth import SIGNIN_PATH
+
+    if ctx.signed_in or ctx.scenario_signed_in or SIGNIN_PATH.search(urlsplit(page.url).path):
+        return True
+    try:
+        return bool(await page.locator("input[type=password]:visible").count())
+    except Exception:
+        return False
+
+
 async def audit_seo(page: Page, ctx: RunContext) -> None:
     data: dict[str, Any] = await page.evaluate(js.SEO)
     data["viewport_meta"] = data.pop("viewport")  # "viewport" in issue details means the screen size tested
@@ -527,6 +544,10 @@ async def audit_seo(page: Page, ctx: RunContext) -> None:
         findings.append(("low", "Page has no main heading (h1)", "Headings help screen readers and search engines."))
     elif data["h1"] > 1:
         findings.append(("info", f"Page has {data['h1']} h1 headings", "One main heading per page is the convention."))
+    if findings and not ctx.project_settings.get("seo_behind_signin") and await _private_page(page, ctx):
+        # Search engines never see a sign-in screen or what is behind it: snippets and headings for them are noise
+        # there. A missing title or viewport still matters to the people using the page, so those stay.
+        findings = [f for f in findings if f[1] not in SEARCH_ONLY and not f[1].endswith("h1 headings")]
     for severity, title, description in findings:
         # Missing title, description, viewport or h1 is usually the shared template: report it once, list pages.
         scope = _site(page.url)
@@ -613,6 +634,8 @@ async def audit_security(page: Page, ctx: RunContext) -> None:
                 where += f" → {d['href'][:80]}"
             if d.get("section"):
                 where += f" in “{d['section']}”"
+            if d.get("kind") == "widget":
+                return f"- {d['text']} {where} (a developer tool that debug mode leaves in the page)".replace("  ", " ")
             why = f"its text contains “{d['match']}”" if d.get("match") else "its text reads like a developer control"
             return f"- «{d['text']}» {where} ({why})".replace("  ", " ")
 
@@ -790,9 +813,10 @@ def _not_measurable(ctx: RunContext, url: str, name: str) -> str:
     return ""
 
 
-async def _blank(page: Page) -> bool:
+async def _blank(page: Page, wait_ms: int = 1500) -> bool:
+    """The page shows nothing, after ``wait_ms`` for it to fill in (only an empty page waits)."""
     try:
-        await page.wait_for_function(f"() => !({BLANK_JS})()", timeout=1500)
+        await page.wait_for_function(f"() => !({BLANK_JS})()", timeout=wait_ms)
         return False
     except Exception:
         try:
@@ -801,6 +825,7 @@ async def _blank(page: Page) -> bool:
             return False
 
 
+MOUNT_WAIT_MS = 10_000  # how long an empty page may take to fill in before it is reported as rendering nothing
 Audit = Callable[[Page, RunContext], Awaitable[None]]
 AUDIT_FUNCS: dict[str, Audit] = {
     "a11y": audit_a11y, "perf": audit_perf, "layout": audit_layout, "images": audit_images,
@@ -816,7 +841,8 @@ async def audit_page(page: Page, ctx: RunContext, audits: list[str] | None = Non
     if not page.url.startswith("http"):
         return
     # ``[]`` means "no audits" (just visit); ``None`` means "the project's default set".
-    names = audits if audits is not None else (ctx.project_settings.get("audits") or list(AUDIT_FUNCS))
+    chosen = ctx.project_settings.get("audits")
+    names = audits if audits is not None else (list(AUDIT_FUNCS) if chosen is None else list(chosen))
     names = [n for n in names if ctx.wants(n)]  # an agent that asked for some checks gets exactly those
     if not ctx.in_scope(page.url):
         return
@@ -833,7 +859,7 @@ async def audit_page(page: Page, ctx: RunContext, audits: list[str] | None = Non
         for name in names:
             ctx.cover(page.url, name, "skipped", f"not a web page ({content_type})")
         return
-    if await _blank(page):
+    if await _blank(page, MOUNT_WAIT_MS):  # a client-side app may mount seconds after the page loaded
         for name in names:
             ctx.cover(page.url, name, "skipped", "the page renders nothing (reported as an issue)")
         # Heading, landmark or contrast findings on an empty page are noise: report the real problem once.
@@ -874,7 +900,7 @@ async def audit_page(page: Page, ctx: RunContext, audits: list[str] | None = Non
             ctx.cover(page.url, label, "skipped", f"the check failed: {reason}")
             ctx.log(f"audit {name} skipped on {page.url}: {reason}", "warning")
     marker = (key, ctx.viewport, "vision")
-    if names and marker not in ctx.audited:
+    if "visual" in names and marker not in ctx.audited:  # how the page looks: part of the visual audit
         ctx.audited.add(marker)
         try:
             await vision_review(page, ctx)

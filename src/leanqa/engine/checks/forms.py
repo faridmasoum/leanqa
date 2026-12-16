@@ -13,7 +13,7 @@ import asyncio
 import re
 import time
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Page
 
@@ -24,7 +24,7 @@ from ..testdata import TestData
 from .monitor import PageMonitor
 
 XSS_PAYLOAD = '"><img src="data:image/x-leanqa," onerror="window.__leanqa&&window.__leanqa.xss++">'
-UNICODE_TEXT = "Zoë 测试 سلام مرحبا שלום 😀 ｆｕｌｌ"
+UNICODE_TEXT = "Zoë 测试 שלום 😀 ｆｕｌｌ"
 LONG_TEXT = "A" * 5000
 SETTLE_MS = 1200
 SUBMIT_WAIT_MS = 5000  # the longest a submission waits for requests still in flight, before and after it
@@ -81,7 +81,7 @@ def _project_value(ctx: RunContext, field: dict[str, Any]) -> str | None:
 # --- filling and submitting ----------------------------------------------------------------------------------------
 # The first real choice of a <select>: enabled, with a value, and not a "Select…" / "-- choose --" placeholder.
 FIRST_CHOICE = r"""(s) => {
-  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir|انتخاب|اختر)/i;
+  const placeholder = /^\s*(--|—|-|\.\.\.|…|select|choose|pick|please|none|seleccion|wähle|choisir)/i;
   const options = [...s.options];
   let i = options.findIndex((o) => !o.disabled && o.value !== "" && !placeholder.test(o.text));
   if (i < 0) i = options.findIndex((o) => !o.disabled && o.value !== "");
@@ -249,7 +249,43 @@ def _signature(url: str, form: dict[str, Any]) -> str:
     return f"{form['action'] or url_key(url)}|{form['method']}|{','.join(f['name'] or f['type'] for f in form['fields'])}"
 
 
-def _skip_reason(ctx: RunContext, form: dict[str, Any]) -> str:
+# Forms that edit what identifies the app or an account, or its settings: submitting test data there breaks the
+# next runs (a shop whose address became "97556petersonburgssuite985" answers 404 from then on).
+# A sign-up form's username or password is a new account, not an edit: those are protected by the page rule only.
+PROTECTED_FIELDS = re.compile(r"\b(slug|sub-?domain|custom[ _-]?domain|domain[ _-]?name|handle|tenant|store[ _-]?url|"
+                              r"shop[ _-]?url|permalink|api[ _-]?(key|token)|webhook|current[ _-]?password)\b|"
+                              r"_slug\b|^slug", re.I)
+PROTECTED_PAGES = re.compile(r"settings|profile|account|preferences|billing|company|tenant|organi[sz]ation|"
+                             r"workspace|team|store[- ]setup|shop[- ]setup|integrations?|api[- ]keys?", re.I)
+PROTECTED_HEADINGS = re.compile(r"\bsettings\b|\bpreferences\b|(edit|your|my) profile|account (details|settings)|"
+                                r"\bbilling\b|shop (details|address)|store (details|address)", re.I)
+
+
+def _protected(ctx: RunContext, form: dict[str, Any], url: str) -> str:
+    """Why a form is not submitted under forms.protect ("" when it may be)."""
+    spec = ctx.spec.forms if ctx.spec is not None else None
+    if spec is not None and not spec.protect:
+        return ""
+    if form.get("method") == "get" or form.get("search"):
+        return ""  # a search or filter changes nothing
+    extra_fields = [re.compile(p, re.I) for p in (spec.protect_fields if spec else [])]
+    extra_pages = [re.compile(p, re.I) for p in (spec.protect_paths if spec else [])]
+    for field in form.get("fields") or []:
+        words = " ".join(str(field.get(k) or "") for k in ("name", "label", "placeholder", "id"))
+        if PROTECTED_FIELDS.search(words) or any(p.search(words) for p in extra_fields):
+            return (f"it edits an identifier or a setting (“{field.get('label') or field.get('name')}”), and test "
+                    "data there would break the next runs (forms.protect; list the form in forms.protect: false to "
+                    "test it on a throwaway database)")
+    where = " ".join([urlsplit(url).path if url else "", urlsplit(form.get("action") or "").path])
+    heading = form.get("heading") or ""
+    if (PROTECTED_PAGES.search(where) or PROTECTED_HEADINGS.search(heading)
+            or any(p.search(where) or p.search(heading) for p in extra_pages)):
+        return ("it is on a settings or account page, and test data there would change the account the next runs "
+                "use (forms.protect)")
+    return ""
+
+
+def _skip_reason(ctx: RunContext, form: dict[str, Any], url: str = "") -> str:
     action = str(form.get("action") or "")
     if action.startswith(("http://", "https://")) and not ctx.same_origin(action):
         from urllib.parse import urlsplit
@@ -263,7 +299,7 @@ def _skip_reason(ctx: RunContext, form: dict[str, Any]) -> str:
         return "it looks destructive (or sends a code by SMS or email)"
     if _is_signin(form):
         return "it is a sign-in form, and repeated wrong passwords can lock the account"
-    return ""
+    return _protected(ctx, form, url)
 
 
 # --- entry points ------------------------------------------------------------------------------------------------
@@ -297,7 +333,7 @@ async def fuzz_forms(page: Page, ctx: RunContext, monitor: PageMonitor, urls: li
                 continue
             ctx.forms_tested.add(signature)
             label = form["submit_text"] or form["action"] or f"form {form['index'] + 1}"
-            reason = _skip_reason(ctx, form)
+            reason = _skip_reason(ctx, form, url)
             if reason:
                 ctx.log(f"skipped form “{label}” on {url}: {reason}")
                 ctx.cover(url, f"form “{label[:50]}”", "skipped", reason)
@@ -355,7 +391,7 @@ async def test_dialog_forms(page: Page, ctx: RunContext, monitor: PageMonitor, u
             continue
         ctx.forms_tested.add(signature)
         label = form["submit_text"] or f"form in the dialog of {where}"
-        reason = _skip_reason(ctx, form)
+        reason = _skip_reason(ctx, form, url)
         if reason:
             ctx.log(f"skipped form “{label}” in the dialog of {where}: {reason}")
             continue

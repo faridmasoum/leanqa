@@ -98,6 +98,7 @@ class BrowserSession:
     window: SharedWindow | None = None  # the project's kept window, when this session runs in it
     carried: bool = False  # the tab still shows the page the previous piece of work left (release_page(blank=False))
     lock_input: bool = False  # keep the working tab watch-only while the run uses it (engine.inputlock)
+    _opening: bool = False  # the session is opening its own new working tab: not a tab the app opened
 
     # --- the working tab --------------------------------------------------
     async def acquire_page(self, viewport: str = "desktop") -> Page:
@@ -156,7 +157,7 @@ class BrowserSession:
     def _on_new_tab(self, page: Page) -> None:
         """A tab the app opened (``target=_blank``, ``window.open``): note where it went and close it, so the
         person's screen does not fill up with tabs and the test keeps working in its own tab."""
-        if page is self.page:
+        if page is self.page or self._opening:
             return
         asyncio.ensure_future(self._close_new_tab(page))
 
@@ -240,11 +241,38 @@ class BrowserSession:
             pass
 
     async def forget_state(self, origin: str = "") -> None:
-        """Sign out completely (before signing in as another role): no saved session, no cookies, no storage."""
+        """Sign out completely (before signing in as another role): no saved session, no cookies, no storage, on
+        every origin the run stored something on (an SPA and its API often live on different ports), and a fresh
+        tab, because sessionStorage belongs to the tab and nothing else clears it."""
         self.saved_state = None
         self._keep_gen += 1
         self._keep_origins.clear()
+        origins = {origin} if origin else set()
+        try:
+            state: dict[str, Any] = await self.context.storage_state()  # type: ignore[assignment]
+            origins |= {item["origin"] for item in state.get("origins", []) if item.get("origin", "").startswith("http")}
+        except Exception:
+            pass
+        await self._fresh_tab()
+        for each in sorted(origins - {origin}):
+            await self.reset_state(each)
         await self.reset_state(origin)
+
+    async def _fresh_tab(self) -> None:
+        """Replace the working tab with a new one (the new one opens first, so a shared window never closes)."""
+        old = self.page
+        if old is None or old.is_closed():
+            return
+        self._opening = True
+        try:
+            fresh = await self.context.new_page()
+        except Exception:
+            return
+        finally:
+            self._opening = False
+        self.page, self._emulation, self.carried = fresh, None, False
+        await _close_quietly(old)
+        await self._emulate()
 
     async def reset_state(self, origin: str) -> None:
         """Forget cookies and storage so scenarios do not leak into each other. A signed-in run keeps what cannot

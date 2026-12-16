@@ -152,12 +152,28 @@ class RunContext:
     page_actions: list[str] = field(default_factory=list)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     expected_status: dict[str, set[int]] = field(default_factory=dict)  # url key -> statuses a scenario expects
+    # expect_request steps of the running scenario: responses that match one are the expected result, not issues
+    expected_requests: list[dict[str, Any]] = field(default_factory=list)
+    # The page's answers since the scenario started (method, path, status, time), for expect_request.
+    responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
+    answered_ok: set[tuple[str, str]] = field(default_factory=set)  # (method, path) answered < 400 in this run
+    opened: set[str] = field(default_factory=set)  # paths the scenarios opened (also when not audited)
+    concurrent: int = 0  # other runs that tested the same address while this one ran
+    password_filled: bool = False  # a scenario step typed into a password field (it may be signing in itself)
+    scenario_signed_in: bool = False  # ... and the password field went away after: the scenario signed in
+    current_step: str = ""  # 'step 3 (click Save)' while a scenario step runs: the page state a finding was taken in
     expected_error: bool = False  # the step expected an error page: no crash check, no audit of it
     last_status: int | None = None  # the HTTP status of the last address a step opened
     nonces: dict[str, str] = field(default_factory=dict)  # role -> the WordPress REST nonce of its session
     role_cookies: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # role -> its session cookies
     discovered_routes: list[str] = field(default_factory=list)  # pages found on the live site, not in the code
     api_access: dict[str, Any] = field(default_factory=dict)  # summary of the REST access matrix
+    # role -> who was found signed in: {"status": confirmed | unconfirmed | mismatch, "shown", "where", "problem"}
+    identities: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failed_roles: dict[str, str] = field(default_factory=dict)  # role -> why it could not sign in (or prove who)
+    # Every request that may have changed the app's data (POST/PUT/PATCH/DELETE to the app), in order.
+    writes: list[dict[str, Any]] = field(default_factory=list)
+    build: dict[str, Any] = field(default_factory=dict)  # the build of the app under test (engine.build)
     # url key -> check -> {"status": "done" | "skipped", "reason": ...}: what was checked on each page, and what
     # was not and why. Reported to the agent (get_coverage), so silence never reads as "fine".
     coverage: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
@@ -179,7 +195,9 @@ class RunContext:
 
     @property
     def project_settings(self) -> dict[str, Any]:
-        return self.project.get("settings") or {}
+        """The project's settings with this run's own (``settings`` on test_website / run_project) on top."""
+        own = self.options.get("project_settings")
+        return {**(self.project.get("settings") or {}), **own} if own else (self.project.get("settings") or {})
 
     @property
     def scope(self) -> dict[str, Any]:
@@ -318,7 +336,14 @@ class RunContext:
             return value
         if isinstance(value, str):
             for secret in sorted(self.secrets, key=len, reverse=True):
-                if secret in value:
+                if secret not in value:
+                    continue
+                if secret.isalpha():
+                    # A secret that is an ordinary word (a test password "password", a cookie "admin") is masked
+                    # only where it stands as a value, so "Password field has no label" stays readable.
+                    value = re.sub(rf"(^|[=:→]\s*|[\"'“«‘])({re.escape(secret)})(?=$|[\"'”»’&;,\s])",
+                                   lambda m: m.group(1) + "••••", value)
+                else:
                     value = value.replace(secret, "••••")
             return value
         if isinstance(value, dict):
@@ -453,8 +478,11 @@ class RunContext:
 
     # --- notices: what LeanQA could not decide, said plainly ------------------
     def notice(self, code: str, title: str, detail: str = "", *, needs_model: str | None = None, url: str = "",
-               screenshot: str = "") -> dict[str, Any]:
-        """Tell the user about something LeanQA was unsure of or had to give up on. Once per ``code``."""
+               screenshot: str = "", level: str = "attention") -> dict[str, Any]:
+        """Tell the user about something LeanQA was unsure of or had to give up on. Once per ``code``.
+
+        ``level``: "attention" (the default: listed under "Needs your attention") or "info" (expected behaviour
+        worth knowing, listed apart as a note)."""
         known = self.notices.get(code)
         if known is not None:
             known["count"] += 1
@@ -463,6 +491,7 @@ class RunContext:
             return known
         item = {"code": code, "title": title[:200], "detail": detail[:2000], "needs_model": needs_model or "",
                 "url": url, "pages": [url] if url else [], "screenshot": screenshot, "count": 1,
+                "level": level if level in ("attention", "info") else "attention",
                 "scenario": self.scenario, "ts": time.time()}
         self.notices[code] = item
         self.event({"type": "notice", "notice": item})
@@ -579,6 +608,17 @@ class RunContext:
         self._shots.pop((url_key(page.url), self.viewport), None)
 
     # --- issues -----------------------------------------------------------
+    def _step_label(self) -> str:
+        """Where in the run a finding was taken: the scenario step that had just run (the page as it was then)."""
+        if not self.current_step:
+            return ""
+        return f"{self.current_step} of “{self.scenario}”" if self.scenario else self.current_step
+
+    def _ref(self, stable: str, fingerprint: str) -> str:
+        taken = {issue.get("ref") for issue in self.issues.values()}
+        ref = stable[:12]
+        return ref if ref not in taken else fingerprint[:12]
+
     async def add_issue(
         self,
         kind: str,
@@ -615,8 +655,21 @@ class RunContext:
             pages = known["details"].setdefault("pages", [known["url"]] if known["url"] else [])
             if url and url not in pages and len(pages) < 100:
                 pages.append(url)
+            found = (details or {}).get("elements") or list(elements or [])
+            if found and url and url != known["url"]:
+                # The same finding on another page is about that page's elements: keep a few of each.
+                by_page = known["details"].setdefault("elements_by_page", {})
+                if known["url"] and known["details"].get("elements") and not by_page:
+                    by_page[known["url"]] = list(known["details"]["elements"])[:5]
+                if url not in by_page and len(by_page) < 6:
+                    by_page[url] = list(found)[:5]
             if self.role and self.role not in known["details"].setdefault("roles", []):
                 known["details"]["roles"].append(self.role)
+            where = self._step_label()
+            seen = known["details"].setdefault("seen_after", [known["details"]["after_step"]]
+                                               if known["details"].get("after_step") else [])
+            if where and where not in seen and len(seen) < 20:
+                seen.append(where)
             return None
         origin = await self._origin(kind, page, details, elements, highlight)
         details["origin"] = origin
@@ -631,6 +684,8 @@ class RunContext:
                 await self.screenshot(page, kind, highlight) if highlight else await self.page_shot(page)
             )
         details.setdefault("viewport", self.viewport)
+        if self._step_label():
+            details.setdefault("after_step", self._step_label())
         if self.role:
             details["roles"] = [self.role]
         rule = rule or (f"{kind}:{details['rule']}" if details.get("rule") else f"{kind}:{rule_of(title)}")
@@ -649,6 +704,8 @@ class RunContext:
             "fingerprint": fp,
             "rule": rule[:200],
             "stable": stable_key(raw),
+            # The id shown to people and agents: the same problem keeps it from run to run (the row id does not).
+            "ref": self._ref(stable_key(raw), fp),
             "status": "open",
             "created_at": time.time(),
         }

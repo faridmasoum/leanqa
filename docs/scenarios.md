@@ -53,7 +53,7 @@ redesigns better than CSS.
 | `label` | A form field by its label | `{label: Email}` |
 | `placeholder` | A field by its placeholder | `{placeholder: Search}` |
 | `text` | An element by its visible text | `{text: Add to cart}` |
-| `testid` | `data-testid` | `{testid: checkout}` |
+| `testid` | `data-testid`, then `data-test`, `data-cy`, `data-qa`, `data-test-id` (`testid_attribute` in leanqa.yml or the project settings goes first) | `{testid: checkout}` |
 | `alt` | An image by its alt text | `{alt: Company logo}` |
 | `title` | An element by its `title` attribute | `{title: Close}` |
 | `css` | A CSS selector | `{css: "#submit"}` |
@@ -109,8 +109,17 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_value: {target: TARGET, value: "x"}` | The field contains exactly `x`. |
 | `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
 | `expect_status: 403` | The last page opened (or `request` sent) answered this status, or one of a list. |
+| `expect_request: {path: /login, method: POST, status: 422}` | The page made that request and got that answer (`status` may be a list, `path` may hold `*`, `method` is optional). Declared answers are expected from the scenario's first step, so a form refused on purpose is not reported as a failed request. |
 
-Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms).
+Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms; per project or
+per run with the `step_timeout_ms` setting). A failed `expect_text` says how long it waited, what the page
+showed instead, and names a dialog LeanQA left open only when it is still open at that moment.
+
+A form request refused with 400, 409 or 422 is not reported as a failed request when the next
+`expect_text` or `expect_visible` passes: the scenario showed that the refusal was the expected answer.
+
+An `audit` step checks the page as it is at that step, without reloading it. Each finding names the
+step it was taken after (`get_issue`), and a finding seen again lists the steps and pages.
 
 After a `goto`, LeanQA closes only consent-type popups (cookie banners, newsletter and install prompts, rating
 requests). A product tour, a confirmation or an error dialog stays open, so a scenario can check it. Every dialog
@@ -180,7 +189,12 @@ with the wheel, and `goto` clicks a visible link to that address when the page h
 
 ## Healing: what happens when the page changes
 
-When a target is not found as written (after waiting for the step timeout), LeanQA tries, in order:
+Only steps that act on the page heal: `click`, `fill`, `select`, `hover`, `check` and the like. Checks
+(`wait_for` and every `expect_*` step) never heal, and never reuse an earlier heal: a check that does not
+find what it names fails, and its message names the closest element on the page ("closest on the page:
+h2 “Change this order”, 86%") so you can see what was there instead.
+
+When an action's target is not found as written (after waiting for the step timeout), LeanQA tries, in order:
 
 1. **A heal remembered from an earlier run** of this project.
 2. **Fuzzy matching, locally.** The words of the target (name, label, text, placeholder, alt, title,
@@ -192,15 +206,16 @@ When a target is not found as written (after waiting for the step timeout), Lean
    page's interactive elements (id, role, text, at most 40) and picks one or none. See [ai.md](ai.md).
 
 A heal is stored with a durable description of the element (test id, id, role + name, label,
-placeholder or text) and reused next time. The step is shown as **healed** (`~` in the terminal) and
-an `info` issue "Test target changed" tells you to update the scenario if the change is permanent.
+placeholder or text) and reused next time. The step is shown as **healed** (`~` in the terminal), the
+run's first line counts healed steps, and a `low` issue "Test target changed" tells you to update the
+scenario if the change is permanent.
 Targets with no words (pure CSS or XPath) cannot be healed.
 
 ## Signing in
 
 LeanQA signs in by itself. When a page the run opens sends the browser to a sign-in screen, the screen
 is recognised from the page alone (a password field; or a phone, email or code field together with a
-sign-in address, a redirect, or a "Log in" / "ورود" heading or button), filled in and submitted. Flows
+sign-in address, a redirect, or a "Log in" / "Sign in" heading or button), filled in and submitted. Flows
 in several steps (email, then password; phone number, then a code sent by SMS, including one box per
 digit) are followed step by step. The pages that only showed the sign-in screen are then opened again,
 signed in, and every later scenario starts with the same session.
@@ -270,17 +285,17 @@ visual checks are repeated per viewport; the other audits run once per page.
 Targets match the text people see, so scenarios work in any language:
 
 ```yaml
-name: جستجوی محصول (موبایل)
+name: Produktsuche (mobil)
 viewport: mobile
-tags: [fa, rtl]
+tags: [de]
 steps:
-  - goto: /fa
-  - expect_text: فروشگاه نمونه
-  - fill: {target: {placeholder: جستجو}, value: کتاب}
+  - goto: /de
+  - expect_text: Beispielshop
+  - fill: {target: {placeholder: Suchen}, value: Buch}
   - press: Enter
   - expect_url: re:q=
-  - click: {role: link, name: ورود}
-  - expect_visible: {role: button, name: ورود به حساب}
+  - click: {role: link, name: Anmelden}
+  - expect_visible: {role: button, name: Konto öffnen}
 ```
 
 To make dates, numbers and `Accept-Language` match your audience, set the project's `locale` (for

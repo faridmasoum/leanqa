@@ -67,7 +67,7 @@ async def not_found(page: Page, ctx: RunContext, monitor: PageMonitor) -> None:
     finally:
         monitor.muted = False
     mentions = any(word in text.lower() for word in ("404", "not found", "doesn't exist", "does not exist",
-                                                     "no such page", "یافت نشد", "پیدا نشد", "introuvable",
+                                                     "no such page", "introuvable",
                                                      "no encontrada", "nicht gefunden"))
     if status >= 500:
         await ctx.add_issue(

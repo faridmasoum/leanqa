@@ -31,25 +31,25 @@ LOGIN = """<html><head><title>Log in</title></head><body><main><h1>Log in</h1>{e
 <a href="/forgot">Forgot password?</a></main></body></html>"""
 
 # A single-page app: phone number first, then a one-time code, no <form> element anywhere.
-SPA_LOGIN = """<html><head><title>Welcome</title></head><body><main><h1>ورود</h1><div id="step"></div>
+SPA_LOGIN = """<html><head><title>Welcome</title></head><body><main><h1>Sign in</h1><div id="step"></div>
 <script>
 const step = document.getElementById('step');
 function phone() {
-  step.innerHTML = '<label for="m">شماره موبایل</label><input id="m" type="tel" inputmode="numeric">' +
-                   '<button id="go">ادامه</button>';
+  step.innerHTML = '<label for="m">Mobile number</label><input id="m" type="tel" inputmode="numeric">' +
+                   '<button id="go">Continue</button>';
   document.getElementById('go').onclick = () => fetch('/api/send-code', {method: 'POST',
     body: document.getElementById('m').value}).then(code);
 }
 function code() {
-  step.innerHTML = '<p>کد تایید را وارد کنید</p>' +
+  step.innerHTML = '<p>Enter the verification code</p>' +
     [0, 1, 2, 3].map((i) => '<input class="d" maxlength="1" inputmode="numeric" aria-label="digit ' + i + '">').join('') +
-    '<button id="ok">تایید</button>';
+    '<button id="ok">Verify</button>';
   const boxes = Array.from(document.querySelectorAll('.d'));
   boxes.forEach((b, i) => b.addEventListener('input', () => { if (b.value && boxes[i + 1]) boxes[i + 1].focus(); }));
   document.getElementById('ok').onclick = () => fetch('/api/verify', {method: 'POST',
     body: boxes.map((b) => b.value).join('')}).then((r) => r.json()).then((d) => {
       if (d.ok) { localStorage.setItem('token', 't'); location.href = '/spa/a'; }
-      else { step.insertAdjacentHTML('afterbegin', '<div role="alert">کد اشتباه است</div>'); }
+      else { step.insertAdjacentHTML('afterbegin', '<div role="alert">Wrong code</div>'); }
     });
 }
 phone();
@@ -59,18 +59,18 @@ phone();
 PWA_LOGIN = """<html><head><title>App</title></head><body><main><div id="root"></div><script>
 const root = document.getElementById('root');
 function phone() {
-  root.innerHTML = '<form id="f"><label for="phone-input">شماره موبایل</label>' +
+  root.innerHTML = '<form id="f"><label for="phone-input">Mobile number</label>' +
     '<select><option>IR</option></select><input id="phone-input" type="tel" inputmode="numeric">' +
-    '<button type="submit">دریافت کد تایید</button></form>';
+    '<button type="submit">Get code</button></form>';
   document.getElementById('f').onsubmit = (e) => { e.preventDefault();
     fetch('/api/send-code', {method: 'POST', body: document.getElementById('phone-input').value}).then(() => {
       history.pushState({}, '', '/pwa/verify'); verify(); }); };
 }
 function verify() {
-  root.innerHTML = '<h1>تایید شماره موبایل</h1><div style="position:relative;width:300px;height:56px">' +
+  root.innerHTML = '<h1>Verify your mobile number</h1><div style="position:relative;width:300px;height:56px">' +
     '<input id="code-input" type="tel" inputmode="numeric" autocomplete="one-time-code" maxlength="6" ' +
     'style="position:absolute;inset:0;width:100%;height:100%;opacity:0"></div>' +
-    '<button type="button" id="resend">ارسال مجدد کد</button>';
+    '<button type="button" id="resend">Resend code</button>';
   document.getElementById('resend').onclick = () => fetch('/api/resend', {method: 'POST'});
   document.getElementById('code-input').addEventListener('input', (e) => {
     if (e.target.value.length === 6) fetch('/api/verify', {method: 'POST', body: e.target.value})
@@ -123,9 +123,9 @@ def site() -> Iterator[tuple[str, dict]]:
                 # The page after signing in has a short numeric code field of its own (a discount code). It is not
                 # another sign-in step and must not make LeanQA ask for a code again.
                 guard = PWA_GUARD.replace("/pwa/login", "/pwa2/login")
-                self._send(200, f"<html><head><title>Preparation</title>{guard}</head><body><main><h1>آمادگی</h1>"
-                                "<label for='c'>کد</label><input id='c' inputmode='numeric' maxlength='6'>"
-                                "<button>ثبت</button><a href='/pwa2/prep?tab=2'>next</a></main></body></html>")
+                self._send(200, f"<html><head><title>Preparation</title>{guard}</head><body><main><h1>Preparation</h1>"
+                                "<label for='c'>Discount code</label><input id='c' inputmode='numeric' maxlength='6'>"
+                                "<button>Save</button><a href='/pwa2/prep?tab=2'>next</a></main></body></html>")
             elif path in ("/pwa/home", "/pwa/profile"):
                 self._send(200, f"<html><head><title>PWA {path}</title>{PWA_GUARD}</head><body><main>"
                                 f"<h1>PWA {path}</h1><a href='/pwa/profile'>profile</a></main></body></html>")

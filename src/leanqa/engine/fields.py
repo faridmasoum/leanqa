@@ -27,7 +27,8 @@ GRACE_WIDGET_MS = 700  # a field that says it suggests: its debounce can be long
 GRACE_PLAIN_MS = 60  # a field known to be plain
 MAX_QUERIES = 4  # different texts tried before a suggesting field is given up
 TYPED = ("text", "search", "email", "tel", "url", "input")  # types typed key by key (others take fill())
-SEED = {"fa": "محمد", "ar": "محمد", "ru": "санкт", "de": "berlin", "fr": "paris", "es": "san"}
+SEED = {"ar": "\u0645\u062d\u0645\u062f",  # "Muhammad" in Arabic: a common first word
+        "ru": "санкт", "de": "berlin", "fr": "paris", "es": "san"}
 SEED_DEFAULT = "san"
 
 
@@ -176,6 +177,20 @@ async def _look(page: Page, locator: Locator, info: dict[str, Any], net: NetWatc
     return activity, found
 
 
+ACTIVE_OPTION = """(field) => {
+  if (field.getAttribute('aria-activedescendant')) return true;
+  const active = document.activeElement;
+  if (active && active !== field && active.matches('[role=option], li, [role=menuitem]')) return true;
+  const ids = (field.getAttribute('aria-controls') || field.getAttribute('aria-owns') || '').split(/\\s+/)
+    .filter(Boolean);
+  const lists = ids.map(id => document.getElementById(id)).filter(Boolean);
+  if (!lists.length) lists.push(document);
+  return lists.some(list => [...list.querySelectorAll('[role=option], li')].some(o => o.offsetParent !== null && (
+    o.getAttribute('aria-selected') === 'true' || o.getAttribute('data-highlighted') !== null ||
+    /(^|[\\s_-])(active|highlight\\w*|focus\\w*|selected|hover\\w*)($|[\\s_-])/i.test(o.className || ''))));
+}"""
+
+
 async def _pick(page: Page, locator: Locator, info: dict[str, Any], found: dict[str, Any], ctx: Any,
                 net: NetWatch, wait: int, *, field_el: Locator | None = None) -> str:
     """Click the first real suggestion (the next one if that changed nothing). Returns its text, '' when none took."""
@@ -194,8 +209,12 @@ async def _pick(page: Page, locator: Locator, info: dict[str, Any], found: dict[
         found = await _suggestions(locator, info)  # the list may have been redrawn
     if found.get("items") and (info.get("widget") in ("combobox", "suggest") or found.get("expanded")):
         # The library handles the keyboard itself: the first entry and Enter, as a person would.
+        # Enter only once an entry is really highlighted: in a field whose list ignores the keyboard, Enter
+        # submits the form, which the scenario did not ask for.
         try:
             await locator.press("ArrowDown", timeout=1000)
+            if not await locator.evaluate(ACTIVE_OPTION, timeout=1000):
+                return ""
             await locator.press("Enter", timeout=1000)
         except Exception:
             return ""

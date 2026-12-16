@@ -92,7 +92,7 @@ async def test_project_tests_run_heal_and_fail_honestly(core, demo_url):
     failed = by_name["Wrong expectation"]
     assert failed["status"] == "failed" and "Free shipping" in failed["error"]
     assert failed["steps"][-1]["screenshot"]
-    assert any(i["kind"] == "locator" and i["severity"] == "info" for i in detail["issues"])
+    assert any(i["kind"] == "locator" and i["severity"] == "low" for i in detail["issues"])
     assert detail["summary"]["ai"]["calls"] == 0
 
     # second run: the heal is remembered, and the project's own imported tests pass as written

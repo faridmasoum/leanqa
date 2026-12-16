@@ -39,7 +39,7 @@ button{background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer}
 """
 
 NAV = """<nav><a href="/">Home</a><a href="/products">Products</a><a href="/about">About</a>
-<a href="/contact">Contact</a><a href="/fa">فارسی</a><a href="/login">Sign in</a></nav>"""
+<a href="/contact">Contact</a><a href="/rtl">עברית</a><a href="/login">Sign in</a></nav>"""
 
 
 def page(title: str, body: str, lang: str = "en") -> str:
@@ -75,11 +75,11 @@ ABOUT = page("About us", """
 <p>Questions? <a href="/contact">Contact us</a>.</p>
 """)
 
-FA = page("فروشگاه", """
-<h1>فروشگاه نمونه</h1>
-<p>به فروشگاه نمونه خوش آمدید. این صفحه برای آزمایش پشتیبانی از زبان‌های راست به چپ ساخته شده است
-و متن آن عمداً بدون تنظیم جهت صفحه نوشته شده تا ابزار آن را تشخیص دهد.</p>
-""", lang="fa")
+RTL = page("חנות", """
+<h1>חנות לדוגמה</h1>
+<p>ברוכים הבאים לחנות לדוגמה. הדף הזה נבנה כדי לבדוק תמיכה בשפות שנכתבות מימין לשמאל,
+והטקסט שלו נכתב בכוונה בלי לקבוע את כיוון הדף, כדי שהכלי יזהה זאת.</p>
+""", lang="he")
 
 CONTACT_FORM = """
 <h1>Contact</h1>
@@ -205,58 +205,57 @@ paint();
 def missions_page() -> str:
     cards = "".join(
         f'<div class="card" style="cursor:pointer" data-open="{i}" data-title="{t}">{t}</div>'
-        for i, t in (("read", "خواندن متن"), ("check", "چک‌لیست آمادگی"), ("list", "فهرست دلایل"))
+        for i, t in (("read", "Read the text"), ("check", "Readiness checklist"), ("list", "List your reasons"))
     )
-    long_text = "<p>" + " ".join(["این متن را تا انتها بخوانید تا دکمه فعال شود."] * 60) + "</p>"
+    long_text = "<p>" + " ".join(["Read this text to the end to enable the button."] * 60) + "</p>"
     boxes = (
-        MISSION_BOX.format(id="read", title="خواندن متن", button="خواندم",
+        MISSION_BOX.format(id="read", title="Read the text", button="I have read it",
                            body=f'<div id="text" style="height:120px;overflow-y:auto">{long_text}</div>')
-        + MISSION_BOX.format(id="check", title="چک‌لیست", button="انجام شد", body="".join(
-            f'<label><input type="checkbox"> مورد {n}</label>' for n in ("اول", "دوم", "سوم")))
-        + MISSION_BOX.format(id="list", title="فهرست دلایل", button="ثبت فهرست", body=(
-            '<input id="item" placeholder="یک دلیل بنویسید"><button id="add-item" type="button">افزودن</button>'
+        + MISSION_BOX.format(id="check", title="Checklist", button="Done", body="".join(
+            f'<label><input type="checkbox"> Item {n}</label>' for n in ("one", "two", "three")))
+        + MISSION_BOX.format(id="list", title="List your reasons", button="Save the list", body=(
+            '<input id="item" placeholder="Write a reason"><button id="add-item" type="button">Add</button>'
             '<ul id="items"></ul>'))
     )
     nav = ('<div style="position:fixed;bottom:24px;left:0;right:0;z-index:50;display:flex;justify-content:center;'
            'pointer-events:none"><div style="pointer-events:auto;background:#fff;border-radius:24px;padding:8px;'
-           'display:flex;gap:16px;box-shadow:0 4px 12px #0003"><button>خانه</button><button>ابزار</button>'
-           '<button>تنظیمات</button></div></div>')
-    body = (f'<h1>مرحله آمادگی</h1>{cards}<button id="next" style="width:100%" disabled>ورود به مرحله بعد</button>'
+           'display:flex;gap:16px;box-shadow:0 4px 12px #0003"><button>Home</button><button>Tools</button>'
+           '<button>Settings</button></div></div>')
+    body = (f'<h1>Get ready</h1>{cards}<button id="next" style="width:100%" disabled>Go to the next stage</button>'
             f"{boxes}{nav}"
             '<div id="ready" hidden style="position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:60">'
             '<div style="background:#fff;margin:60px auto;max-width:420px;border-radius:16px;padding:16px">'
-            '<h2>آماده‌ای؟</h2><p>همه ماموریت‌ها انجام شد.</p>'
-            '<button id="start" style="width:100%">شروع خان اول</button></div></div>')
+            '<h2>Ready?</h2><p>Every mission is done.</p>'
+            '<button id="start" style="width:100%">Start stage one</button></div></div>')
     script = MISSIONS_SCRIPT.replace("__DONE__", str(sorted(STATE["missions"])))
-    return page("آمادگی", body + script, lang="fa")
+    return page("Get ready", body + script)
 
 
-SETUP = page("تکمیل پروفایل", """
-<h1>تکمیل پروفایل</h1>
-<label for="nick">نام مستعار</label>
-<input id="nick" placeholder="مثلاً: مسافر، رهرو، یا نام خودت...">
-<button id="go" style="width:100%" disabled>شروع مسیر</button>
-<nav><a href="/">خانه</a></nav>
+SETUP = page("Complete your profile", """
+<h1>Complete your profile</h1>
+<label for="nick">Nickname</label>
+<input id="nick" placeholder="e.g. Traveller, Walker, or your own name...">
+<button id="go" style="width:100%" disabled>Start the journey</button>
+<nav><a href="/">Home</a></nav>
 <script>
 const nick = document.getElementById('nick'), go = document.getElementById('go');
 nick.oninput = () => { go.disabled = !nick.value.trim(); };
 go.onclick = () => fetch('/api/nickname', {method: 'POST', body: nick.value}).then(() => location.href = '/setup/done');
 </script>
-""", lang="fa")
+""")
 
 
-LESSON = page("درس", """
-<h1>درس صوتی</h1><button id="open" style="width:100%">کپسول آموزشی</button>
+LESSON = page("Lesson", """
+<h1>Audio lesson</h1><button id="open" style="width:100%">Learning capsule</button>
 <div id="box" role="dialog" aria-modal="true" hidden style="position:fixed;inset:0;background:rgba(0,0,0,.4)">
 <div style="background:#fff;margin:60px auto;max-width:420px;padding:16px">
-<h2>کپسول آموزشی</h2>
+<h2>Learning capsule</h2>
 <button id="play" aria-label=""><svg width="16" height="16"><polygon points="0,0 16,8 0,16"/></svg></button>
-<span id="time">۰:۰۰</span> <button class="rate">1x</button><button class="rate">1.5x</button><button class="rate">2x</button>
-<button id="done" style="width:100%" disabled>تا انتها گوش بده</button></div></div>
+<span id="time">0:00</span> <button class="rate">1x</button><button class="rate">1.5x</button><button class="rate">2x</button>
+<button id="done" style="width:100%" disabled>Listen to the end</button></div></div>
 <script>
 const DURATION = 10; let t = 0, rate = 1, timer = null;
-const fa = (n) => String(n).replace(/\\d/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[d]);
-const show = () => { document.getElementById('time').textContent = fa(Math.floor(t / 60)) + ':' + fa(String(t % 60).padStart(2, '0')); };
+const show = () => { document.getElementById('time').textContent = Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
 const tick = () => { t += 1; show(); if (t >= DURATION) { clearInterval(timer); timer = null; document.getElementById('done').disabled = false; } };
 const run = () => { clearInterval(timer); timer = setInterval(tick, 1000 / rate); };
 document.getElementById('open').onclick = () => { document.getElementById('box').hidden = false; };
@@ -265,23 +264,23 @@ for (const b of document.querySelectorAll('.rate')) b.onclick = () => { rate = p
 document.getElementById('done').onclick = () => fetch('/api/mission', {method: 'POST', body: 'audio'})
   .then(() => { document.getElementById('box').hidden = true; });
 </script>
-""", lang="fa")
+""")
 
 
-OTP_LOGIN = page("ورود", """
-<h1>ورود به حساب</h1>
-<div id="step1"><label>شماره موبایل <input id="phone" type="tel" placeholder="09xxxxxxxxx"></label>
-<button id="go">ادامه</button></div>
-<div id="step2" hidden><label>کد تایید <input id="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></label>
-<button id="verify">ورود</button><p id="err" role="alert"></p></div>
+OTP_LOGIN = page("Sign in", """
+<h1>Sign in to your account</h1>
+<div id="step1"><label>Mobile number <input id="phone" type="tel" placeholder="09xxxxxxxxx"></label>
+<button id="go">Continue</button></div>
+<div id="step2" hidden><label>Verification code <input id="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></label>
+<button id="verify">Sign in</button><p id="err" role="alert"></p></div>
 <script>
 document.getElementById('go').onclick = () => { document.getElementById('step1').hidden = true; document.getElementById('step2').hidden = false; };
 document.getElementById('verify').onclick = () => fetch('/api/otp', {method: 'POST', body: JSON.stringify({
   phone: document.getElementById('phone').value, code: document.getElementById('code').value})}).then((r) => {
-  if (r.ok) location.href = '/otp-home'; else document.getElementById('err').textContent = 'کد اشتباه است';
+  if (r.ok) location.href = '/otp-home'; else document.getElementById('err').textContent = 'Wrong code';
 });
 </script>
-""", lang="fa")
+""")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -311,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
-        routes = {"/": HOME, "/products": PRODUCTS, "/about": ABOUT, "/fa": FA,
+        routes = {"/": HOME, "/products": PRODUCTS, "/about": ABOUT, "/rtl": RTL,
                   "/contact": page("Contact", CONTACT_FORM.format(message="")),
                   "/login": page("Sign in", LOGIN_FORM.format(message="")), "/widgets": WIDGETS}
         if path in routes:
@@ -319,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/missions":
             self.send(200, missions_page())
         elif path == "/missions/next":
-            self.send(200, page("خان اول", "<h1>خان اول</h1>", lang="fa"))
+            self.send(200, page("Stage one", "<h1>Stage one</h1>"))
         elif path == "/lesson":
             self.send(200, LESSON)
         elif path == "/draft":  # its fields are saved by a step elsewhere: the button here sends nothing
@@ -328,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
                                 '<button>Keep</button></form>'))
         elif path == "/partner-login":
             self.send(200, page("Partner", '<h1>Partner sign-in</h1><button>Sign in</button>'
-                                '<button>[DEV] مشاهده پیش‌نمایش پنل (بدون لاگین)</button>'))
+                                '<button>[DEV] Preview the panel (without login)</button>'))
         elif path == "/share":
             self.send(200, page("Share", '<h1>Invite</h1><button id="copy">Copy invite</button> '
                                 '<button id="dead">Telegram</button><nav><button class="on">Friends</button>'
@@ -348,20 +347,20 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/setup":
             self.send(200, SETUP)
         elif path == "/setup/done":
-            self.send(200, page("شروع", "<h1>مسیر شروع شد</h1>", lang="fa"))
+            self.send(200, page("Started", "<h1>The journey has started</h1>"))
         elif path == "/otp-login":
             self.send(200, OTP_LOGIN)
         elif path == "/otp-home":
             if "otp=ok" in (self.headers.get("Cookie") or ""):
-                self.send(200, page("خانه", '<h1>خوش آمدید</h1><a href="/otp-invite">کد معرف</a> '
-                                    '<a href="/otp-profile">پروفایل</a>', lang="fa"))
+                self.send(200, page("Home", '<h1>Welcome home</h1><a href="/otp-invite">Referral code</a> '
+                                    '<a href="/otp-profile">Profile</a>'))
             else:
                 self.send(302, "", headers={"Location": "/otp-login"})
         elif path == "/otp-invite":  # a step of the sign-up flow: without the previous step it goes back to sign-in
             self.send(302, "", headers={"Location": "/otp-login"})
         elif path == "/otp-profile":
             if "otp=ok" in (self.headers.get("Cookie") or ""):
-                self.send(200, page("پروفایل", "<h1>پروفایل من</h1>", lang="fa"))
+                self.send(200, page("Profile", "<h1>My profile</h1>"))
             else:
                 self.send(302, "", headers={"Location": "/otp-login"})
         elif path == "/account":

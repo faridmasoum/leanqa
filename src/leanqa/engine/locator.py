@@ -38,11 +38,23 @@ class Resolved:
     frame: str = ""  # the iframe it was found in, when not in the page itself
 
 
-def build_locators(page: Page | Frame, target: Target) -> list[Locator]:
-    """All ways the target could be found, most reliable first."""
+# Attributes test ids are written in by the common test tools (Testing Library, Cypress, Selenium/QA conventions).
+TESTID_ATTRIBUTES = ("data-testid", "data-test", "data-cy", "data-qa", "data-test-id")
+
+
+def testid_attributes(preferred: str = "") -> list[str]:
+    """The attributes a ``testid`` target is looked up in, the project's own (testid_attribute) first."""
+    first = (preferred or "").strip()
+    return list(dict.fromkeys([first, *TESTID_ATTRIBUTES] if first else TESTID_ATTRIBUTES))
+
+
+def build_locators(page: Page | Frame, target: Target, testid_attr: str = "") -> list[Locator]:
+    """All ways the target could be found, most reliable first. A test id is looked up in ``testid_attr`` (the
+    project's testid_attribute) first, then in data-testid, data-test, data-cy, data-qa and data-test-id."""
     out: list[Locator] = []
     if target.testid:
-        out.append(page.get_by_test_id(target.testid))
+        for attr in testid_attributes(testid_attr):
+            out.append(page.locator(f"[{attr}={json.dumps(target.testid)}]"))
     if target.role:
         if target.name:
             out.append(page.get_by_role(target.role, name=target.name, exact=target.exact))  # type: ignore[arg-type]
@@ -94,22 +106,24 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
                   want_visible: bool = True, heal: bool = True) -> Resolved:
     timeout_ms = timeout_ms if timeout_ms is not None else ctx.settings.step_timeout_ms
     deadline = time.monotonic() + timeout_ms / 1000
-    locators = build_locators(page, target)
+    testid_attr = testid_attribute(ctx)
+    locators = build_locators(page, target, testid_attr)
 
-    remembered = ctx.db.one(
+    # A check must find what it names: neither a new similarity match nor an earlier one stands in for it.
+    remembered = heal and ctx.db.one(
         "SELECT healed FROM heals WHERE project_id = ? AND target_key = ?", [ctx.project["id"], target.key()]
     )
     remembered_locators: list[Locator] = []
     if remembered:
         try:
-            remembered_locators = build_locators(page, Target(**json.loads(remembered["healed"])))
+            remembered_locators = build_locators(page, Target(**json.loads(remembered["healed"])), testid_attr)
         except Exception:
             remembered_locators = []
 
     while True:
         if target.frame:  # only in the frames named
             for frame in _frames(page, target.frame):
-                found = await _first_match(build_locators(frame, target), target.nth, want_visible)
+                found = await _first_match(build_locators(frame, target, testid_attr), target.nth, want_visible)
                 if found is not None:
                     return Resolved(found, frame=frame.url or frame.name)
         else:
@@ -118,7 +132,7 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
                 return Resolved(found)
             # Not in the page itself: fields of a payment form or an embedded widget live in iframes.
             for frame in page.frames[1:]:
-                found = await _first_match(build_locators(frame, target), target.nth, want_visible)
+                found = await _first_match(build_locators(frame, target, testid_attr), target.nth, want_visible)
                 if found is not None:
                     return Resolved(found, frame=frame.url or frame.name)
         if remembered_locators:
@@ -136,7 +150,41 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
         healed = await _heal(page, target, ctx)
         if healed is not None:
             return healed
-    raise TargetNotFound(f"could not find element: {target.describe()}")
+    tried = (f" (looked for the test id in {', '.join(testid_attributes(testid_attr))}; set testid_attribute "
+             "when the app uses another attribute)") if target.testid else ""
+    if not heal and target.words() and not target.frame:
+        closest = await _closest(page, target)
+        if closest:
+            raise TargetNotFound(f"could not find element: {target.describe()} (closest on the page: {closest}; "
+                                 f"checks are never matched by similarity){tried}")
+    raise TargetNotFound(f"could not find element: {target.describe()}{tried}")
+
+
+def testid_attribute(ctx: RunContext) -> str:
+    """The attribute the app writes its test ids in: the project setting, else leanqa.yml, else data-testid."""
+    value = ctx.option("testid_attribute") or ""
+    if not value and ctx.spec is not None:
+        value = getattr(ctx.spec, "testid_attribute", "") or ""
+    return str(value).strip()
+
+
+async def _closest(page: Page, target: Target) -> str:
+    """The most similar element, named in a failed check so the reader sees what the page shows instead."""
+    try:
+        candidates: list[dict[str, Any]] = await page.evaluate(js.HEAL_CANDIDATES)
+    except Exception:
+        return ""
+    if not candidates:
+        return ""
+    score, cand = rank_candidates(target, candidates)[0]
+    if score < 60:
+        return ""
+    label = cand.get("text") or cand.get("aria") or cand.get("label") or cand.get("placeholder") or cand["tag"]
+    attr = cand.get("testid_attr") or ""
+    if target.testid and cand.get("testid") == target.testid and attr:
+        return (f"{cand['tag']} with {attr}=“{target.testid}”, the same test id in another attribute: set "
+                f"testid_attribute: {attr}")
+    return f"{cand['tag']} “{label[:80]}”, {score:.0f}%"
 
 
 def _frames(page: Page, wanted: str) -> list[Frame]:

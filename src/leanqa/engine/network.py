@@ -17,6 +17,20 @@ ALWAYS = ("data:", "blob:", "about:", "chrome-extension:", "chrome:", "devtools:
 BLOCKED_REASON = "blockedbyclient"
 
 
+def why_blocked(source: str) -> str:
+    """Why outside hosts are blocked in a run whose declaration came from ``source`` (ProjectFile.source)."""
+    if "leanqa.y" in (source or "") or source.endswith((".yml", ".yaml")):
+        return "the project file blocks outside hosts (network.block_external)"
+    return ("outside hosts are blocked by default in this run (no leanqa.yml declares otherwise), so test data "
+            "never leaves the machine")
+
+
+def how_to_allow(hosts: list[str]) -> str:
+    example = ", ".join(f'"{h}"' for h in hosts[:3]) or '"cdn.example.com"'
+    return (f'allow them with settings={{"network": {{"allow": [{example}]}}}} on the call, or network.allow in '
+            "leanqa.yml")
+
+
 class NetworkGuard:
     def __init__(self, base_url: str, allow: list[str] | None = None):
         own = (urlsplit(base_url).hostname or "").lower()

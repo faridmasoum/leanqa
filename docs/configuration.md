@@ -85,6 +85,7 @@ Each project has its own settings, edited in the panel (project page) or with
 | `auto_audit` | `true` | Audit every page a scenario reaches. Turn off to run only what scenarios ask for. |
 | `allow_destructive` | `false` | Also test forms that look destructive (delete, pay, ...). |
 | `check_external_links` | `false` | Also check links to other websites. |
+| `seo_behind_signin` | `false` | Also report search-engine findings (meta description, h1) on sign-in pages and pages seen signed in. A missing title or viewport tag is reported everywhere. |
 | `visual_threshold` | `0.03` | Share of changed pixels above which a page counts as visually different. |
 | `locale` | (browser default) | Browser locale, for example `fa-IR`. |
 | `timezone` | (browser default) | Browser time zone, for example `Asia/Tehran`. |

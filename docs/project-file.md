@@ -17,6 +17,8 @@ seeded accounts). Agents get the format with the MCP tool `get_project_file_form
 ```yaml
 version: 1
 unattended: true            # never wait for a person: anything not declared gets the safe answer (no, skip)
+testid_attribute: data-test  # where the app writes test ids ({testid: x} targets); unset: data-testid, then
+                            # data-test, data-cy, data-qa and data-test-id are all tried
 app:                        # LeanQA starts the app itself, on a throwaway database, and stops it afterwards
   manage: true              # may LeanQA run the commands below
   database: disposable      # required for `setup`: LeanQA never runs setup against a database you keep
@@ -27,17 +29,31 @@ app:                        # LeanQA starts the app itself, on a throwaway datab
   ready_url: "http://127.0.0.1:{port}/"   # must answer before testing starts
   teardown: []              # the server is stopped and {tmp} deleted anyway
   timeout_s: 120
+  version_url: /api/version # the build under test, recorded with every run and shown in the report (a version or
+                            # commit; JSON fields version/commit/build are read). Else version_command's output,
+                            # else the project folder's git commit, else a hash of the start page's assets.
+  version_command: "git describe --tags --always"
 forms:
   submit: true              # submit empty, invalid and hostile values into forms
   hosts: [localhost, 127.0.0.1]   # only when the app runs on one of these hosts
+  protect: true             # default: forms that edit identifiers (slug, domain, handle, API keys, current
+                            # password) or sit on settings/profile/account pages are never submitted, so a run
+                            # cannot change what the next runs depend on. false: test them (throwaway data only)
+  protect_fields: [store_code]     # more field names or labels to protect (regexes)
+  protect_paths: [/team/settings]  # more page paths to protect (regexes)
 signin:
   on_missing: skip          # a sign-in screen with no declared account: skip | ask
   repeat: crawl             # scenarios without a role run again per role: crawl (crawls only) | all
+  logout_url: /logout       # opened before switching roles (cookies, storage and the tab are reset anyway)
   roles:
-    admin: {identifier_env: QA_ADMIN_USER, password_env: QA_ADMIN_PASSWORD, login_url: /login, check_url: /admin}
+    admin: {identifier_env: QA_ADMIN_USER, password_env: QA_ADMIN_PASSWORD, login_url: /login, check_url: /admin,
+            identity_url: /api/user}   # must name this role's account, or the role fails
 network:
   block_external: true      # the browser sends nothing outside the app's host and `allow`
   allow: ["*.example-cdn.com"]
+  expected:                 # answers the app gives on purpose: never reported as failed requests
+    - {path: /api/cart, status: 404}   # "no cart yet": the app answers 404 until something is added
+    - {path: /api/orders/*/status, method: PATCH, status: 409}
 routes:
   include: [/reports]       # always tested, even when nothing links there
   exclude: [/logout, /admin/danger]
@@ -48,6 +64,18 @@ report:
   min_severity: medium      # lower findings stay out of the default answer
   fail_on: high             # `leanqa run --fail-on` default
 ```
+
+## What a run records
+
+- **The build under test** (`app.version_url`, `app.version_command`, the project's git commit, or a hash of the
+  start page's assets): in the first lines of every report, so results can be tied to a build. A run on the same
+  build as the previous one says so.
+- **Who each role was**: after signing in, the role's account must be the one named by `identity_url` (or found
+  in a current-user answer such as `/api/user`). A role signed in as someone else fails, and so does the run.
+- **Every write**: each POST, PUT, PATCH and DELETE the run sent to the app, with its status, role, scenario and
+  the action that sent it (`summary.writes`, and "Writes this run made" in the HTML report).
+- **Steps not reached**: after a failed step, and for every scenario of a role that could not sign in; a run
+  never passes on steps it skipped.
 
 ## Running without a person
 
@@ -118,10 +146,21 @@ database server.
 
 ## Network
 
-With `network.block_external: true` (the default for any project with a file or `settings`), the test
-browser sends nothing to a host other than the app's own and the hosts in `allow` (`*.domain.com`
-wildcards work). Blocked requests are counted by host and listed in the report; they are not reported
-as broken resources. Forms whose action points at another host are not submitted.
+With `network.block_external: true` (the default for any project with a file or `settings`, so also
+for an unattended run without a file), the test browser sends nothing to a host other than the app's
+own and the hosts in `allow` (`*.domain.com` wildcards work). Blocked requests are counted by host and
+listed in the report with how to allow them (`settings={"network": {"allow": ["fonts.bunny.net"]}}`
+on the call, or `network.allow` here); they are not reported as broken resources. A blocked font or
+stylesheet never stops a run: a page counts as empty only when it still shows nothing after 10
+seconds, and a run stops before testing only when that empty start page's scripts were blocked. Forms
+whose action points at another host are not submitted.
+
+`network.expected` lists answers the app gives on purpose, such as a 404 that means "nothing pending":
+`path` (with `*` for any part), `status` (one or a list) and optionally `method`. Those answers are never
+reported as failed requests. Without it, a GET that answers 404 with a JSON body is reported as a `low`
+"API answers 404 with JSON" note, not as a failed request. A refused change (a 4xx to a request that
+is not GET) is not reported when the same request is sent again and succeeds, as in a
+confirm-then-retry flow, or when a later `expect_text` / `expect_visible` in the scenario passes.
 
 LeanQA sees only the browser. Mail, SMS, payments and queues sent by the server are the project's job:
 point them at local drivers in `app.env` (`MAIL_MAILER=log`, `QUEUE_CONNECTION=sync`, test payment
@@ -145,6 +184,9 @@ Every route that was not tested gets a reason: `needs_signin`, `needs another ro
   page.
 - After a run, `accept_baseline(run_id)` (or `leanqa baseline accept <folder> [--run RUN_ID]`) records its issues as
   known. Later reports show only what is new, plus how many were fixed and how many are still open.
+  Before any baseline is accepted, a run is compared with the previous finished run of the same
+  project and paths, so `fixed` counts from the second run on. Issue ids (`#7e532486a882`) are derived
+  from what the issue is and where, so the same problem keeps its id from run to run.
   A run with nothing new answers in a few lines.
 - `report.min_severity` keeps lower findings out of the default answer; `list_issues` still shows them.
 

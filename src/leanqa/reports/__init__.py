@@ -44,6 +44,9 @@ def junit(run: dict[str, Any]) -> str:
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
            f'<testsuite name={quoteattr("LeanQA: " + name)} tests="{len(results) + len(blocking)}" '
            f'failures="{failures}" time="{seconds:.2f}">']
+    build = run.get("build") or (run.get("summary") or {}).get("build") or {}
+    if build.get("label"):
+        out.append(f'  <properties><property name="build" value={quoteattr(build["label"])}/></properties>')
     for result in results:
         out.append(f'  <testcase classname="scenario" name={quoteattr(result["name"])} time="{result["duration_ms"] / 1000:.2f}">')
         if result["status"] == "failed":
@@ -72,6 +75,43 @@ def _thumb(core: LeanQA, relative: str) -> str:
         return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
     except Exception:
         return ""
+
+
+def _facts_block(summary: dict[str, Any]) -> str:
+    """Who each role really was, the steps never reached, and every write the run sent to the app."""
+    e = html.escape
+    parts = []
+    identities = summary.get("identities") or {}
+    roles_failed = summary.get("roles_failed") or {}
+    if identities or roles_failed:
+        rows = []
+        for role in dict.fromkeys([*identities, *roles_failed]):
+            who = identities.get(role) or {}
+            state = who.get("status") or "failed"
+            text = (f"signed in as {who.get('shown')} (confirmed by the {who.get('where')})" if state == "confirmed"
+                    else who.get("problem") or roles_failed.get(role) or "signed in; the account was not confirmed")
+            rows.append(f"<tr><td>{e(role)}</td><td>{e(state)}</td><td>{e(text)}</td></tr>")
+        parts.append("<h2>Roles</h2><table><tr><th>Role</th><th>Identity</th><th></th></tr>" + "".join(rows)
+                     + "</table>")
+    not_reached = summary.get("not_reached") or {}
+    if not_reached:
+        rows = "".join(f"<tr><td>{e(name)}</td><td>{e('; '.join(steps))}</td></tr>"
+                       for name, steps in not_reached.items())
+        parts.append(f"<h2>Not reached</h2><table><tr><th>Scenario</th><th>Steps that never ran</th></tr>{rows}"
+                     "</table>")
+    writes = summary.get("writes") or {}
+    if writes.get("total"):
+        rows = "".join(
+            f"<tr><td>{e(w['method'])}</td><td>{e(w['path'])}</td><td>{w.get('status') or ''}</td>"
+            f"<td>{e(w.get('role') or '')}</td><td>{e(w.get('scenario') or '')}</td>"
+            f"<td>{e(w.get('action') or ('signing in' if w.get('signin') else ''))}</td></tr>"
+            for w in writes.get("items") or [])
+        more = (f"<p class=\"muted\">{writes['total'] - len(writes.get('items') or [])} more in the JSON report.</p>"
+                if writes["total"] > len(writes.get("items") or []) else "")
+        parts.append(f"<details><summary>Writes this run made: {writes['total']} requests that may have changed the "
+                     "app's data</summary><table><tr><th>Method</th><th>Path</th><th>Status</th><th>Role</th>"
+                     f"<th>Scenario</th><th>Sent by</th></tr>{rows}</table>{more}</details>")
+    return "\n".join(parts)
 
 
 def html_report(core: LeanQA, run: dict[str, Any]) -> str:
@@ -108,13 +148,21 @@ def html_report(core: LeanQA, run: dict[str, Any]) -> str:
     others_block = (f"<details><summary>Not the project's: {len(others)} issues of other plugins, the theme, "
                     "trackers or the site itself (out of pass/fail)</summary><table><tr><th>Origin</th><th>Severity"
                     f"</th><th>Issue</th><th>Source</th></tr>{other_rows}</table></details>") if others else ""
-    notes = "".join(
-        f'<article class="note"><h3>{e(n["title"])}</h3>'
-        + (' <span class="chip" style="background:#0284c7">needs a ' + e(n["needs_model"]) + ' model</span>' if n.get("needs_model") else "")
-        + f'<p class="url">{e(n.get("url") or "")}</p><pre>{e(n["detail"])}</pre></article>'
-        for n in summary.get("notices") or []
-    )
-    notes_block = f"<h2>Needs your attention</h2>{notes}" if notes else ""
+    def note(n: dict[str, Any], css: str) -> str:
+        return (f'<article class="{css}"><h3>{e(n["title"])}</h3>'
+                + (' <span class="chip" style="background:#0284c7">needs a ' + e(n["needs_model"]) + ' model</span>'
+                   if n.get("needs_model") else "")
+                + f'<p class="url">{e(n.get("url") or "")}</p><pre>{e(n["detail"])}</pre></article>')
+
+    notices = summary.get("notices") or []
+    attention = "".join(note(n, "note") for n in notices if n.get("level", "attention") != "info")
+    info = "".join(note(n, "info") for n in notices if n.get("level") == "info")
+    notes_block = (f"<h2>Needs your attention</h2>{attention}" if attention else "") + \
+        (f"<h2>Notes</h2>{info}" if info else "")
+    facts_block = _facts_block(summary)
+    build = run.get("build") or summary.get("build") or {}
+    build_text = f" · build {e(build['label'])}" + (" (same as the previous run)" if build.get("same_as_previous")
+                                                    else "") if build.get("label") else ""
     status = run["status"]
     color = {"passed": "#16a34a", "failed": "#dc2626"}.get(status, "#6b7280")
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -130,15 +178,16 @@ td,th{{padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:left;vertical
 article{{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px;margin:12px 0}}
 article h3{{display:inline;font-size:16px;margin:0}} .kind{{color:#64748b;font-size:12px;text-transform:uppercase}}
 .url{{color:#2563eb;margin:4px 0;word-break:break-all}} pre{{white-space:pre-wrap;font:13px/1.5 ui-monospace,monospace;margin:8px 0}}
-.note{{border-color:#f59e0b;background:#fffbeb}}
+.note{{border-color:#f59e0b;background:#fffbeb}} .info{{border-color:#bae6fd;background:#f0f9ff}}
 img{{max-width:100%;border:1px solid #e2e8f0;border-radius:6px}}
 </style></head><body><main>
 <h1>{e(project.get('name', 'Project'))}</h1>
-<p class="muted">{e(project.get('base_url', ''))} · {when} · run {e(run['id'])}</p>
+<p class="muted">{e(project.get('base_url', ''))} · {when} · run {e(run['id'])}{build_text}</p>
 <p><span class="status">{e(status)}</span> &nbsp; {chips}</p>
 <p class="muted">{summary.get('pages', 0)} pages · {(summary.get('scenarios') or {}).get('passed', 0)}/{(summary.get('scenarios') or {}).get('total', 0)} scenarios passed
 · {summary.get('duration_ms', 0) / 1000:.0f}s · AI: {ai.get('calls', 0)} calls ({ai.get('cached', 0)} cached), ${ai.get('cost_usd', 0):.4f}</p>
 {notes_block}
+{facts_block}
 <h2>Scenarios</h2><table><tr><th></th><th>Scenario</th><th>Source</th><th>Time</th><th>Error</th></tr>{rows}</table>
 <h2>Issues ({len(issues)})</h2>{''.join(cards) or '<p>No issues found.</p>'}
 {others_block}

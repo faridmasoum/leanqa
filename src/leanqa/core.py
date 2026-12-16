@@ -102,6 +102,24 @@ def _kill_tree(pid: int, *, force: bool) -> None:
     os.killpg(os.getpgid(pid), signal.SIGKILL if force else signal.SIGTERM)
 
 
+def git_identity(folder: str) -> str:
+    """The repository a folder belongs to: its git common dir (shared by all worktrees), else the origin URL."""
+    import subprocess
+
+    def git(*args: str) -> str:
+        try:
+            done = subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common:
+        return "git:" + str(Path(common).resolve())
+    remote = git("config", "--get", "remote.origin.url")
+    return f"remote:{remote}" if remote else ""
+
+
 class NotFound(LookupError):
     pass
 
@@ -349,6 +367,11 @@ class LeanQA:
             base_url = target["base_url"]
         if start_command is None:
             start_command = target["command"] if target else ""
+            if start_command and user_url and (await launcher.probe(base_url.rstrip("/"))).is_app:
+                # The app already answers at the URL given: whatever serves it, a command guessed from the files
+                # (docker compose for another checkout, say) is not how it runs, so none is kept.
+                start_command = ""
+                settings = {**(settings or {}), "running_at_connect": True}
         if not name:
             name = Path(path).name if path else (urlsplit(base_url).netloc or base_url)
         project = self.db.insert("projects", {
@@ -535,6 +558,44 @@ class LeanQA:
         run["paused"] = dict(ctx.paused) if ctx is not None and ctx.paused else None
         return run
 
+    def run_issues(self, run_id: str, min_severity: str = "", role: str = "", origin: str = "") -> dict[str, Any]:
+        """A run's issues in a stable, machine-readable shape (GET /api/runs/{id}/issues): ``id`` is the reference
+        the reports show (#...), stable across runs; ``selector`` the first affected element; ``role`` the role the
+        issue was found as ("" when signed out); ``evidence`` what proves it."""
+        run = self.run(run_id)  # NotFound for an unknown run
+        order = ["critical", "high", "medium", "low", "info"]
+        if min_severity and min_severity not in order:
+            raise ValueError(f"min_severity must be one of {', '.join(order)}")
+        floor = order.index(min_severity) if min_severity else len(order) - 1
+        rows = self.db.query("SELECT * FROM issues WHERE run_id = ? ORDER BY created_at", [run_id])
+        out = []
+        for row in rows:
+            details = row.get("details") or {}
+            roles = [str(r) for r in details.get("roles") or []]
+            item_origin = issue_origin(row)
+            if order.index(row["severity"]) > floor or (role and role not in roles) or \
+                    (origin and item_origin != origin):
+                continue
+            selectors = [str(s) for s in details.get("elements") or []]
+            if details.get("selector") and details["selector"] not in selectors:
+                selectors.insert(0, str(details["selector"]))
+            evidence = {k: v for k, v in details.items()
+                        if k in ("html", "resource", "status", "form", "payload", "link", "missing", "metrics",
+                                 "step", "healed", "occurrences", "viewport", "ratio", "after_step", "pages",
+                                 "covered_by", "control", "fields", "endpoint", "controls", "call_log")}
+            evidence["description"] = row["description"]
+            if row.get("screenshot"):
+                evidence["screenshot"] = f"/artifacts/{row['screenshot']}"
+            out.append({
+                "id": f"#{row['ref']}" if row.get("ref") else row["id"], "row_id": row["id"],
+                "severity": row["severity"], "rule": row.get("rule") or "", "kind": row["kind"],
+                "title": row["title"], "url": row["url"], "selector": selectors[0] if selectors else "",
+                "selectors": selectors, "role": roles[0] if roles else "", "roles": roles, "origin": item_origin,
+                "status": row.get("status") or "open", "scenario": row.get("scenario") or "", "evidence": evidence,
+            })
+        out.sort(key=lambda i: order.index(i["severity"]))
+        return {"run_id": run_id, "status": run["status"], "count": len(out), "issues": out}
+
     def progress(self, run_id: str, run: dict[str, Any] | None = None) -> dict[str, Any]:
         """How far a run is and how long it will still take (see engine.progress)."""
         ctx = self.contexts.get(run_id)
@@ -570,7 +631,10 @@ class LeanQA:
         project = self.project(project_id)
         options = dict(options or {})
         options.pop("secrets", None)  # never stored with the run
-        spec = projectfile.resolve(project.get("path") or "", options.pop("settings", None))
+        for_file, for_run = projectfile.split_settings(options.pop("settings", None))
+        if for_run:
+            options["project_settings"] = for_run  # this run only, over the project's own values
+        spec = projectfile.resolve(project.get("path") or "", for_file or None)
         if spec is not None:
             options["spec"] = {**spec.model_dump(), "source": spec.source}
         managed = spec is not None and spec.app is not None and bool(spec.app.start)
@@ -586,7 +650,8 @@ class LeanQA:
                      "selector": str(scope.get("selector") or "").strip(),
                      "follow_links": bool(scope.get("follow_links"))}
             options["scope"] = scope
-            if not scenarios and not scenario_ids:  # saved or given scenarios run as they are, kept inside the scope
+            if not scenarios and not scenario_ids and not scoping.scenarios_only(scope["checks"]):
+                # saved or given scenarios run as they are, kept inside the scope; checks "none" runs the saved ones
                 scenarios = scoping.scenarios_for_scope(scope["paths"], scope["checks"],
                                                         follow_links=scope["follow_links"],
                                                         selector=scope["selector"])
@@ -875,7 +940,8 @@ class LeanQA:
 
     async def _run_task(self, run_id: str, project: dict[str, Any], items: list[tuple[str, str, Scenario]],
                         options: dict[str, Any]) -> None:
-        settings = project_settings.apply_overrides(self.settings, project.get("settings") or {})
+        settings = project_settings.apply_overrides(
+            self.settings, {**(project.get("settings") or {}), **(options.get("project_settings") or {})})
         overrides = {k: options[k] for k in ("ai_mode", "headless") if options.get(k) is not None}
         if options.get("agent") and not (project.get("settings") or {}).get("agent_max_questions") and \
                 not AiRouter(settings, self.db).text_enabled:
@@ -897,6 +963,10 @@ class LeanQA:
                               if options.get("kind") != "load" else [("Load test", ["load"])],
                               history=self._durations(project_id)),
         )
+        for other in self.contexts.values():  # runs against the same app load it at the same time
+            if _origin_of(other.base_url) == _origin_of(ctx.base_url):
+                other.concurrent += 1
+                ctx.concurrent += 1
         self.contexts[run_id] = ctx
         ctx.on_pause = lambda info: self._on_pause(run_id, project_id, info)
         ctx.on_user_action = lambda _item: self._changed(run_id)
@@ -1041,11 +1111,15 @@ class LeanQA:
             return
         if spec.unattended:
             ctx.decisions.update({k: SAFE_ANSWERS[k] for k in open_})
-            ctx.notice("undeclared", "Some decisions were not in the project file, so the safe answer was used",
-                       "Not declared: " + "; ".join(SETUP_QUESTIONS[k] for k in open_) + ". The run went on without "
-                       "them (forms not submitted, sign-in skipped, the app not started). Declare them in leanqa.yml "
-                       "(get_project_file_format), or pass approve_side_effects=true to allow the side effects the "
-                       "file leaves open (a \"no\" in the file always wins).")
+            # How to treat a sign-in screen only matters if a page asks: ask_credentials says so when one does.
+            told = [k for k in open_ if k != "signin"]
+            if told:
+                went_on = {"submit_forms": "forms not submitted", "start_app": "the app not started"}
+                ctx.notice("undeclared", "Some decisions were not in the project file, so the safe answer was used",
+                           "Not declared: " + "; ".join(SETUP_QUESTIONS[k] for k in told) + ". The run went on "
+                           f"without them ({', '.join(went_on[k] for k in told)}). Declare them in leanqa.yml "
+                           "(get_project_file_format), or pass approve_side_effects=true to allow the side effects "
+                           "the file leaves open (a \"no\" in the file always wins).")
             return
         project_id, run_id = ctx.project["id"], ctx.run_id
         detail = "Before testing, decide once whether LeanQA may: " + "; ".join(SETUP_QUESTIONS[k] for k in open_)
@@ -1618,6 +1692,11 @@ class LeanQA:
             if ctx.spec.unattended or choice == "skip" or (choice is None and ctx.spec.signin.roles):
                 ctx.log("a page asks to sign in with details the project file does not declare; continuing without "
                         "(signin.on_missing)", "warning")
+                ctx.notice("signin-skipped", "A page asked to sign in and no account is declared, so LeanQA did not "
+                           "sign in", f"{url} asks to sign in. Pages behind it are tested only when a scenario signs "
+                           "in itself (fill the form, with the password as ${NAME} and secrets={NAME: ...}) or an "
+                           "account is declared in leanqa.yml (signin.roles; signin: ask to be asked instead).",
+                           url=url)
                 return None
         if not self.hub.listening and not (ctx is not None and ctx.options.get("agent")):
             if ctx is not None:
@@ -1817,8 +1896,17 @@ class LeanQA:
         rank = {name: i for i, name in enumerate(SEVERITIES)}
         issues = self.db.query("SELECT * FROM issues WHERE run_id = ?", [run_id])
         issues.sort(key=lambda i: (rank.get(i["severity"], 9), i["created_at"]))
+        source = self.baseline_source(run["project_id"])
         baseline = {row["stable"]: row for row in self.db.query("SELECT * FROM baseline WHERE project_id = ?",
-                                                                 [run["project_id"]])}
+                                                                 [source["id"] if source else run["project_id"]])}
+        previous = None
+        if not baseline:  # nothing accepted yet: what the last comparable run found is what is known
+            previous = self._previous_run(run)
+            if previous is not None:
+                baseline = {(row["stable"] or row["fingerprint"]): row for row in self.db.query(
+                    "SELECT * FROM issues WHERE run_id = ?", [previous["id"]])}
+                for row in baseline.values():
+                    row["stable"] = row["stable"] or row["fingerprint"]
         visited = set(((run.get("summary") or {}).get("visited")) or [])
         current = {i["stable"] or i["fingerprint"] for i in issues}
         new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline]
@@ -1830,9 +1918,59 @@ class LeanQA:
         shown = [i for i in own if rank.get(i["severity"], 9) <= rank[minimum]]
         fixed = [b for b in baseline.values() if b["stable"] not in current
                  and (urlsplit(b["url"]).path.rstrip("/") or "/") in visited]
-        return {"baseline": len(baseline), "new": new, "shown": shown, "below": len(own) - len(shown),
+        return {"baseline": len(baseline) if previous is None else 0, "baseline_from": source,
+                "previous": previous["id"] if previous is not None else None, "new": new, "shown": shown,
+                "below": len(own) - len(shown),
                 "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third),
                 "site": len(site)}
+
+    def _previous_run(self, run: dict[str, Any]) -> dict[str, Any] | None:
+        """The latest finished run of the same project before ``run`` that tested the same part of it (the same
+        requested paths), so its issues are a fair comparison."""
+        scope = ((run.get("options") or {}).get("scope") or {}).get("paths") or []
+        for row in self.db.query(
+                "SELECT * FROM runs WHERE project_id = ? AND id != ? AND created_at < ? AND status IN "
+                "('passed', 'failed') ORDER BY created_at DESC LIMIT 20",
+                [run["project_id"], run["id"], run["created_at"]]):
+            if (((row.get("options") or {}).get("scope") or {}).get("paths") or []) == scope:
+                return row
+        return None
+
+    def issue(self, ref: str) -> dict[str, Any] | None:
+        """An issue by its row id or by the ref the reports show (#7e532486a882: the newest with that ref)."""
+        ref = str(ref or "").strip().lstrip("#")
+        if not ref:
+            return None
+        return self.db.get("issues", ref) or self.db.one(
+            "SELECT * FROM issues WHERE ref = ? ORDER BY created_at DESC LIMIT 1", [ref])
+
+    def git_identity(self, project: dict[str, Any]) -> str:
+        """What makes two checkouts the same app: the repository's shared git folder (every worktree of a clone has
+        the same one), else its origin remote. "" outside git. Kept in the project's settings once known."""
+        known = (project.get("settings") or {}).get("git_identity")
+        if known is not None or not project.get("path"):
+            return known or ""
+        identity = git_identity(project["path"])
+        self.db.update("projects", project["id"], {"settings": {**(project.get("settings") or {}),
+                                                                "git_identity": identity}})
+        project.setdefault("settings", {})["git_identity"] = identity
+        return identity
+
+    def baseline_source(self, project_id: str) -> dict[str, Any] | None:
+        """Another project whose baseline this one uses: a checkout (a git worktree or clone) of the same repository
+        that has a baseline while this one has none yet. None when the project has its own, or no sibling."""
+        if self.db.one("SELECT 1 AS x FROM baseline WHERE project_id = ? LIMIT 1", [project_id]):
+            return None
+        project = self.project(project_id)
+        identity = self.git_identity(project)
+        if not identity:
+            return None
+        for other in self.db.query("SELECT * FROM projects WHERE id != ? AND path != '' ORDER BY created_at DESC",
+                                   [project_id]):
+            if self.git_identity(other) == identity and \
+                    self.db.one("SELECT 1 AS x FROM baseline WHERE project_id = ? LIMIT 1", [other["id"]]):
+                return {"id": other["id"], "name": other["name"], "path": other["path"]}
+        return None
 
     def accept_baseline(self, run_id: str, issue_ids: list[str] | None = None) -> int:
         """Accept a run's issues (all, or the given ones): later runs report them as still open, not as new."""
@@ -1841,7 +1979,7 @@ class LeanQA:
         wanted = {i.lstrip("#") for i in issue_ids or []}
         count = 0
         for issue in rows:
-            if wanted and issue["id"] not in wanted:
+            if wanted and issue["id"] not in wanted and issue.get("ref") not in wanted:
                 continue
             self.db.insert("baseline", {
                 "project_id": run["project_id"], "stable": issue["stable"] or issue["fingerprint"],
@@ -1924,3 +2062,8 @@ class LeanQA:
         for run_id in list(self._managed):
             await self._stop_managed(run_id)
         await self.browser.shutdown()
+
+
+def _origin_of(url: str) -> str:
+    parts = urlsplit(url or "")
+    return f"{parts.scheme}://{parts.netloc}"

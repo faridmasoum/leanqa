@@ -91,14 +91,14 @@ function StepIcon({ status }: { status: string }) {
     case "passed": return <CheckCircle2 className={cx(cls, "text-emerald-600 dark:text-emerald-400")} aria-label="passed" />;
     case "healed": return <Wand2 className={cx(cls, "text-violet-600 dark:text-violet-400")} aria-label="healed" />;
     case "failed": case "interrupted": return <XCircle className={cx(cls, "text-red-600 dark:text-red-400")} aria-label={status} />;
-    case "skipped": case "cancelled": return <MinusCircle className={cx(cls, "text-gray-400")} aria-label={status} />;
+    case "skipped": case "cancelled": case "not_reached": return <MinusCircle className={cx(cls, "text-gray-400")} aria-label={status} />;
     case "pending": return <CircleDashed className={cx(cls, "text-gray-400")} aria-label="waiting" />;
     default: return <Circle className={cx(cls, "text-gray-400")} aria-label={status} />;
   }
 }
 
 const SCENARIO_STATUS_TEXT: Record<string, string> = {
-  pending: "waiting", running: "running", passed: "passed", failed: "failed", healed: "healed", skipped: "skipped", interrupted: "interrupted", cancelled: "cancelled",
+  pending: "waiting", running: "running", passed: "passed", failed: "failed", healed: "healed", skipped: "skipped", not_reached: "not reached", interrupted: "interrupted", cancelled: "cancelled",
 };
 
 function ScenarioCard({ scenario, open, onToggle, runOver }: { scenario: ScenarioView; open: boolean; onToggle: () => void; runOver: boolean }) {
@@ -491,6 +491,7 @@ export default function RunViewPage() {
               <span>Started <Time ts={run.started_at ?? run.created_at} /></span>
               <span>Elapsed <span className="tabular-nums">{started ? duration(elapsedMs) : "–"}</span></span>
               {run.project?.base_url && <span dir="ltr">{run.project.base_url}</span>}
+              {run.build?.label && <span dir="ltr" title="The build of the app this run tested">build {run.build.label}{run.build.same_as_previous ? " (same as the previous run)" : ""}</span>}
               {run.options?.auto_approve && <span>side effects pre-approved</span>}
               {run.options?.agent && <span>requested by an agent</span>}
             </div>
