@@ -194,6 +194,11 @@ class Hub:
                 pass  # a stalled client must not slow down a test run
 
 
+def _without_empty(item: dict[str, Any]) -> dict[str, Any]:
+    """The item without the fields that say nothing: "", None, [] and {} (0 and False are answers and stay)."""
+    return {k: v for k, v in item.items() if not (v is None or (isinstance(v, str | list | dict) and not v))}
+
+
 class LeanQA:
     def __init__(self, settings: Settings | None = None, db: Database | None = None):
         self.base_settings = settings or get_settings()
@@ -564,7 +569,8 @@ class LeanQA:
     def run_issues(self, run_id: str, min_severity: str = "", role: str = "", origin: str = "") -> dict[str, Any]:
         """A run's issues in a stable, machine-readable shape (GET /api/runs/{id}/issues): ``id`` is the reference
         the reports show (#...), stable across runs; ``selector`` the first affected element; ``role`` the role the
-        issue was found as ("" when signed out); ``evidence`` what proves it."""
+        issue was found as; ``evidence`` what proves it. A field with nothing to say (no selector, signed out, no
+        screenshot) is left out, never sent as "" or null."""
         run = self.run(run_id)  # NotFound for an unknown run
         order = ["critical", "high", "medium", "low", "info"]
         if min_severity and min_severity not in order:
@@ -589,7 +595,7 @@ class LeanQA:
             evidence["description"] = row["description"]
             if row.get("screenshot"):
                 evidence["screenshot"] = f"/artifacts/{row['screenshot']}"
-            out.append({
+            out.append(_without_empty({
                 "id": f"#{row['ref']}" if row.get("ref") else row["id"], "row_id": row["id"],
                 "severity": row["severity"], "rule": row.get("rule") or "", "kind": row["kind"],
                 "title": row["title"], "url": row["url"], "selector": selectors[0] if selectors else "",
@@ -601,8 +607,8 @@ class LeanQA:
                 "screenshot": f"/artifacts/{row['screenshot']}" if row.get("screenshot") else "",
                 "screenshot_file": str(self.settings.artifacts_dir / row["screenshot"]) if row.get("screenshot")
                 else "",
-                "evidence": evidence,
-            })
+                "evidence": _without_empty(evidence),
+            }))
         out.sort(key=lambda i: order.index(i["severity"]))
         return {"run_id": run_id, "status": run["status"], "count": len(out), "issues": out}
 
@@ -658,13 +664,14 @@ class LeanQA:
             scope = {"paths": scoping.clean_paths(scope.get("paths")),
                      "checks": scoping.clean_checks(scope.get("checks")),
                      "selector": str(scope.get("selector") or "").strip(),
-                     "follow_links": bool(scope.get("follow_links"))}
+                     "follow_links": bool(scope.get("follow_links")),
+                     **({"start": str(scope["start"])} if scope.get("start") else {})}
             options["scope"] = scope
             if not scenarios and not scenario_ids and not scoping.scenarios_only(scope["checks"]):
                 # saved or given scenarios run as they are, kept inside the scope; checks "none" runs the saved ones
                 scenarios = scoping.scenarios_for_scope(scope["paths"], scope["checks"],
                                                         follow_links=scope["follow_links"],
-                                                        selector=scope["selector"])
+                                                        selector=scope["selector"], start=scope.get("start", ""))
         if scenarios:
             items = [("", "agent" if (options or {}).get("agent") else "adhoc", s) for s in scenarios]
         else:

@@ -216,7 +216,7 @@ class PageMonitor:
         if task is not None:
             self._tasks.add(task)
             task.add_done_callback(lambda t: (self._tasks.discard(t), t.exception() if not t.cancelled() else None))
-        if status < 400 and self.ctx.signed_in and request.resource_type in ("xhr", "fetch"):
+        if status < 400 and self._signed_in() and request.resource_type in ("xhr", "fetch"):
             self.ctx.api_ok_sections.add(_section(self.page.url))
             if "authorization" in request.headers:
                 self.ctx.api_bearer = True  # the app sends its session as a token header
@@ -268,7 +268,7 @@ class PageMonitor:
                 {"resource": response.url, "status": status}, fingerprint=f"image|{response.url}",
             ))
             return
-        elif status in (401, 403) and rtype in ("xhr", "fetch") and not self.ctx.signed_in:
+        elif status in (401, 403) and rtype in ("xhr", "fetch") and not self._signed_in():
             # Expected for a visitor who is not signed in: one finding for the whole API, not one per endpoint.
             origin = _origin(response.url)
             self._add_answer(request, response, Finding(
@@ -309,14 +309,19 @@ class PageMonitor:
             if endpoint not in self.denied[origin]:
                 self.denied[origin].append(endpoint)
             listing = "\n".join(f"- {e}" for e in self.denied[origin][:40])
-            self._add_answer(request, response, Finding(
+            finding = Finding(
                 "network", "medium", f"The API refuses the signed-in session ({origin})",
-                f"LeanQA signed in, but requests to the API still get HTTP {status}. Usually the session token is "
-                "not sent, has expired, or belongs to an account without access. Pages that depend on this data "
-                f"were tested without it.\n\nRefused endpoints:\n{listing}",
+                f"{self._who_signed_in()} signed in, but requests to the API still get HTTP {status}. Usually the "
+                "session token is not sent, has expired, or belongs to an account without access. Pages that depend "
+                f"on this data were tested without it.\n\nRefused endpoints:\n{listing}",
                 self.page.url, {"resource": response.url, "status": status, "endpoints": self.denied[origin]},
                 fingerprint=f"denied-signed|{origin}",
-            ))
+            )
+            self._add_answer(request, response, finding)
+            if status == 401:
+                task = asyncio.ensure_future(self._cookie_refused(finding, request, origin, listing))
+                self._tasks.add(task)
+                task.add_done_callback(lambda t: (self._tasks.discard(t), t.exception() if not t.cancelled() else None))
             self.ctx.notice(
                 "api-refuses-session", "Signed in, but the API still refuses the requests",
                 f"After signing in, {origin} answers HTTP {status} (first: {endpoint}). Either the sign-in did not "
@@ -366,6 +371,50 @@ class PageMonitor:
         self._add(finding)
         if rtype in ("document", "xhr", "fetch"):
             self._read_body(finding, request, response)
+
+    def _signed_in(self) -> bool:
+        """Signed in by LeanQA or by the scenario's own steps: either way the API is called with a session."""
+        if self.ctx.signed_in or self.ctx.scenario_signed_in:
+            return True
+        # The scenario typed a password and the app has left the sign-in page: the page it landed on calls the
+        # API at once, before the step that submitted the form has returned.
+        from ..auth import SIGNIN_PATH
+
+        return bool(self.ctx.password_filled and not SIGNIN_PATH.search(urlsplit(self.page.url).path))
+
+    def _who_signed_in(self) -> str:
+        return "LeanQA" if self.ctx.signed_in else "The scenario"
+
+    async def _cookie_refused(self, finding: Finding, request: Request, origin: str, listing: str) -> None:
+        """A 401 while signed in, to a request that did carry the cookies: the sign-in worked for the pages, and the
+        API does not take its session. One cause, in the app's configuration, so it is said as that (and high: every
+        page shows no data). Without cookies on the request, the finding says they were not sent."""
+        try:
+            sent = {k.lower() for k in await request.all_headers()}
+        except Exception:
+            return
+        if "cookie" not in sent:
+            finding.description += ("\n\nThe refused request carried no Cookie header: the browser did not send the "
+                                    "session to this address (another host or port than the page's, a cookie Domain "
+                                    "or SameSite that excludes it, or a request made without credentials).")
+            return
+        cross = origin != _origin(self.page.url)
+        kept = finding.description.split(listing, 1)[1] if listing and listing in finding.description else ""
+        finding.severity = "high"
+        finding.title = f"The API does not accept the session cookie ({origin})"
+        finding.fingerprint = f"denied-cookie|{origin}"
+        finding.details["cookie_sent"] = True
+        finding.description = (
+            f"{self._who_signed_in()} signed in and the pages open, but the API answers HTTP 401 to requests that "
+            "carry the session cookie. The session exists; the API does not treat these requests as signed in. "
+            "Check, in this order: the API's list of first-party (stateful) domains includes the exact host and "
+            "port the pages are served from (Laravel Sanctum: SANCTUM_STATEFUL_DOMAINS, and SESSION_DOMAIN); the "
+            "API routes run the session/cookie middleware; "
+            + ("CORS allows credentials for the page's origin (Access-Control-Allow-Credentials: true and that "
+               "origin, not *); " if cross else "the requests send the headers the API expects (Origin or Referer, "
+               "X-XSRF-TOKEN); ")
+            + "the session cookie's Domain, Secure and SameSite fit this address. Pages that depend on this data "
+            f"were tested without it.\n\nRefused endpoints:\n{listing}{kept}")
 
     def _add_answer(self, request: Request, response: Response, finding: Finding) -> None:
         """Add a finding about a refused answer, with what the server said in it."""

@@ -54,6 +54,35 @@ HELPERS = r"""
   };
   // Really on screen for a sighted user.
   q.rendered = (el) => q.visible(el) && !q.hiddenTree(el) && !q.clipped(el) && !q.srOnly(el);
+  // Drawn where a sighted person can read it, for text checks: not faded out, not cut off by a parent that hides
+  // its overflow, not parked outside the page, not for screen readers only. Scrolled out of view still counts (a
+  // person scrolls), and so does an inert or aria-hidden region (the page behind a dialog is still drawn).
+  q.shown = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    if (el.closest('[hidden], dialog:not([open]), details:not([open]) > :not(summary)')) return false;
+    let own = getComputedStyle(el);
+    while (own.display === 'contents' && el.parentElement) { el = el.parentElement; own = getComputedStyle(el); }
+    if (own.visibility === 'hidden' || own.display === 'none') return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const doc = document.documentElement;
+    if (r.right + scrollX <= 0 || r.bottom + scrollY <= 0 || r.left + scrollX >= Math.max(doc.scrollWidth, innerWidth)) return false;
+    let left = r.left, top = r.top, right = r.right, bottom = r.bottom, opacity = 1;
+    for (let node = el; node && node.nodeType === 1 && node !== doc; node = node.parentElement) {
+      const s = node === el ? own : getComputedStyle(node);
+      if (s.display === 'none') return false;
+      opacity *= parseFloat(s.opacity || '1');
+      if (opacity < 0.05 || q.srOnly(node)) return false;
+      if (node === el || node === document.body) continue;
+      const cutX = /hidden|clip/.test(s.overflowX), cutY = /hidden|clip/.test(s.overflowY);
+      if (!cutX && !cutY) continue;
+      const b = node.getBoundingClientRect();
+      if (cutX) { left = Math.max(left, b.left); right = Math.min(right, b.right); }
+      if (cutY) { top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); }
+      if (right - left < 1 || bottom - top < 1) return false;
+    }
+    return true;
+  };
   q.path = (el) => {
     if (!el || el.nodeType !== 1) return '';
     if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) return '#' + CSS.escape(el.id);
@@ -100,7 +129,7 @@ HEAL_CANDIDATES = r"""
   const out = [];
   let i = 0;
   for (const el of document.querySelectorAll(sel)) {
-    if (!q.visible(el)) continue;
+    if (!q.visible(el) || el.closest('[inert]')) continue;  // nobody can use a control in an inert region
     const tag = el.tagName.toLowerCase();
     if (tag === 'input' && el.type === 'hidden') continue;
     const id = String(i++);
@@ -782,6 +811,54 @@ ACTIONS = r"""
 }
 """
 
+# Status messages showing now (role=status, a polite live region: "Saved", "No results", "Signing you in"): not
+# errors, but what the app last told the person. Short ones only, newest last.
+VISIBLE_STATUS = r"""
+() => {
+  const q = window.__leanqa;
+  const out = [];
+  for (const el of document.querySelectorAll('[role=status],[aria-live=polite]')) {
+    if (el.closest('[data-leanqa-hud]') || !q.visible(el)) continue;
+    if (el.querySelector('form, main, nav, input, select, textarea')) continue;
+    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (text.length >= 3 && text.length <= 200 && !out.includes(text)) out.push(text);
+  }
+  return out.slice(-2);
+}
+"""
+
+# Is a text on the page where a person can read it? "shown", "hidden" (in the page's text, but every place it
+# stands is faded out, cut off, off the page or for screen readers only) or "absent". Whitespace and case are
+# not compared.
+TEXT_SHOWN = r"""
+(needle) => {
+  const q = window.__leanqa;
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase();
+  needle = norm(needle).trim();
+  if (!document.body || !needle) return 'absent';
+  const has = (el) => norm(el.innerText).includes(needle);
+  if (!has(document.body)) return 'absent';
+  const stack = [document.body];
+  let checked = 0;
+  while (stack.length && checked < 300) {
+    const el = stack.pop();
+    const kids = Array.from(el.children).filter(has);
+    if (kids.length) { stack.push(...kids.reverse()); continue; }
+    checked++;
+    if (q.shown(el)) return 'shown';
+  }
+  return 'hidden';
+}
+"""
+
+# The text of each matched element a person can read (see q.shown); elements that are not drawn are left out.
+SHOWN_TEXTS = r"""
+(els) => {
+  const q = window.__leanqa;
+  return els.filter((e) => q.shown(e) || Array.from(e.children).some(q.shown)).map((e) => e.innerText || '');
+}
+"""
+
 # A loading screen that is on screen right now ("" when none): something busy (aria-busy, a progress bar) or a
 # large box with no controls whose words say it is loading. Its text, so a wait can say what it waited for.
 LOADING = r"""
@@ -797,7 +874,8 @@ LOADING = r"""
     if (el.getAttribute('aria-busy') === 'true' && big(el)) return text || 'busy';
     if (el.getAttribute('role') === 'progressbar') {
       // A bar with a value (step 2 of 4, an upload at 40%) is progress, not a loader, unless it is busy or sits on
-      // a layer over the page. A bar with no value is a loader when it fills its area or says it is loading.
+      // a layer over the page. A bar with no value is a loader when it says it is loading, or stands alone in a
+      // large, otherwise empty area; next to the page's content (a chat's step indicator) it is not.
       const busy = !!el.closest('[aria-busy=true]');
       let layer = false;
       for (let a = el.parentElement; a && a !== document.body; a = a.parentElement) {
@@ -805,7 +883,11 @@ LOADING = r"""
         if ((pos === 'fixed' || pos === 'absolute') && big(a)) { layer = true; break; }
       }
       const valued = el.hasAttribute('aria-valuenow') || (el.tagName === 'PROGRESS' && el.hasAttribute('value'));
-      if (busy || layer || (!valued && (big(el.parentElement || el) || words.test(text)))) return text || 'progress bar';
+      const area = el.parentElement || el;
+      const said = text + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('aria-valuetext') || '');
+      const alone = big(area) && q.text(area, 200).length < 60
+        && !area.querySelector('button, a[href], input:not([type=hidden]), select, textarea');
+      if (busy || layer || (!valued && (alone || words.test(said)))) return text || 'progress bar';
     }
     if (text && text.length <= 80 && words.test(text) && (big(el) || getComputedStyle(el).position === 'fixed')) return text;
   }
@@ -975,8 +1057,14 @@ CURRENT_ITEM = r"""
 # dumps, Xdebug output, Telescope or Clockwork links, an Ignition or Whoops error page). Words that only start like a
 # developer tag ("Dev's Special", "QA Burger", dev.user@example.com) are content, not controls.
 DEBUG_CONTROLS = r"""
-() => {
+(names) => {
   const q = window.__leanqa;
+  // Names of people and records the app's own API returned (a test user called "QA Login"): data, wherever shown.
+  const known = new Set((names || []).map((n) => String(n).trim().toLowerCase()));
+  // The control that opens the account menu shows who is signed in: a name, not a developer tool.
+  const account = (el) => !!el.closest('[class*=avatar i], [class*=account i], [class*=profile i], [class*=user-menu i], [class*=usermenu i], [class*=user_menu i], [data-user], [aria-label*=account i], [aria-label*=profile i]')
+    || ((el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded')) && !!el.querySelector('img, svg, [class*=avatar i], [class*=initial i]'));
+  const segment = (a, word) => { try { return new URL(a.href, location.href).pathname.split('/').includes(word); } catch (e) { return false; } };
   const words = /^\s*\[(dev|debug|test|qa)\]|^\s*(qa|dev|debug)\s*(mode|panel|tools?|only|menu|login|bypass)\b|\b(debug mode|debug panel|dev only|test only|bypass (login|auth|sign[- ]?in|payment|checks?)|skip (login|sign[- ]?in|auth))\b|without (login|sign[- ]?in)/i;
   const out = [];
   const seen = new Set();
@@ -1006,6 +1094,7 @@ DEBUG_CONTROLS = r"""
     if (!q.visible(el) || el.closest('[data-leanqa-hud]') || dataRow(el) || repeated(el)) continue;
     const text = (q.text(el, 80) || el.getAttribute('aria-label') || '').trim();
     if (!text || text.includes('@')) continue;  // an email address is someone's account, not a developer control
+    if (known.has(text.toLowerCase()) || account(el)) continue;
     const match = text.match(words);
     if (!match || seen.has(text)) continue;
     seen.add(text);
@@ -1016,13 +1105,16 @@ DEBUG_CONTROLS = r"""
     ['.sf-toolbar, .sf-toolbarreset, [id^="sfwdt"]', 'Symfony web debug toolbar'],
     ['pre.sf-dump', 'a dump() output'],
     ['.xdebug-var-dump, .xdebug-error', 'Xdebug output'],
-    ['a[href*="/telescope"]', 'a link to Laravel Telescope'],
-    ['a[href*="/clockwork"]', 'a link to Clockwork'],
     ['.Whoops, #whoops-container, .whoops-container', 'a Whoops error page'],
   ];
   for (const [selector, name] of widgets) {
     const el = document.querySelector(selector);
     if (el && !el.closest('[data-leanqa-hud]') && !seen.has(name)) { seen.add(name); out.push(describe(el, name, name, 'widget')); }
+  }
+  // A link to the tool itself (/telescope, /clockwork/app), not any address that contains the word.
+  for (const [word, name] of [['telescope', 'a link to Laravel Telescope'], ['clockwork', 'a link to Clockwork']]) {
+    const el = Array.from(document.querySelectorAll('a[href*="/' + word + '"]')).find((a) => segment(a, word) && !a.closest('[data-leanqa-hud]'));
+    if (el && !seen.has(name)) { seen.add(name); out.push(describe(el, name, name, 'widget')); }
   }
   if (/\bIgnition\b|^Whoops!/i.test(document.title) || document.querySelector('script[src*="ignition" i], [class*="ignition" i]')) {
     out.push(describe(document.body, 'an Ignition error page (APP_DEBUG is on)', 'Ignition', 'widget'));

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -48,9 +49,15 @@ def testid_attributes(preferred: str = "") -> list[str]:
     return list(dict.fromkeys([first, *TESTID_ATTRIBUTES] if first else TESTID_ATTRIBUTES))
 
 
-def build_locators(page: Page | Frame, target: Target, testid_attr: str = "") -> list[Locator]:
+# What a click on a text means first: a control with that name, before any text that merely contains the words.
+CLICKED_ROLES = ("button", "link", "tab", "menuitem")
+
+
+def build_locators(page: Page | Frame, target: Target, testid_attr: str = "", acting: bool = False) -> list[Locator]:
     """All ways the target could be found, most reliable first. A test id is looked up in ``testid_attr`` (the
-    project's testid_attribute) first, then in data-testid, data-test, data-cy, data-qa and data-test-id."""
+    project's testid_attribute) first, then in data-testid, data-test, data-cy, data-qa and data-test-id.
+    ``acting``: the target is about to be clicked, so a text names a control first ("Sign in" is the button, not
+    the heading "Sign in to your account"), then the exact text, then any text that contains it."""
     out: list[Locator] = []
     if target.testid:
         for attr in testid_attributes(testid_attr):
@@ -68,6 +75,10 @@ def build_locators(page: Page | Frame, target: Target, testid_attr: str = "") ->
     if target.placeholder:
         out.append(page.get_by_placeholder(target.placeholder, exact=target.exact))
     if target.text:
+        if acting and not target.exact:
+            for role in CLICKED_ROLES:
+                out.append(page.get_by_role(role, name=target.text, exact=True))  # type: ignore[arg-type]
+            out.append(page.get_by_text(target.text, exact=True))
         out.append(page.get_by_text(target.text, exact=target.exact))
     if target.alt:
         out.append(page.get_by_alt_text(target.alt, exact=target.exact))
@@ -80,7 +91,39 @@ def build_locators(page: Page | Frame, target: Target, testid_attr: str = "") ->
     return out
 
 
-async def _first_match(locators: list[Locator], nth: int | None, want_visible: bool) -> Locator | None:
+INERT_JS = """e => {
+  const r = e.closest('[inert]');
+  if (!r) return '';
+  const cls = typeof r.className === 'string' ? r.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).join('.') : '';
+  return '<' + r.tagName.toLowerCase() + (r.id ? ' id=' + r.id : '') + (cls ? ' class=' + cls : '') + ' inert>';
+}"""
+
+
+async def _inert(candidate: Locator) -> str:
+    """The inert region the element is in ("<aside id=sidebar inert>"), or "": the browser lets nobody click,
+    focus or type into an inert region, though the element may still have a box."""
+    try:
+        return str(await candidate.evaluate(INERT_JS, timeout=1000) or "")
+    except Exception:
+        return ""
+
+
+async def _inert_region(locators: list[Locator]) -> str:
+    """When the target exists only inside an inert region: that region."""
+    for locator in locators:
+        try:
+            count = await locator.count()
+        except Exception:
+            continue
+        for index in range(min(count, 8)):
+            region = await _inert(locator.nth(index))
+            if region:
+                return region
+    return ""
+
+
+async def _first_match(locators: list[Locator], nth: int | None, want_visible: bool,
+                       skip_inert: bool = False) -> Locator | None:
     for locator in locators:
         try:
             count = await locator.count()
@@ -95,7 +138,7 @@ async def _first_match(locators: list[Locator], nth: int | None, want_visible: b
         for index in range(min(count, 8)):  # prefer the first visible match
             candidate = locator.nth(index)
             try:
-                if await candidate.is_visible():
+                if await candidate.is_visible() and not (skip_inert and await _inert(candidate)):
                     return candidate
             except Exception:
                 continue
@@ -103,11 +146,14 @@ async def _first_match(locators: list[Locator], nth: int | None, want_visible: b
 
 
 async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: int | None = None,
-                  want_visible: bool = True, heal: bool = True) -> Resolved:
+                  want_visible: bool = True, heal: bool = True, acting: bool = False) -> Resolved:
     timeout_ms = timeout_ms if timeout_ms is not None else ctx.settings.step_timeout_ms
     deadline = time.monotonic() + timeout_ms / 1000
     testid_attr = testid_attribute(ctx)
-    locators = build_locators(page, target, testid_attr)
+    locators = build_locators(page, target, testid_attr, acting)
+    # An action cannot reach into an inert region (a collapsed sidebar, the page behind a dialog); a check still
+    # sees what is drawn there.
+    live = heal and want_visible
 
     # A check must find what it names: neither a new similarity match nor an earlier one stands in for it.
     remembered = heal and ctx.db.one(
@@ -126,27 +172,29 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
         # several matches in the dialog are an error, not a guess. Not in the dialog: looked up on the page as
         # before, and a click on it is then blocked by the dialog (closed when allowed, else "covered by").
         modal = await open_modal(page) if target.role and not target.frame and want_visible else None
-        found = await _in_modal(modal, target, testid_attr, strict) if modal is not None else None
+        found = await _in_modal(modal, target, testid_attr, strict, acting) if modal is not None else None
         if found is not None:
             return Resolved(found)
         if target.frame:  # only in the frames named
             for frame in _frames(page, target.frame):
-                found = await _first_match(build_locators(frame, target, testid_attr), target.nth, want_visible)
+                found = await _first_match(build_locators(frame, target, testid_attr, acting), target.nth,
+                                           want_visible, live)
                 if found is not None:
                     return Resolved(found, frame=frame.url or frame.name)
         else:
             found = await _on_page(page, target) if strict and modal is None and want_visible else None
             if found is None:
-                found = await _first_match(locators, target.nth, want_visible)
+                found = await _first_match(locators, target.nth, want_visible, live)
             if found is not None:
                 return Resolved(found)
             # Not in the page itself: fields of a payment form or an embedded widget live in iframes.
             for frame in page.frames[1:]:
-                found = await _first_match(build_locators(frame, target, testid_attr), target.nth, want_visible)
+                found = await _first_match(build_locators(frame, target, testid_attr, acting), target.nth,
+                                           want_visible, live)
                 if found is not None:
                     return Resolved(found, frame=frame.url or frame.name)
         if remembered_locators and modal is None:
-            found = await _first_match(remembered_locators, None, want_visible)
+            found = await _first_match(remembered_locators, None, want_visible, live)
             if found is not None:
                 return Resolved(found, healed="reused a previous heal")
         if time.monotonic() >= deadline:
@@ -158,6 +206,12 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
     if target.frame and not _frames(page, target.frame):
         raise TargetNotFound(f"could not find element: {target.describe()} (no frame on the page matches "
                              f"“{target.frame}”; frames: {', '.join(_frame_names(page)) or 'none'})")
+    if live and not target.frame:
+        region = await _inert_region(locators)
+        if region:  # it is there as written, only out of reach: a look-alike elsewhere must not stand in for it
+            raise TargetNotFound(f"no such enabled control: {target.describe()} is inside an inert region ({region}), "
+                                 "so nobody can click, focus or type into it until the app opens that region. "
+                                 "Open it first (a step before this one), or target the control that is in use")
     if heal and target.words() and not target.frame:
         healed = await _heal(page, target, ctx)
         if healed is not None:
@@ -239,7 +293,7 @@ async def dialog_title(modal: Locator) -> str:
         return ""
 
 
-async def _visible(locator: Locator, limit: int = 8) -> list[Locator]:
+async def _visible(locator: Locator, limit: int = 8, skip_inert: bool = True) -> list[Locator]:
     try:
         count = await locator.count()
     except Exception:
@@ -248,18 +302,19 @@ async def _visible(locator: Locator, limit: int = 8) -> list[Locator]:
     for index in range(min(count, limit)):
         candidate = locator.nth(index)
         try:
-            if await candidate.is_visible():
+            if await candidate.is_visible() and not (skip_inert and await _inert(candidate)):
                 out.append(candidate)
         except Exception:
             continue
     return out
 
 
-async def _in_modal(modal: Locator, target: Target, testid_attr: str, strict: bool = True) -> Locator | None:
+async def _in_modal(modal: Locator, target: Target, testid_attr: str, strict: bool = True,
+                    acting: bool = False) -> Locator | None:
     """The target inside the open dialog. Several visible matches fail with the candidates listed, unless exactly
     one of them has the name exactly or ``nth`` chooses."""
-    for locator in build_locators(modal, target, testid_attr):  # type: ignore[arg-type]
-        visible = await _visible(locator)
+    for locator in build_locators(modal, target, testid_attr, acting):  # type: ignore[arg-type]
+        visible = await _visible(locator, skip_inert=strict)
         if not visible:
             continue
         if target.nth is not None:
@@ -345,7 +400,13 @@ async def _what_is_there(page: Page, target: Target, limit: int = 5) -> str:
     controls = [c for c in candidates if c.get("role") in CONTROL_ROLES]
     if not controls:
         return ". No field or button is visible on the page"
-    ranked = [cand for _score, cand in rank_candidates(target, controls)] if target.words() else controls
+    if target.words():
+        ranked = [cand for _score, cand in rank_candidates(target, controls)]
+    else:  # nothing to compare names with (a css or a bare role): the controls of that kind first, named ones first
+        wanted = target.role or _css_role(target.css or "")
+        ranked = sorted(controls, key=lambda c: (c.get("role") != wanted if wanted else False,
+                                                 not (c.get("text") or c.get("aria") or c.get("label")
+                                                      or c.get("placeholder"))))
     fields = [c for c in ranked if c.get("role") in FIELD_ROLES]
     others = [c for c in ranked if c.get("role") not in FIELD_ROLES]
     wants_field = bool(target.placeholder or target.label or target.role in FIELD_ROLES)
@@ -355,6 +416,14 @@ async def _what_is_there(page: Page, target: Target, limit: int = 5) -> str:
         text += (". No text field is visible: it may show only after a click on one of these (use that click as "
                  "the step before, then fill)")
     return text
+
+
+def _css_role(css: str) -> str:
+    """The kind of control a css selector asks for, read from its last tag: "form button.primary" is a button."""
+    last = re.split(r"[\s>+~]+", css.strip())[-1] if css.strip() else ""
+    tag = re.match(r"[a-zA-Z]+", last)
+    return {"button": "button", "a": "link", "input": "textbox", "textarea": "textbox", "select": "combobox"}.get(
+        tag.group(0).lower() if tag else "", "")
 
 
 def _describe_candidate(cand: dict[str, Any]) -> str:

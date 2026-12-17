@@ -474,7 +474,11 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
             answer = await _ask(ctx, page.url, current, missing, page)
             if answer is None:
                 state.skipped = True
+                ctx.declined.add("signin")
                 ctx.log("continuing without signing in (no sign-in details were given)", "warning")
+                ctx.notice("signin-declined", "A page asked to sign in and no sign-in details were given, so LeanQA "
+                           "did not sign in", f"{page.url} asks to sign in. It was asked once and declined; the run "
+                           "does not ask again. Pages behind it are reported as not tested.", url=page.url)
                 return False
             state.values.update({k: v for k, v in answer.items() if v})
             for kind in answer:

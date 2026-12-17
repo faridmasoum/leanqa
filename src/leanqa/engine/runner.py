@@ -15,7 +15,7 @@ from playwright.async_api import Page
 from ..ai.router import parse_json
 from ..db import new_id
 from ..scenarios import scope as scoping
-from ..scenarios.model import VIEWPORTS, Scenario, Step, statuses
+from ..scenarios.model import SCOPED_TEXT, VIEWPORTS, Scenario, Step, statuses
 from . import auth, fields, human, js, overlays, steps
 from .auth import session_ended
 from .browser import BrowserManager, BrowserSession
@@ -863,6 +863,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.scenario = scenario.name
     ctx.viewport = scenario.viewport
     ctx.page_actions, ctx.variables, ctx.last_status = [], dict(scenario.variables), None
+    ctx.idle_click, ctx.scenario_moved = "", False
     sequence = scenario.run_steps  # setup, then steps; the teardown runs after them, whatever happened
     if "ai" in scenario.tags:
         source = "ai"
@@ -918,6 +919,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 page_errors_from = crashes  # errors of the page this step works on: since it was opened
             ctx.next_step = sequence[number] if number < len(sequence) else None
             ctx.current_step = f"step {number} ({label})"
+            ctx.scenario_moved = bool(setup) or number > 1
             try:
                 note = await _execute(page, step, ctx, monitor, record)
                 record["status"] = "healed" if note.startswith("healed") else "passed"
@@ -934,8 +936,15 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                     raise BrowserGone("the browser was closed during this scenario, so it could not finish") from exc
                 record["status"] = "failed"
                 record["error"] = _explain(exc)
-                if isinstance(exc, TargetNotFound) and not page.is_closed():
-                    record["error"] += await _before(ctx, page)  # what the page shows instead, errors included
+                # Every failure says where it happened and what the page shows (its address, title, error and
+                # status messages), whichever step it was.
+                if (not BEFORE_MARK.search(record["error"]) and not page.is_closed() and page.url.startswith("http")
+                        and step.action not in WIDE_STEPS | {"command", "request"}):
+                    record["error"] += await _before(ctx, page)
+                if ctx.idle_click and step.action not in ("click", "dblclick"):
+                    record["error"] += (f"\nNote: {ctx.idle_click} changed nothing (no request, no navigation, no "
+                                        "change on the page), so this step ran on the same page as before it. "
+                                        "It may have clicked a text or a button that does nothing")
                 log = getattr(exc, "call_log", "") or call_log(exc)
                 if log:
                     record["call_log"] = log
@@ -1091,11 +1100,19 @@ def _setup_steps(ctx: RunContext) -> list[Step]:
     return [Step.parse(item) for item in data or []]
 
 
+# Where _before's account of the page starts inside a failure message.
+BEFORE_MARK = re.compile(r"\. (Before this check LeanQA|The page is now) ")
+
+
 def _explain(exc: Exception) -> str:
     text = str(exc) or exc.__class__.__name__
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    lines = [line for line in text.splitlines() if line.strip() and "Call log" not in line and not line.startswith("  - ")]
-    return "\n".join(lines[:6])[:900]
+    # The failure itself is cut to a readable size; what the page shows (added by _before) is kept after it, so a
+    # long failure never loses its address and error messages.
+    mark = BEFORE_MARK.search(text)
+    head, tail = (text[:mark.start()], text[mark.start():]) if mark else (text, "")
+    lines = [line for line in head.splitlines() if line.strip() and "Call log" not in line and not line.startswith("  - ")]
+    return "\n".join(lines[:6])[:900] + " ".join(tail.split("\n"))[:1500]
 
 
 
@@ -1162,13 +1179,15 @@ async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], d
         await ctx.checkpoint()
 
 
-async def _scoped_text(page: Page, target: Any, ctx: RunContext) -> str:
-    """The visible text of the elements a text check's ``within`` names: all of them, or the last N."""
+async def _scoped_text(page: Page, target: Any, ctx: RunContext) -> str | None:
+    """The text a person can read in the elements a text check's ``within`` names: all of them, or the last N.
+    Elements that are not drawn (hidden, faded out, cut off, off the page) are left out. None: nothing on the
+    page matches ``within`` at all."""
     for locator in build_locators(page, target, testid_attribute(ctx)):
         try:
             if not await locator.count():
                 continue
-            texts = await locator.all_inner_texts()
+            texts = await locator.evaluate_all(js.SHOWN_TEXTS)
         except Exception:
             continue
         if target.last:
@@ -1176,7 +1195,21 @@ async def _scoped_text(page: Page, target: Any, ctx: RunContext) -> str:
         elif target.nth is not None:
             texts = texts[target.nth:target.nth + 1]
         return "\n".join(texts)
-    return ""
+    return None
+
+
+async def _text_state(page: Page, text: str) -> str:
+    """Where a text stands on the page: "shown", "hidden" (in the page, but not drawn where a person can read
+    it) or "absent"."""
+    try:
+        return str(await page.evaluate(js.TEXT_SHOWN, text))
+    except Exception:
+        return "absent"
+
+
+def _no_region(target: Any) -> str:
+    return (f"the `within` region {_scope_name(target)} is not on the page, so there is nothing to look in "
+            "(check the selector, or open the part of the page it is in first)")
 
 
 def _scope_name(target: Any) -> str:
@@ -1189,7 +1222,7 @@ def _scope_name(target: Any) -> str:
 async def _scope_shows(page: Page, target: Any, ctx: RunContext) -> str:
     if target is None:
         return ""
-    shown = " ".join((await _scoped_text(page, target, ctx)).split())
+    shown = " ".join((await _scoped_text(page, target, ctx) or "").split())
     return f". It shows «{shown[:159] + '…' if len(shown) > 160 else shown}»" if shown else ". It shows no text"
 
 
@@ -1220,8 +1253,10 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                                            if isinstance(v, str)})
 
     locator = None
-    if target is not None and action not in ("expect_hidden", "expect_count"):
-        found = await resolve(page, target, ctx, want_visible=action != "upload", heal=action not in ASSERTIONS)
+    scoped = action in SCOPED_TEXT  # there the target is the `within` region, read by the check itself
+    if target is not None and action not in ("expect_hidden", "expect_count") and not scoped:
+        found = await resolve(page, target, ctx, want_visible=action != "upload", heal=action not in ASSERTIONS,
+                              acting=action in ("click", "dblclick", "hover"))
         locator = found.locator
         if found.frame:
             note = f"found in the frame {found.frame[:80]}"
@@ -1297,8 +1332,15 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             except steps.StepError as exc:
                 raise StepFailed(str(exc)) from None
         case "click":
+            watch = await _watch_click(page, locator, monitor)
             await _blocked_says_by_what(page, locator, lambda: _unblocked(
                 page, ctx, lambda: human.click(page, locator, ctx, timeout=timeout)))  # type: ignore[arg-type]
+            if await _click_did_nothing(page, ctx, monitor, watch):
+                ctx.idle_click = ctx.current_step or "the click before"
+                note = "; ".join(filter(None, [note, "nothing happened after this click (no request, no navigation, "
+                                                     "no change on the page)"]))
+            else:
+                ctx.idle_click = ""
         case "dblclick":
             await _blocked_says_by_what(page, locator, lambda: human.dblclick(
                 page, locator, ctx, timeout=timeout))  # type: ignore[arg-type]
@@ -1373,15 +1415,24 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             text = str(value)
             async def has_text() -> bool:
                 if target is not None:
-                    return text.lower() in (await _scoped_text(page, target, ctx)).lower()
-                if await page.get_by_text(text).first.is_visible():
-                    return True
-                body = await page.evaluate("() => document.body ? document.body.innerText : ''")
-                return text.lower() in body.lower()
+                    return text.lower() in (await _scoped_text(page, target, ctx) or "").lower()
+                state = await _text_state(page, text)
+                if state != "absent":
+                    return state == "shown"
+                try:  # not in the page's own text: inside a web component, which the text lookup reaches
+                    return await page.get_by_text(text).first.is_visible()
+                except Exception:
+                    return False
             if not await _wait_until(has_text, timeout):
+                if target is not None and await _scoped_text(page, target, ctx) is None:
+                    raise StepFailed(f"expected to see the text “{text}”, but {_no_region(target)}"
+                                     + await _before(ctx, page))
                 where = f"in {_scope_name(target)}" if target is not None else "on the page"
+                hidden = (" (the text is in the page, but hidden: faded out, cut off, off the page or for screen "
+                          "readers only, so a person does not see it)"
+                          if target is None and await _text_state(page, text) == "hidden" else "")
                 raise StepFailed(f"expected to see the text “{text}” but it is not {where} after waiting "
-                                 f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer)"
+                                 f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer){hidden}"
                                  + await _scope_shows(page, target, ctx) + await _before(ctx, page))
         case "expect_request" | "expect_response":
             from .checks.monitor import request_matches
@@ -1411,10 +1462,13 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             await page.wait_for_timeout(300)  # let the step before it start its change
             async def gone() -> bool:
                 if target is not None:
-                    return text.lower() not in (await _scoped_text(page, target, ctx)).lower()
-                body = await page.evaluate("() => document.body ? document.body.innerText : ''")
-                return text.lower() not in body.lower()
+                    shown = await _scoped_text(page, target, ctx)
+                    return shown is not None and text.lower() not in shown.lower()
+                return await _text_state(page, text) != "shown"  # text nobody can see is not "on the page"
             if not await _wait_until(gone, timeout):
+                if target is not None and await _scoped_text(page, target, ctx) is None:
+                    raise StepFailed(f"cannot tell that the text “{text}” is gone: {_no_region(target)}"
+                                     + await _before(ctx, page))
                 where = f"in {_scope_name(target)}" if target is not None else "on the page"
                 hint = "" if target is not None else (
                     ". It checks the whole page, earlier messages included: {text: ..., within: TARGET, last: 1} "
@@ -1466,8 +1520,13 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             options = value if isinstance(value, dict) else {}
             # The page the scenario is on, exactly (with its query: /wp-admin/admin.php?page=x), and its session.
             here = page.url if page.url.startswith("http") and ctx.same_origin(page.url) else ""
-            start = [here or "/"]
-            start += _expand_start(ctx, options.get("start", []))
+            asked = _expand_start(ctx, options.get("start", []))
+            if asked and not ctx.scenario_moved:
+                # The tab is wherever the scenario before left it (a desktop pass that ended on the sign-in page):
+                # a crawl that opens the scenario starts from the addresses it was given; that page comes after.
+                start = asked + ([here] if here else [])
+            else:
+                start = [here or "/"] + asked
             max_pages = int(options.get("max_pages", 25))
             # One page: only that page's controls; the app's route list would add others to the queue.
             use_routes = options.get("use_routes", max_pages > 1 and not options.get("stay_under"))
@@ -1558,7 +1617,8 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
 PAGE_GIST_JS = """() => {
   const h = document.querySelector('h1, h2');
   const text = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim();
-  return {title: document.title || '', heading: h ? h.innerText.trim() : '', text: text.slice(0, 400)};
+  return {title: (document.title || 'no title').slice(0, 80),
+          heading: h ? h.innerText.trim().slice(0, 80) : '', text: text.slice(0, 400)};
 }"""
 
 
@@ -1612,10 +1672,18 @@ async def _visible_errors(page: Page) -> str:
         found = await page.evaluate(js.VISIBLE_ERRORS)
     except Exception:
         return ""
-    if not found:
-        return ""
-    quoted = "; ".join(f"«{text[:160]}»" for text in found[-2:])
-    return f". The page shows {'an error' if len(found) == 1 else 'errors'}: {quoted}"
+    found = found or []
+    try:
+        status = [t for t in await page.evaluate(js.VISIBLE_STATUS) if not any(t in e or e in t for e in found)]
+    except Exception:
+        status = []
+    out = ""
+    if found:
+        quoted = "; ".join(f"«{text[:160]}»" for text in found[-2:])
+        out = f". The page shows {'an error' if len(found) == 1 else 'errors'}: {quoted}"
+    if status:
+        out += ". Its status message says: " + "; ".join(f"«{text[:160]}»" for text in status)
+    return out
 
 
 async def _page_gist(page: Page) -> str:
@@ -1627,7 +1695,7 @@ async def _page_gist(page: Page) -> str:
     parts = [p for p in (gist.get("title"), gist.get("heading")) if p]
     text = gist.get("text") or ""
     if not text:
-        return ", and shows no text"
+        return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + ", and shows no text"
     shown = text if len(text) <= 160 else text[:159].rsplit(" ", 1)[0] + "…"
     return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + f", showing «{shown}»"
 
@@ -1682,7 +1750,12 @@ async def covered_by(page: Page, locator: Any) -> str:
                                 marker)
         except Exception:
             pass
-    if not found or found.get("inside") or found.get("hud"):
+    if not found or found.get("hud"):
+        return ""
+    if found.get("hidden"):
+        return ("nothing: it is not drawn where it can be clicked (inside an inert, hidden or collapsed region, "
+                "or cut off by its panel)")
+    if found.get("inside"):
         return ""
     if found.get("offscreen"):
         return "its centre is outside the window, so nothing there can be clicked"
@@ -1706,8 +1779,66 @@ async def _blocked_says_by_what(page: Page, locator: Any, act: Any) -> None:
         if not cover:
             raise
         first = _explain(exc).splitlines()[0] if _explain(exc) else "the action timed out"
+        if cover.startswith("nothing: "):
+            raise ActionBlocked(f"{first}: the target cannot be clicked, {cover[9:]}. Open that region first (a "
+                                "step before this one), or target the control that is in use.",
+                                call_log(exc)) from exc
         raise ActionBlocked(f"{first}: the target is covered by {cover}. Close or finish that first (a step "
                             "before this one), or target the control inside it.", call_log(exc)) from exc
+
+
+CLICK_MARK = "data-leanqa-clicked"
+CLICK_EFFECT_JS = """() => {
+  const q = window.__leanqa || {};
+  const a = document.activeElement;
+  return !!(q.changes || q.handed || (a && a !== q.focusBefore
+    && a.matches('input, textarea, select, [contenteditable=""], [contenteditable=true]')));
+}"""
+
+
+async def _watch_click(page: Page, locator: Any, monitor: PageMonitor) -> dict[str, Any]:
+    """Start watching for what a scenario's click does: requests, a new address, a change on the page."""
+    from .netwatch import NetWatch
+
+    net = NetWatch.of(page)
+    watch = {"net": net, "net_mark": net.mark(), "mark": monitor.mark(), "url": page.url, "on": False,
+             "pages": len(page.context.pages)}
+    try:
+        await locator.first.evaluate(f"el => el.setAttribute('{CLICK_MARK}', '1')", timeout=1000)
+        await page.evaluate(js.WATCH_START, f"[{CLICK_MARK}]")
+        watch["on"] = True
+    except Exception:
+        pass
+    return watch
+
+
+async def _click_did_nothing(page: Page, ctx: RunContext, monitor: PageMonitor, watch: dict[str, Any]) -> bool:
+    """True only when a click demonstrably changed nothing within half a second: no request of any kind, no new
+    address or tab, no change in the page, nothing handed to the browser, no field focused. When that cannot be
+    watched (the page went away, the watcher could not start) the answer is False: never a guess."""
+    if not watch["on"]:
+        return False
+    deadline = time.monotonic() + 0.5
+    nothing = True
+    try:
+        while True:
+            if (page.is_closed() or page.url != watch["url"] or len(page.context.pages) != watch["pages"]
+                    or monitor.since(watch["mark"])["requests"] or watch["net"].since(watch["net_mark"])
+                    or await page.evaluate(CLICK_EFFECT_JS)):
+                nothing = False
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+    except Exception:
+        nothing = False  # the document was replaced while looking: something happened
+    try:
+        await page.evaluate(js.WATCH_STOP)
+        await page.evaluate(f"() => document.querySelectorAll('[{CLICK_MARK}]')"
+                            f".forEach(e => e.removeAttribute('{CLICK_MARK}'))")
+    except Exception:
+        pass
+    return nothing
 
 
 async def _unblocked(page: Page, ctx: RunContext, act: Any) -> None:

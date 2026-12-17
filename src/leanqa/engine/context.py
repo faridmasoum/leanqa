@@ -152,6 +152,10 @@ class RunContext:
     # the address was opened): a failed check says it, so a dialog LeanQA closed is never mistaken for an app bug.
     page_actions: list[str] = field(default_factory=list)
     last_goto: str = ""  # the address the scenario's last goto asked for (a failure says if the app moved)
+    private_paths: set[str] = field(default_factory=set)  # paths that sent a signed-out visitor to the sign-in page
+    data_names: set[str] = field(default_factory=set)  # names of people and records seen in the app's API answers
+    idle_click: str = ""  # the last click step that changed nothing (no request, navigation or page change)
+    scenario_moved: bool = False  # the running scenario opened or changed the page itself (see crawl)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     command_answers: dict[str, bool] = field(default_factory=dict)  # command step -> allowed, asked once a run
     expected_status: dict[str, set[int]] = field(default_factory=dict)  # url key -> statuses a scenario expects
@@ -523,10 +527,7 @@ class RunContext:
     def throttled(self, url: str, status: int, retry_after: str | None,
                   headers: dict[str, str] | None = None) -> None:
         """Something said "too many requests": back off, and say once who said it (the app, or a proxy in front)."""
-        try:
-            seconds = float(retry_after) if retry_after else 0.0
-        except ValueError:
-            seconds = 0.0
+        seconds = retry_seconds(retry_after)
         seconds = min(max(seconds, 2.0), 60.0)
         self.throttled_until = max(self.throttled_until, time.time() + seconds)
         self.extra_delay_ms = min(max(self.extra_delay_ms * 2, 1000), 10000)
@@ -789,6 +790,25 @@ def rule_of(title: str) -> str:
 
 
 LIMIT_HEADER = re.compile(r"^(retry-after|x-ratelimit-[\w-]+|ratelimit(-[\w-]+)?|x-rate-limit-[\w-]+)$", re.I)
+
+
+def retry_seconds(retry_after: str | None) -> float:
+    """How long a Retry-After header asks to wait: a number of seconds, or a date ("Wed, 21 Oct 2026 07:28:00 GMT").
+    0 when it says neither."""
+    value = (retry_after or "").strip()
+    if not value:
+        return 0.0
+    try:
+        return max(float(value), 0.0)
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        when = parsedate_to_datetime(value)
+        return max(when.timestamp() - time.time(), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def limit_headers(headers: dict[str, str]) -> str:

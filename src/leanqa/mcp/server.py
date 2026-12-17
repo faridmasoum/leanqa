@@ -854,7 +854,20 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         rows = sum(len(s.expand_rows()) for s in custom)
         notes.append(f"PLAN: only your {rows} scenario{'s' if rows != 1 else ''} (the goal adds nothing to them).")
     elif goal and scope:
-        notes.append("PLAN: paths/checks decide what runs; the goal was not used to add anything.")
+        # paths decide the pages; the goal may name checks that were left out of `checks`, and those are added.
+        from ..scenarios import scope as scoping
+
+        if scoping.scenarios_only(scope["checks"]):
+            notes.append("PLAN: checks asks for scenarios only and none were given, so the goal added nothing.")
+        else:
+            added = [c for c in generator.checks_for_goal(goal) if c not in scope["checks"]]
+            scope["checks"] = [*scope["checks"], *added]
+            notes.append("PLAN: paths/checks decide what runs; your goal also names "
+                         + (f"{', '.join(added)}, added to the checks." if added else
+                            "no check beyond them, so it added nothing (it stays the run's description)."))
+        if generator.FLOW_HINT.search(goal):
+            notes.append("The journey in your goal was not tested: with paths/checks LeanQA does not plan steps. "
+                         "Pass it as `scenarios` (see get_scenario_format) to cover it.")
     elif goal:
         notes.append("PLAN: your goal was read as: " + ", ".join(s.name for s in planned)
                      + (" + a user journey" if needs_flow else "")
@@ -881,6 +894,8 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
                 value = dict(scenario.steps[0].value or {})
                 value["start"] = [_path(url), *value.get("start", [])]
                 scenario.steps[0].value = value
+    if scope and urlsplit(url).path not in ("", "/"):
+        scope["start"] = _path(url)  # every pass over the scope (desktop, phone, tablet) starts at the page given
     try:
         run = await core.start_run(project["id"], scenarios=custom + planned, options={
             "agent": True, "goal": goal, "auto_approve": approve_side_effects,
@@ -1325,7 +1340,14 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                                        origin="" if origin == "all" else ("third_party" if third_party else origin))
             except (NotFound, ValueError) as exc:
                 return str(exc)
-            return json.dumps(data, ensure_ascii=False)[:200000]
+            text = json.dumps(data, ensure_ascii=False)
+            cut = 0
+            while len(text) > 200000 and data["issues"]:  # whole issues are left out, never half of one
+                data["issues"].pop()  # the list is worst first: the least severe go
+                cut += 1
+                data["truncated"] = cut
+                text = json.dumps(data, ensure_ascii=False)
+            return text
         try:
             issues = core.compare(run_id)["new"] if new_only else core.run_detail(run_id)["issues"]
             if not min_severity and not severity:

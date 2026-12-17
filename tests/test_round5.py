@@ -289,8 +289,10 @@ async def test_a_runs_issues_as_json(core, site, settings, db):
     data = answer.json()
     assert data["count"] == len(data["issues"]) >= 1
     image = next(i for i in data["issues"] if i["kind"] == "image")
-    assert set(image) >= {"id", "severity", "rule", "url", "selector", "role", "evidence"}
-    assert image["id"].startswith("#") and isinstance(image["selector"], str)
+    assert set(image) >= {"id", "severity", "rule", "url", "evidence"}
+    assert image["id"].startswith("#") and isinstance(image.get("selector", ""), str)
+    # a field with nothing to say (signed out: no role) is left out, never sent empty
+    assert "role" not in image and not any(v in ("", None, [], {}) for v in image.values()), image
     assert "missing-photo.png" in image["evidence"]["description"] + json.dumps(image["evidence"])
     assert client.get(f"/api/runs/{detail['id']}/issues?min_severity=critical").json()["count"] == 0
     assert client.get("/api/runs/nope/issues").status_code == 404
