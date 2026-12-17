@@ -110,6 +110,8 @@ async def test_the_phone_pass_starts_at_the_public_page_not_at_sign_in(core, sit
         phone = detail["results"][1]
         assert "on a mobile" in phone["name"] and "visited" in phone["steps"][0]["note"], phone
         assert "/shop/vegan" in detail["summary"]["visited"], detail["summary"]["visited"]
+        # nobody was asked in an unattended run, so nothing is said to have been declined
+        assert "signin-declined" not in [n["code"] for n in detail["summary"]["notices"]]
     finally:
         module.STATE["home_redirects"] = False
 
