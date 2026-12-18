@@ -32,8 +32,12 @@ def step_weight(action: str) -> float:
 
 class Progress:
     def __init__(self, scenarios: list[tuple[str, list[str]]] | None = None,
-                 history: dict[str, float] | None = None, clock: Any = time.monotonic):
-        """``scenarios``: (name, [step actions]) in run order. ``history``: name -> seconds it took before."""
+                 history: dict[str, float] | None = None, clock: Any = time.monotonic,
+                 overhead: dict[str, float] | None = None):
+        """``scenarios``: (name, [step actions]) in run order. ``history``: name -> seconds it took before.
+        ``overhead``: {"before_s", "after_s"}: how long earlier runs took to start (open the app, sign in) and to
+        finish after their last scenario (the report), without waiting for anyone."""
+        self.overhead = overhead or {}
         self.clock = clock
         self.names = [name for name, _ in scenarios or []]
         self.weights = [[step_weight(action) for action in actions] or [1.0] for _, actions in scenarios or []]
@@ -57,6 +61,7 @@ class Progress:
         self._step_started: float | None = None
         self._scenario_started: float | None = None
         self.took: dict[int, float] = {}  # scenario number -> seconds it took in this run
+        self._last_ended: float | None = None  # active clock when the last scenario ended
 
     # --- updates from the runner --------------------------------------------
     def set_phase(self, phase: str) -> None:
@@ -88,6 +93,7 @@ class Progress:
             self._scenario_started = None
         self.ended = max(self.ended, min(index, len(self.units)))
         self.done_units = sum(self.units[: self.ended])
+        self._last_ended = self.active()
         self.step, self.sub = 0, 0.0
 
     def finish(self) -> None:
@@ -145,7 +151,10 @@ class Progress:
             return None  # still starting, and no earlier run says how long the scenarios take
         rate = self._unit_rate()
         pace = self.history_pace()
-        left = 0.0
+        # Starting (the app, signing in) and finishing (the report) take time too, as long as they did before.
+        left = float(self.overhead.get("after_s") or 0.0)
+        if self.phase != "scenarios":
+            left += max(float(self.overhead.get("before_s") or 0.0) - self.active(), 0.0)
         for number, (name, units) in remaining:
             actions = self.actions[number - 1] if number - 1 < len(self.actions) else ["step"]
             weights = self.weights[number - 1] if number - 1 < len(self.weights) else [units]
@@ -165,6 +174,16 @@ class Progress:
                     expected = max(min(by_part, expected - spent), expected * 0.05)
                 left += expected
         return max(left, 1.0)
+
+    def timing(self) -> dict[str, float]:
+        """How long this run took to start and to finish after its last scenario (waiting for someone left out),
+        kept in the summary so the next run's estimate includes them."""
+        out: dict[str, float] = {}
+        if self._work_started is not None:
+            out["before_s"] = round(self._work_started, 1)
+        if self._last_ended is not None:
+            out["after_s"] = round(max(self.active() - self._last_ended, 0.0), 1)
+        return out
 
     def history_pace(self) -> float | None:
         """This run's time over the earlier time, for the finished scenarios that have one (None before any)."""

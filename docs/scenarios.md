@@ -282,7 +282,10 @@ Where the details come from, first match wins:
    value came from. At most 4 such values are tried per run, so an account is never locked; a refused
    one moves on to the next or to asking. Turn off with `"signin_from_code": false`;
 4. asking: the run pauses (status `waiting_signin`) and the panel, the terminal (`leanqa run`) or the
-   requesting agent (`answer_signin`) is asked for exactly the fields the screen shows. The panel opens
+   requesting agent (`answer_signin`, or `answer_request` with JSON) is asked for exactly the fields the screen shows.
+   With an authenticator secret (`LEANQA_SIGNIN_TOTP_SECRET` in `secrets`, `signin.env_file` or the
+   environment, or a role's `totp_env`), a screen that asks for a code gets a fresh one and nobody is asked.
+   The panel opens
    the prompt on whatever page is showing with the cursor in its first field, its tab title blinks, and a
    desktop notification appears (`LEANQA_NOTIFY`); in the test browser the awaited field is outlined
    and a card says what the run is waiting for. A run a coding agent started does not notify or open

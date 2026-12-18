@@ -8,6 +8,10 @@ variables are ${name} values from the start. each runs the scenario once per row
 row's values as ${name}: e.g. each: [{mode: dark}, {mode: light}] with command: "wp option update x ${mode}".
 role names an account declared in the project file (signin.roles, see get_project_file_format): the scenario runs
 signed in as that role. Without a role it runs signed out (and crawls run once more for every declared role).
+When LeanQA signed in before the scenarios (the start page asked for it), every scenario starts with that session:
+a goto: /login then lands in the app, and the step says "already signed in: /login redirected to /dashboard".
+signed_in: false starts the scenario signed out and signs nothing in for it (a scenario that tests the sign-in
+itself); the run's session comes back after it. Not with role.
 Each step is a single-key mapping. TARGET is {role, name} | {label} | {placeholder} | {text} | {testid} |
 {css} | {xpath} (prefer role/label/text; they survive redesigns). While a modal dialog is open, {role, name} looks in the
 dialog first. An action that finds several elements with different names uses the exactly named one, else fails with the
@@ -24,6 +28,9 @@ Navigation   - goto: /path          - back / forward / reload        - viewport:
              message ("Before this check LeanQA ...").
 Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - check: TARGET   - uncheck: TARGET
              - fill: {target: TARGET, value: "text"}     - select: {target: TARGET, value: "Option"}
+             fill acts only on a text field (input, textarea, contenteditable), select on a select list, check and
+             uncheck on a checkbox, radio or switch: a link or a text that mentions the label never stands in for
+             one, and a missing one fails with the fields that are there.
              - upload: {target: TARGET, value: path/to/file}                - press: Enter
              - wait: 500 (ms, 0 to 120000)  - wait_for: TARGET   - screenshot: name
              - wait_until: {text: "Chat ended", timeout_ms: 90000}   polls until it is true (also no_text, url,
@@ -100,6 +107,9 @@ Secrets: never write a password into a scenario: it is stored with it. Write ${N
   - fill: {target: {label: Password}, value: "${QA_ADMIN_PASSWORD}"}
 and pass the value as run_project(secrets={"QA_ADMIN_PASSWORD": "..."}), in the file leanqa.yml signin.env_file
 names, or in LeanQA's environment. It is filled in when typed and redacted from every report.
+${totp:NAME} is the current authenticator code for the TOTP secret in the secret NAME (two-step verification):
+  - fill: {target: {label: Authentication code}, value: "${totp:QA_ADMIN_TOTP}"}
+LeanQA's own sign-in makes these codes itself from LEANQA_SIGNIN_TOTP_SECRET (or a role's totp_env).
 
 Example:
 name: Sign in

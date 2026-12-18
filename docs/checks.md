@@ -315,7 +315,7 @@ denied, the page was blank, a load timing cannot be measured after a client-side
 
 | Finding | Kind | Severity |
 |---|---|---|
-| A step of a scenario failed (with a screenshot of the moment) | assertion | high |
+| A step of a scenario failed (with a screenshot of the moment) | assertion | high; medium when the scenario cannot run as written (`details.cause: scenario`) |
 | A scenario could not run (for example its setup steps failed) | assertion | high |
-| A target was found only by healing ("Test target changed") | locator | info |
+| A target was found only by healing ("Test target changed") | locator | low |
 | An `ask_vision` question was answered "no" | the step fails | (assertion, high) |

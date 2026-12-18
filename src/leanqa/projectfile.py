@@ -71,6 +71,7 @@ class RoleSpec(_Strict):
     identifier_env: str = ""  # environment variable holding the username, email or phone number
     password_env: str = ""
     otp_env: str = ""  # a fixed development code, when the app asks for one
+    totp_env: str = ""  # an authenticator (TOTP) secret: a fresh code is made at each sign-in that asks for one
     extra_env: str = ""  # another code the sign-in screen asks for (an invitation code)
     login_url: str = ""  # where to sign in (default: the start page, which usually sends there)
     check_url: str = ""  # a page only this role can open: proves the sign-in worked
@@ -466,8 +467,10 @@ signin:
             identity_url: /api/user}   # must name this role's account, or the role fails (wrong user signed in).
                             # Without it, common current-user endpoints and the page are searched for the
                             # identifier; finding another role's account there fails the role too.
+    superadmin: {identifier_env: QA_SUPER_USER, password_env: QA_SUPER_PASSWORD, totp_env: QA_SUPER_TOTP}
+                            # totp_env: an authenticator secret (base32 or otpauth://): a fresh code at each sign-in
   # *_env names are looked up in: run_project/test_website `secrets` (this run only), then env_file, then
-  # LeanQA's environment. Scenarios may type them as ${NAME}.
+  # LeanQA's environment. Scenarios may type them as ${NAME}, and an authenticator code as ${totp:NAME}.
 network:
   block_external: true      # the browser sends nothing outside the app's host and `allow`; blocked hosts are listed
   allow: ["*.example-cdn.com"]

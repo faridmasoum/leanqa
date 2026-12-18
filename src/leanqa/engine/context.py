@@ -155,6 +155,11 @@ class RunContext:
     private_paths: set[str] = field(default_factory=set)  # paths that sent a signed-out visitor to the sign-in page
     data_names: set[str] = field(default_factory=set)  # names of people and records seen in the app's API answers
     idle_click: str = ""  # the last click step that changed nothing (no request, navigation or page change)
+    # "/login redirected to /dashboard/main": the scenario's last goto opened the sign-in page with a session alive
+    signin_redirect: str = ""
+    signed_out_scenario: bool = False  # a scenario with signed_in: false runs: nothing signs in for it
+    # the box and styles of the element a failed step was about (js q.box), attached to its issue
+    failure_element: dict[str, Any] | None = None
     scenario_moved: bool = False  # the running scenario opened or changed the page itself (see crawl)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     command_answers: dict[str, bool] = field(default_factory=dict)  # command step -> allowed, asked once a run

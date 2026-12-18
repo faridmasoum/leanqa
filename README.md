@@ -469,7 +469,10 @@ in your seeders, config and tests. Details it still does not know are asked for 
 the panel opens the prompt by itself with a desktop notification, the terminal prompts, or agents get
 `answer_signin` (a run an agent started does not notify you: the agent answers). Put them in the
 project's settings (or `LEANQA_SIGNIN_USER` /
-`LEANQA_SIGNIN_PASSWORD`) to never be asked. Use a test account. See
+`LEANQA_SIGNIN_PASSWORD`) to never be asked. An account an agent gave that let LeanQA in is kept for
+the project. For admin areas with mandatory two-step verification, give the authenticator secret as
+`LEANQA_SIGNIN_TOTP_SECRET` (or a role's `totp_env`): LeanQA makes a fresh code at each sign-in. A
+scenario that signs in itself can set `signed_in: false`. Use a test account. See
 [docs/scenarios.md](docs/scenarios.md#signing-in).
 
 **Can I use it in CI?**

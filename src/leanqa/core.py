@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import launcher, notify, project_settings, projectfile
+from . import launcher, notify, project_settings, projectfile, serverlock
 from .ai.router import AiRouter
 from .analyzer import analyze_project
 from .analyzer.ai_resolve import resolve_with_ai
@@ -394,8 +394,34 @@ class LeanQA:
         return self.db.one("SELECT * FROM projects WHERE path = ? ORDER BY created_at DESC LIMIT 1", [folder])
 
     def find_project_by_url(self, base_url: str) -> dict[str, Any] | None:
-        return self.db.one("SELECT * FROM projects WHERE base_url = ? ORDER BY created_at DESC LIMIT 1",
-                           [base_url.rstrip("/")])
+        """The project served at this address that was tested last (several checkouts can share a port)."""
+        return self.db.one(
+            "SELECT p.* FROM projects p LEFT JOIN runs r ON r.project_id = p.id WHERE p.base_url = ? "
+            "GROUP BY p.id ORDER BY MAX(r.created_at) DESC, p.created_at DESC LIMIT 1", [base_url.rstrip("/")])
+
+    async def bind_project(self, *, path: str = "", base_url: str = "") -> tuple[dict[str, Any], str]:
+        """The project for a folder and an address, the folder first. An address that belongs to another folder
+        (another checkout served on the same port earlier) does not bind to it: the folder gets its own project, so
+        its runs report its own build. Returns the project and a note to show the agent ("" when nothing to say)."""
+        folder = str(Path(path).expanduser().resolve()) if path else ""
+        base = base_url.rstrip("/")
+        project = self.find_project_by_path(folder) if folder else None
+        note = ""
+        if project is None and base:
+            by_url = self.find_project_by_url(base)
+            if by_url is not None and folder and by_url["path"] and by_url["path"] != folder:
+                note = (f"{base} was registered for {by_url['name']} ({by_url['path']}), another folder; "
+                        f"{Path(folder).name} is a new project, so its runs report its own build")
+                serverlock.log(self.settings.home, f"bind_project: {note}")
+                by_url = None
+            if by_url is not None and folder and not by_url["path"]:
+                by_url = None  # an address-only project: the folder gets one of its own
+            project = by_url
+        if project is None:
+            project = await self.create_project(path=folder, base_url=base, with_outline=False)
+        elif base and base != project["base_url"]:
+            project = self.update_project(project["id"], {"base_url": base})
+        return project, note
 
     async def reanalyze(self, project_id: str, *, with_outline: bool = True) -> dict[str, Any]:
         """Read the folder again. Unless the person set the URL themselves, the URL and start command follow."""
@@ -909,6 +935,19 @@ class LeanQA:
                 pass
         return self.run(run_id)
 
+    def _overhead(self, project_id: str) -> dict[str, float]:
+        """The usual time a run of this project takes to start and to finish around its scenarios (the median of
+        its last 10 finished runs that measured it): part of the time-left estimate the agent's wait hint uses."""
+        rows = self.db.query("SELECT summary FROM runs WHERE project_id = ? AND finished_at IS NOT NULL "
+                             "ORDER BY created_at DESC LIMIT 10", [project_id])
+        out: dict[str, float] = {}
+        for key in ("before_s", "after_s"):
+            values = sorted(float(t[key]) for r in rows if isinstance(t := (r.get("summary") or {}).get("timing"), dict)
+                            and isinstance(t.get(key), int | float))
+            if values:
+                out[key] = values[len(values) // 2]
+        return out
+
     def _durations(self, project_id: str) -> dict[str, float]:
         """Scenario name -> seconds it took in the project's recent runs: the basis of the time-left estimate."""
         rows = self.db.query(
@@ -982,7 +1021,7 @@ class LeanQA:
             ask_agent=lambda kind, question, **extra: self.request_agent(run_id, project_id, kind, question, **extra),
             progress=Progress([(s.name, [step.action for step in s.steps]) for _, _, s in items]
                               if options.get("kind") != "load" else [("Load test", ["load"])],
-                              history=self._durations(project_id)),
+                              history=self._durations(project_id), overhead=self._overhead(project_id)),
         )
         for other in self.contexts.values():  # runs against the same app load it at the same time
             if _origin_of(other.base_url) == _origin_of(ctx.base_url):
