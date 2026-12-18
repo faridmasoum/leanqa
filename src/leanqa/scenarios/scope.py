@@ -89,11 +89,11 @@ def scenarios_only(checks: Any) -> bool:
 
 
 def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bool = False,
-                        selector: str = "") -> list[Scenario]:
+                        selector: str = "", start: str = "") -> list[Scenario]:
     """The scenarios that test exactly ``paths`` with exactly ``checks``. No paths: the whole site, only those
-    checks."""
+    checks, from ``start`` (the page the caller pointed at) when one is given."""
     whole = not paths
-    openable = [p for p in paths if ":" not in p and "*" not in p] or ["/"]
+    openable = [p for p in paths if ":" not in p and "*" not in p] or ([start, "/"] if start and whole else ["/"])
     audits = [c for c in checks if c in PAGE_AUDITS]
     crawl: dict[str, Any] = {
         "start": openable, "depth": 3 if whole else (2 if follow_links else 0), "use_routes": whole,

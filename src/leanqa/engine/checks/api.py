@@ -136,6 +136,7 @@ class ApiChecks:
                     fingerprint=f"api|badjson|{key}",
                 ))
         if data is not None:
+            collect_names(data, self.ctx.data_names)
             found = _secret_fields(data)
             if found:
                 monitor.pending.append(Finding(
@@ -309,6 +310,51 @@ SECRET_FORMATS = re.compile(
 )
 
 
+# A column or schema type ("varchar(255)", "bigint", "decimal(10,2)", "string"): what a field is, not what it holds.
+SCHEMA_TYPE = re.compile(
+    r"^((var)?char|character varying|n?varchar2?|(tiny|small|medium|big)?int(eger)?|(tiny|medium|long)?text|"
+    r"date|time|datetime|timestamp(tz)?|decimal|numeric|float|double|real|bool(ean)?|jsonb?|uuid|"
+    r"(tiny|medium|long)?blob|(var)?binary|enum|set|string|number|array|object|email|url|password|hashed|encrypted)"
+    r"(\([\w\s,'\"]*\))?(\[\])?\??$", re.I)
+# A name written as code: words joined by _ or . ("client_secret", "users.api_key"). A field's name, not its value.
+IDENTIFIER = re.compile(r"^[a-z]+([_.][a-z]+)+$")
+NAME_KEYS = re.compile(r"^(name|full_?name|display_?name|first_?name|last_?name|user_?name|nick_?name|title)$", re.I)
+
+
+def _entropy(value: str) -> float:
+    """Bits per character: "aaaaa1" is low, a password or a token is not."""
+    import math
+
+    counts = {ch: value.count(ch) for ch in set(value)}
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
+
+
+def _schema_listing(data: dict[str, Any]) -> bool:
+    """An object that lists fields with their types ({"id": "bigint", "client_secret": "varchar(255)"}) or maps
+    names to names ({"client_secret": "client_secret"}): a description of the data, holding none of it."""
+    values = [v.strip() for v in data.values() if isinstance(v, str) and v.strip()]
+    if len(values) < 2:
+        return False
+    plain = [v for v in values if SCHEMA_TYPE.match(v) or v.lower() in FIELD_WORDS]
+    named = [k for k, v in data.items() if isinstance(v, str) and str(k).strip().lower() == v.strip().lower()]
+    return len(plain) >= max(2, len(values) * 0.6) or len(named) >= max(2, len(values) * 0.6)
+
+
+def collect_names(data: Any, into: set[str], depth: int = 0) -> None:
+    """Names of people and records in an API answer, kept so that a name shown on a page is read as data."""
+    if depth > 5 or len(into) >= 2000:
+        return
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if isinstance(value, str) and NAME_KEYS.match(str(key)) and 2 <= len(value.strip()) <= 80:
+                into.add(value.strip())
+            elif isinstance(value, dict | list):
+                collect_names(value, into, depth + 1)
+    elif isinstance(data, list):
+        for item in data[:100]:
+            collect_names(item, into, depth + 1)
+
+
 def _looks_like_text(value: str) -> bool:
     """A sentence ("The password must be at least 8 characters.") or a rule ("required|min:8"), not a secret."""
     return value.count(" ") >= 2 or bool(RULE_TEXT.match(value))
@@ -323,11 +369,13 @@ def _secret_value(value: str) -> bool:
         return False
     if value.lower() in FIELD_WORDS or len(set(value)) <= 2:  # "password", "********", "xxxxxx"
         return False
+    if SCHEMA_TYPE.match(value) or IDENTIFIER.match(value):  # "varchar(255)", "client_secret": about a field
+        return False
     if SECRET_FORMATS.match(value):
         return True
     letters = any(ch.isalpha() for ch in value)
     others = any(ch.isdigit() for ch in value) or any(not ch.isalnum() for ch in value)
-    return letters and others
+    return letters and others and _entropy(value) >= 2.2
 
 
 def _is_descriptor(data: dict[str, Any]) -> bool:
@@ -341,10 +389,11 @@ def _secret_fields(data: Any, depth: int = 0, found: set[str] | None = None, des
     if depth > 6 or len(found) > 20:
         return found
     if isinstance(data, dict):
-        describing = describing or _is_descriptor(data)
+        describing = describing or _is_descriptor(data) or _schema_listing(data)
         for key, value in data.items():
             if SECRET_KEYS.match(str(key)) and isinstance(value, str):
-                if not describing and not _looks_like_text(value) and _secret_value(value):
+                same = re.sub(r"[\W_]", "", value).lower() == re.sub(r"[\W_]", "", str(key)).lower()
+                if not describing and not same and not _looks_like_text(value) and _secret_value(value):
                     found.add(str(key))
             elif isinstance(value, (dict, list)):
                 _secret_fields(value, depth + 1, found, describing or bool(DESCRIBING.match(str(key))))

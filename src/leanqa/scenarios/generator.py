@@ -130,6 +130,25 @@ def default_scenarios(analysis: dict[str, Any]) -> list[dict[str, Any]]:
     return imported_scenarios(analysis) + smart_scenarios(analysis)
 
 
+# What a goal's packs are called as checks (see scenarios.scope.CHECKS); its audits have the same names there.
+PACK_CHECKS = {"keyboard": "keyboard", "slow": "slow_network", "mobile": "mobile", "tablet": "tablet",
+               "forms": "forms", "not_found": "not_found", "resilience": "nav_resilience"}
+
+
+def checks_for_goal(goal: str) -> list[str]:
+    """The checks a plain-language goal names ("also check contrast on a phone" -> a11y, keyboard, mobile, tablet),
+    for a run whose pages and checks were given exactly: the goal can add checks to it, never pages. A goal that
+    asks for everything, or names nothing known, gives none."""
+    goal = (goal or "").strip()
+    if not goal or EVERYTHING.search(goal):
+        return []
+    found: list[str] = []
+    for pattern, pack_names, audit_names in GOAL_KEYWORDS:
+        if re.search(pattern, goal, re.I):
+            found += [*audit_names, *(PACK_CHECKS[p] for p in pack_names if p in PACK_CHECKS)]
+    return list(dict.fromkeys(found))
+
+
 def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
     """Map a plain-language request to scenarios without a model.
 

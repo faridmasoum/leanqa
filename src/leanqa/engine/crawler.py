@@ -12,7 +12,7 @@ from playwright.async_api import Page
 from . import auth, human, interact, js, overlays
 from .checks.monitor import PageMonitor
 from .checks.page import audit_page
-from .context import RunContext, url_key, url_pattern
+from .context import RunContext, route_key, url_key, url_pattern
 from .safety import unsafe_url
 
 SKIP_LINK = re.compile(
@@ -158,6 +158,12 @@ async def crawl(page: Page, ctx: RunContext, monitor: PageMonitor, *, start: lis
             del monitor.pending[before:]
             queue.appendleft((url, depth))
             continue
+        if status == 429:
+            # Still limited after waiting: the page was not seen, so nothing is concluded about it. Not a defect.
+            ctx.mark_untested(url, "rate limited (HTTP 429 again after waiting as asked; raise the test "
+                                   "environment's limit or set the pace to gentle)")
+            del monitor.pending[before:]
+            continue
         if status >= 500 and ctx.same_origin(url):
             # A crash is a defect wherever the address came from: a guessed path that the app routes and then
             # fails on is still a page that fails.
@@ -218,6 +224,7 @@ async def crawl(page: Page, ctx: RunContext, monitor: PageMonitor, *, start: lis
             # sign-in page it led to is audited once per run, not once per protected address.
             ctx.mark_untested(url, "needs_signin" + (" (signed out; a role in signin.roles opens it)"
                                                      if ctx.spec is not None and ctx.spec.signin.roles else ""))
+            ctx.private_paths.add(route_key(url))
             key = signin_key(final)
             if key in ctx.sitemap:
                 del monitor.pending[before:]  # the same sign-in page again: nothing new

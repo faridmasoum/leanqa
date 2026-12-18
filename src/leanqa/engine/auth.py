@@ -449,6 +449,9 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
         if missing:
             guessing = await _from_agent(ctx, state, current, missing, page.url) or guessing
             missing = [k for k in current.kinds if not state.values.get(k)]
+        if missing and not state.role and _not_asking(ctx, page.url):
+            state.skipped = True
+            return False
         if missing and state.role:
             state.failed = (f"role “{state.role}”: the sign-in screen asks for "
                             f"{', '.join(LABELS[k].lower() for k in missing)}, which the project file does not name")
@@ -471,7 +474,13 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
             answer = await _ask(ctx, page.url, current, missing, page)
             if answer is None:
                 state.skipped = True
+                ctx.declined.add("signin")
                 ctx.log("continuing without signing in (no sign-in details were given)", "warning")
+                if not any(code.startswith("signin") for code in ctx.notices):  # nobody was asked: already said
+                    ctx.notice("signin-declined", "A page asked to sign in and no sign-in details were given, so LeanQA "
+                               "did not sign in", f"{page.url} asks to sign in. It was asked once and declined; "
+                               "the run does not ask again. Pages behind it are reported as not tested.",
+                               url=page.url)
                 return False
             state.values.update({k: v for k, v in answer.items() if v})
             for kind in answer:
@@ -666,7 +675,7 @@ async def _from_agent(ctx: RunContext, state: AuthState, screen: LoginScreen, mi
     """Before asking a person: the coding agent behind the run may know a test account (seeders, the database) or
     read the one-time code that was just sent (database, log, mail catcher). Asked once each per run, and only for
     an app on this machine. Returns whether a value was filled in."""
-    if ctx.ask_agent is None or not _local(ctx.base_url):
+    if ctx.ask_agent is None or not _local(ctx.base_url) or (ctx.options.get("given_only") and not state.role):
         return False
     from ..ai.router import parse_json
 
@@ -716,6 +725,27 @@ async def _from_agent(ctx: RunContext, state: AuthState, screen: LoginScreen, mi
             ctx.log(f"using the test account {state.values.get('identifier', '')} the coding agent gave")
             filled = True
     return filled
+
+
+def _not_asking(ctx: RunContext, url: str) -> bool:
+    """Sign-in details are missing and nobody should be asked for them: the agent declined to give a test account
+    (one decline ends sign-in for the run, it is not followed by a SIGNIN request for the same login), or the run
+    is only the scenarios the agent gave, none of them for a role (they sign in themselves if they need to)."""
+    if "test_account" in ctx.declined:
+        ctx.log("continuing without signing in: the coding agent declined to give a test account", "warning")
+        ctx.notice("signin-declined", "A page asked to sign in and the coding agent had no test account, so LeanQA "
+                   "did not sign in", f"{url} asks to sign in. Pages behind it are reported as not tested. Give an "
+                   "account in leanqa.yml (signin.roles) or a scenario that signs in, to test them.", url=url)
+        return True
+    if ctx.options.get("given_only") and not (ctx.spec is not None and ctx.spec.unattended):
+        # (an unattended run asks nobody anyway: core.ask_credentials says so with its own notice)
+        ctx.log("continuing without signing in: only the given scenarios run, and none names a role", "warning")
+        ctx.notice("signin-skipped", "A page asked to sign in; only your scenarios run, so LeanQA did not sign in",
+                   f"{url} asks to sign in. A scenario that needs it can sign in itself (fill the form, with the "
+                   "password as ${NAME} and secrets={NAME: ...}) or name a role declared in leanqa.yml.", url=url,
+                   level="info")
+        return True
+    return False
 
 
 def _remember_agent_account(ctx: RunContext, state: AuthState) -> None:

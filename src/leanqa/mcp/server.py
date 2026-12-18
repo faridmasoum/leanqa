@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any
@@ -790,6 +791,13 @@ def scenario_error(exc: Exception) -> str:
             "example." + (f"\n{rest}" if rest else ""))
 
 
+# A goal that only asks to run scenarios: with none given it must not turn into "explore every page".
+SCENARIOS_ONLY_GOAL = re.compile(
+    r"\b(run|execute|test|check)\s+(only\s+)?(these|those|my|the|our|following|given|attached|provided|below)"
+    r"(\s+(given|following|attached|provided))?\s+scenarios?\b|\bonly\s+(the\s+)?(given\s+|my\s+|these\s+)?"
+    r"scenarios?\b|^\s*scenarios?(\s+only)?\s*\.?\s*$", re.IGNORECASE)
+
+
 def _scope(paths: Any, checks: Any, selector: str, follow_links: bool) -> dict[str, Any] | None:
     """The part of the project an agent asked to test; None for the whole thing with every check. Raises
     ScopeError for an unknown check."""
@@ -835,6 +843,10 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
     elif project_path and not project["path"]:
         project = await core.create_project(path=project_path, base_url=base, with_outline=False)
 
+    if not custom and not scope and SCENARIOS_ONLY_GOAL.search(goal or ""):
+        return ("No scenarios arrived, and the goal asks to run only scenarios, so nothing was started (LeanQA "
+                "would otherwise have explored the whole site). Pass them as `scenarios` (YAML text or a list of "
+                "objects; get_scenario_format shows the format), or say what to test in the goal.")
     # Given scenarios are the selection: a goal never adds pages or packs to them (it stays the run's description).
     planned, needs_flow = generator.scenarios_for_goal(goal) if not custom and not scope else ([], False)
     notes: list[str] = []
@@ -842,7 +854,20 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         rows = sum(len(s.expand_rows()) for s in custom)
         notes.append(f"PLAN: only your {rows} scenario{'s' if rows != 1 else ''} (the goal adds nothing to them).")
     elif goal and scope:
-        notes.append("PLAN: paths/checks decide what runs; the goal was not used to add anything.")
+        # paths decide the pages; the goal may name checks that were left out of `checks`, and those are added.
+        from ..scenarios import scope as scoping
+
+        if scoping.scenarios_only(scope["checks"]):
+            notes.append("PLAN: checks asks for scenarios only and none were given, so the goal added nothing.")
+        else:
+            added = [c for c in generator.checks_for_goal(goal) if c not in scope["checks"]]
+            scope["checks"] = [*scope["checks"], *added]
+            notes.append("PLAN: paths/checks decide what runs; your goal also names "
+                         + (f"{', '.join(added)}, added to the checks." if added else
+                            "no check beyond them, so it added nothing (it stays the run's description)."))
+        if generator.FLOW_HINT.search(goal):
+            notes.append("The journey in your goal was not tested: with paths/checks LeanQA does not plan steps. "
+                         "Pass it as `scenarios` (see get_scenario_format) to cover it.")
     elif goal:
         notes.append("PLAN: your goal was read as: " + ", ".join(s.name for s in planned)
                      + (" + a user journey" if needs_flow else "")
@@ -869,9 +894,12 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
                 value = dict(scenario.steps[0].value or {})
                 value["start"] = [_path(url), *value.get("start", [])]
                 scenario.steps[0].value = value
+    if scope and urlsplit(url).path not in ("", "/"):
+        scope["start"] = _path(url)  # every pass over the scope (desktop, phone, tablet) starts at the page given
     try:
         run = await core.start_run(project["id"], scenarios=custom + planned, options={
             "agent": True, "goal": goal, "auto_approve": approve_side_effects,
+            **({"given_only": True} if custom and not scope else {}),
             "settings": _with_unattended(settings, unattended), **({"scope": scope} if scope else {}),
             **({"changed_files": _as_list(changed_files), "only_changed": only_changed} if changed_files else {}),
         }, secrets=_secrets(secrets))
@@ -882,6 +910,66 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
     if include_json and core.run(run["id"])["status"] not in ACTIVE:
         report += "\nJSON: " + json.dumps(run_json(core, run["id"]), ensure_ascii=False)
     return "\n".join([*notes, report]) if notes else report
+
+
+def _when(ts: Any) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except (TypeError, ValueError):
+        return "unknown time"
+
+
+def issue_text(core: LeanQA, issue: dict[str, Any], panel_url: str) -> str:
+    """get_issue's answer: one occurrence of an issue, from the run it was found in."""
+    details = {k: v for k, v in (issue.get("details") or {}).items()
+               if k in ("rule", "elements", "html", "resource", "status", "form", "payload", "link", "missing",
+                        "metrics", "step", "selector", "healed", "occurrences", "viewport", "ratio")}
+    raw = issue.get("details") or {}
+    lines = [
+        f"[{issue['severity']}] {issue['kind']}: {issue['title']}",
+        f"URL: {issue['url']}", f"Scenario: {issue['scenario']}",
+        f"Run: {issue['run_id']} ({_when(issue.get('created_at'))})",
+    ]
+    if raw.get("after_step"):
+        lines.append(f"Captured after: {raw['after_step']} (the page as it was then; an audit step checks the "
+                     "open page without reloading it)")
+    if int(raw.get("occurrences") or 1) > 1:
+        pages = raw.get("pages") or []
+        steps = raw.get("seen_after") or []
+        lines.append(f"Seen {raw['occurrences']} times in this run: the same finding"
+                     + (f" on {len(pages)} pages" if len(pages) > 1 else " on the same page")
+                     + (f", after {'; '.join(steps[:5])}" if steps else "") + ".")
+    lines += ["", issue["description"]]
+    if details:
+        lines += ["", "Details:"] + [f"- {key}: {str(value)[:400]}" for key, value in details.items()]
+    if raw.get("call_log"):  # the browser's own account of what it tried, whole
+        lines += ["", "Browser call log:", str(raw["call_log"])]
+    by_page = raw.get("elements_by_page") or {}
+    if by_page:
+        lines += ["", "Elements per page:"] + [f"- {_path(url)}: {', '.join(map(str, found))[:300]}"
+                                               for url, found in by_page.items()]
+    if issue.get("rule"):  # the same rule on other pages is a separate issue: list them with their elements
+        others = core.db.query("SELECT * FROM issues WHERE run_id = ? AND rule = ? AND id != ? "
+                               "ORDER BY created_at LIMIT 10", [issue["run_id"], issue["rule"], issue["id"]])
+        if others:
+            lines += ["", f"Same rule on {len(others)} other page(s):"]
+            for other in others:
+                found = (other.get("details") or {}).get("elements") or []
+                lines.append(f"- {_path(other['url'])} #{other.get('ref') or other['id']}"
+                             + (f": {', '.join(map(str, found[:5]))[:300]}" if found else ""))
+    if issue["screenshot"]:
+        when = ("taken right after the failing step, once its check had failed" if issue["kind"] == "assertion"
+                else "of the page when the issue was found")
+        lines += ["", f"Screenshot ({when}): {panel_url}/artifacts/{issue['screenshot']}",
+                  f"Screenshot file: {core.settings.artifacts_dir / issue['screenshot']}"]
+    history = core.issue_history(issue)
+    if history:  # the same id in other runs: each its own step and screenshot, so never mixed into this one
+        lines += ["", f"Also seen in {len(history)} other run(s), newest first (get_issue with run_id for one):"]
+        for other in history:
+            step = (other.get("details") or {}).get("step")
+            lines.append(f"- run {other['run_id']} ({_when(other.get('created_at'))})"
+                         + (f": step {step}" if step else "") + f": {other['title'][:120]}")
+    return "\n".join(lines)
 
 
 def _with_unattended(settings: Any, unattended: bool) -> Any:
@@ -1252,7 +1340,14 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                                        origin="" if origin == "all" else ("third_party" if third_party else origin))
             except (NotFound, ValueError) as exc:
                 return str(exc)
-            return json.dumps(data, ensure_ascii=False)[:200000]
+            text = json.dumps(data, ensure_ascii=False)
+            cut = 0
+            while len(text) > 200000 and data["issues"]:  # whole issues are left out, never half of one
+                data["issues"].pop()  # the list is worst first: the least severe go
+                cut += 1
+                data["truncated"] = cut
+                text = json.dumps(data, ensure_ascii=False)
+            return text
         try:
             issues = core.compare(run_id)["new"] if new_only else core.run_detail(run_id)["issues"]
             if not min_severity and not severity:
@@ -1294,53 +1389,16 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         return "\n".join(lines)
 
     @mcp.tool()
-    def get_issue(issue_id: str = "", id: str = "") -> str:  # noqa: A002 (id: the name agents reach for)
+    def get_issue(issue_id: str = "", id: str = "", run_id: str = "") -> str:  # noqa: A002 (id: agents use it)
         """Full detail of one issue (issue_id, e.g. "#7e532486a882" as the run report shows it): explanation, where
-        it is, affected elements and the screenshot."""
-        issue = core.issue(issue_id or id)
+        it is, affected elements and the screenshot. The same problem keeps its id from run to run: run_id picks
+        that run's occurrence (default: the newest), and the other runs it was seen in are listed."""
+        issue = core.issue(issue_id or id, run_id)
         if issue is None:
+            if run_id and (issue_id or id):
+                return f"Issue not found in run {run_id}."
             return "Issue not found." if (issue_id or id) else "Give issue_id, as the run report shows it (#...)."
-        details = {k: v for k, v in (issue.get("details") or {}).items()
-                   if k in ("rule", "elements", "html", "resource", "status", "form", "payload", "link", "missing",
-                            "metrics", "step", "selector", "healed", "occurrences", "viewport", "ratio")}
-        raw = issue.get("details") or {}
-        lines = [
-            f"[{issue['severity']}] {issue['kind']}: {issue['title']}",
-            f"URL: {issue['url']}", f"Scenario: {issue['scenario']}",
-        ]
-        if raw.get("after_step"):
-            lines.append(f"Captured after: {raw['after_step']} (the page as it was then; an audit step checks the "
-                         "open page without reloading it)")
-        if int(raw.get("occurrences") or 1) > 1:
-            pages = raw.get("pages") or []
-            steps = raw.get("seen_after") or []
-            lines.append(f"Seen {raw['occurrences']} times in this run: the same finding"
-                         + (f" on {len(pages)} pages" if len(pages) > 1 else " on the same page")
-                         + (f", after {'; '.join(steps[:5])}" if steps else "") + ".")
-        lines += ["", issue["description"]]
-        if details:
-            lines += ["", "Details:"] + [f"- {key}: {str(value)[:400]}" for key, value in details.items()]
-        if raw.get("call_log"):  # the browser's own account of what it tried, whole
-            lines += ["", "Browser call log:", str(raw["call_log"])]
-        by_page = raw.get("elements_by_page") or {}
-        if by_page:
-            lines += ["", "Elements per page:"] + [f"- {_path(url)}: {', '.join(map(str, found))[:300]}"
-                                                   for url, found in by_page.items()]
-        if issue.get("rule"):  # the same rule on other pages is a separate issue: list them with their elements
-            others = core.db.query("SELECT * FROM issues WHERE run_id = ? AND rule = ? AND id != ? "
-                                   "ORDER BY created_at LIMIT 10", [issue["run_id"], issue["rule"], issue["id"]])
-            if others:
-                lines += ["", f"Same rule on {len(others)} other page(s):"]
-                for other in others:
-                    found = (other.get("details") or {}).get("elements") or []
-                    lines.append(f"- {_path(other['url'])} #{other.get('ref') or other['id']}"
-                                 + (f": {', '.join(map(str, found[:5]))[:300]}" if found else ""))
-        if issue["screenshot"]:
-            when = ("taken right after the failing step, once its check had failed" if issue["kind"] == "assertion"
-                    else "of the page when the issue was found")
-            lines += ["", f"Screenshot ({when}): {panel_url}/artifacts/{issue['screenshot']}",
-                      f"Screenshot file: {core.settings.artifacts_dir / issue['screenshot']}"]
-        return "\n".join(lines)
+        return issue_text(core, issue, panel_url)
 
     @mcp.tool()
     async def answer_request(request_id: str, answer: str = "", decline: bool = False) -> str:

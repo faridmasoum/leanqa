@@ -17,7 +17,7 @@ from playwright.async_api import Page
 
 from ...ai.router import parse_json
 from .. import js
-from ..context import RunContext, url_key
+from ..context import RunContext, route_key, url_key
 from ..safety import unsafe_url
 
 AXE_PATH = Path(__file__).resolve().parent.parent.parent / "vendor" / "axe.min.js"
@@ -44,8 +44,39 @@ def _local(url: str) -> bool:
 
 
 # --- accessibility ---------------------------------------------------------
+# Wait for the animations and transitions that are running to end (a message fading in is measured as pale grey
+# on white halfway through). Ones that never end (a spinner) are not waited for; new ones that start as others end
+# (messages appearing one after another) are, up to the limit. Returns how many were waited for.
+ANIMATIONS_JS = """async (max) => {
+  if (!document.getAnimations) return 0;
+  const deadline = performance.now() + max;
+  let waited = 0;
+  for (let round = 0; round < 5; round++) {
+    const running = document.getAnimations().filter((a) => {
+      if (a.playState !== 'running' && a.playState !== 'pending') return false;
+      const t = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;
+      return !!t && isFinite(t.endTime);
+    });
+    const left = deadline - performance.now();
+    if (!running.length || left <= 0) break;
+    waited += running.length;
+    await Promise.race([Promise.allSettled(running.map((a) => a.finished)), new Promise((r) => setTimeout(r, left))]);
+  }
+  return waited;
+}"""
+
+
+async def settle_animations(page: Page, max_ms: int = 1500) -> int:
+    """Let what is fading or sliding in finish, so colours and positions are the ones a person ends up seeing."""
+    try:
+        return int(await page.evaluate(ANIMATIONS_JS, max_ms) or 0)
+    except Exception:
+        return 0
+
+
 async def audit_a11y(page: Page, ctx: RunContext, scope: str | None = None, where: str = "") -> None:
     """axe on the page, or only inside ``scope`` (a dialog a click opened; ``where`` names it in fingerprints)."""
+    await settle_animations(page)
     if not await page.evaluate("() => !!window.axe"):
         await page.evaluate(_axe_source())
     result = await page.evaluate(
@@ -512,14 +543,32 @@ def _attr(link: str, page_url: str) -> str:
 SEARCH_ONLY = {"Page has no meta description", "Page has no main heading (h1)"}
 
 
+SIGNED_IN_PAGE_JS = """() => {
+  const q = window.__leanqa;
+  const words = /^(log|sign)[ -]?out$|^logout$|^sign off$/i;
+  for (const el of document.querySelectorAll('a[href], button, [role=button], [role=menuitem], input[type=submit]')) {
+    const text = ((el.innerText || el.value || el.getAttribute('aria-label') || '').trim()).slice(0, 40);
+    if (words.test(text) || /(^|\\/)(logout|signout|sign-out|log-out)(\\/|$|\\?)/i.test(el.getAttribute('href') || '')) return true;
+  }
+  const form = document.querySelector('form[action*="logout" i], form[action*="signout" i], form[action*="sign-out" i]');
+  return !!form;
+}"""
+
+
 async def _private_page(page: Page, ctx: RunContext) -> bool:
     """A sign-in screen, or a page seen signed in (by LeanQA or by the scenario): not one a search engine indexes."""
     from ..auth import SIGNIN_PATH
 
     if ctx.signed_in or ctx.scenario_signed_in or SIGNIN_PATH.search(urlsplit(page.url).path):
         return True
+    if route_key(page.url) in ctx.private_paths:  # it sent a signed-out visitor to the sign-in page earlier
+        return True
     try:
-        return bool(await page.locator("input[type=password]:visible").count())
+        if await page.locator("input[type=password]:visible").count():
+            return True
+        # Someone is signed in on this page (a session kept from an earlier run, a role's cookies): it offers to
+        # sign out. A public page offers to sign in.
+        return bool(await page.evaluate(SIGNED_IN_PAGE_JS))
     except Exception:
         return False
 
@@ -623,7 +672,7 @@ async def audit_security(page: Page, ctx: RunContext) -> None:
             )
 
     try:
-        debug = await page.evaluate(js.DEBUG_CONTROLS)
+        debug = await page.evaluate(js.DEBUG_CONTROLS, sorted(ctx.data_names)[:800])
     except Exception:
         debug = []
     debug = [d if isinstance(d, dict) else {"text": str(d), "match": "", "element": ""} for d in debug or []]
