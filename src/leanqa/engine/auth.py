@@ -45,6 +45,7 @@ MAX_PROMPTS = 3  # e.g. phone, code, and one more code after the session ran out
 SETTLE_S = 6.0  # a sign-in address with nothing on it yet (spinner) gets this long to show its next step
 ENV = {"identifier": "LEANQA_SIGNIN_USER", "password": "LEANQA_SIGNIN_PASSWORD", "otp": "LEANQA_SIGNIN_OTP",
        "extra": "LEANQA_SIGNIN_EXTRA"}
+TOTP_ENV = "LEANQA_SIGNIN_TOTP_SECRET"  # an authenticator secret: a fresh code at every sign-in that asks for one
 
 
 @dataclass
@@ -83,7 +84,10 @@ class AuthState:
     guessed: dict[str, str] = field(default_factory=dict)  # kind -> where the value being tried came from
     guesses: int = 0
     agent_asked: set[str] = field(default_factory=set)  # "account", "otp": asked the coding agent once per run
+    agent_given: set[str] = field(default_factory=set)  # kinds answered through a SIGNIN request of an agent run
+    refused: str = ""  # why the coding agent's account did not let LeanQA in, said with the next SIGNIN request
     role: str = ""  # a role declared in the project file: its values are fixed, nobody is asked for others
+    totp_secret: str = ""  # an authenticator secret (engine.totp): codes are made, not asked for
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @classmethod
@@ -221,6 +225,7 @@ def auth_state(ctx: RunContext) -> AuthState:
                 value = ctx.secret_store.get(name)
                 if value:
                     ctx.auth.values[kind] = value
+        ctx.auth.totp_secret = secret(ctx, TOTP_ENV)
         if ctx.project_settings.get("signin_from_code") is not False and _local(ctx.base_url):
             from ..analyzer.data_hints import signin_candidates
 
@@ -253,6 +258,11 @@ def role_state(ctx: RunContext, role: str, spec: Any) -> tuple[AuthState | None,
     if missing:
         return None, (f"{', '.join(missing)} not set (pass it in `secrets`, put it in signin.env_file, or set it "
                       "in the LeanQA server's environment)")
+    if getattr(spec, "totp_env", ""):
+        state.totp_secret = secret(ctx, spec.totp_env)
+        if not state.totp_secret:
+            return None, (f"{spec.totp_env} not set (pass it in `secrets`, put it in signin.env_file, or set it in "
+                          "the LeanQA server's environment)")
     if not state.values:
         return None, "no environment variables are named for it (identifier_env, password_env)"
     state.remembered_otp = "otp" in state.values
@@ -441,6 +451,8 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
         await ctx.checkpoint()
         if current is None:
             return True
+        if "otp" in current.kinds and state.totp_secret and not state.values.get("otp"):
+            await _totp_code(ctx, state)
         missing = [k for k in current.kinds if not state.values.get(k)]
         guessing = False
         if missing:
@@ -471,7 +483,7 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
             # Ask once for everything this screen takes: a value that is only a guess (read from the code, or from
             # the agent) is asked too, so a wrong guess does not cost a second round of questions.
             missing = [k for k in current.kinds if k in missing or k in state.guessed]
-            answer = await _ask(ctx, page.url, current, missing, page)
+            answer = await _ask(ctx, page.url, current, missing, page, why=state.refused)
             if answer is None:
                 state.skipped = True
                 ctx.declined.add("signin")
@@ -485,6 +497,8 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
             state.values.update({k: v for k, v in answer.items() if v})
             for kind in answer:
                 state.guessed.pop(kind, None)  # given by the person: no longer a guess
+                if ctx.options.get("agent") and kind in ("identifier", "password") and answer.get(kind):
+                    state.agent_given.add(kind)  # an agent's run: kept for the project once it lets LeanQA in
             for kind in ("password", "otp", "extra"):
                 ctx.add_secret(answer.get(kind))
             if any(not state.values.get(k) for k in current.kinds):
@@ -555,6 +569,10 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
         if after is not None and after.signature == current.signature:
             reason = after.error or "the same sign-in screen came back"
             guessed = [k for k in current.kinds if k in state.guessed]
+            if any(state.guessed.get(k) == AGENT_SOURCE for k in current.kinds):
+                state.refused = (f"the test account {state.values.get('identifier', '')} from the coding agent was "
+                                 f"refused: {reason[:160]}")
+                ctx.log(state.refused, "warning")
             if guessing or guessed:
                 state.guesses += 1
                 ctx.log(f"the value from the code was not accepted ({reason}); trying the next one or asking",
@@ -697,8 +715,11 @@ async def _from_agent(ctx: RunContext, state: AuthState, screen: LoginScreen, mi
             state.guessed["otp"] = AGENT_SOURCE
             ctx.log("using the verification code the coding agent read")
             filled = True
-    account = [k for k in ("identifier", "password") if k in missing]
-    if account and "account" not in state.agent_asked:
+    # The account is one pair: when the screen lacks either value, the agent's answer gives both and replaces the
+    # other one (a seeded email from the code next to the agent's password is nobody's account).
+    pair = [k for k in ("identifier", "password") if k in screen.kinds]
+    need = [k for k in pair if k in missing]
+    if need and "account" not in state.agent_asked:
         state.agent_asked.add("account")
         label = _label("identifier", screen).lower()
 
@@ -706,7 +727,7 @@ async def _from_agent(ctx: RunContext, state: AuthState, screen: LoginScreen, mi
             parsed = parse_json(answer)
             if not isinstance(parsed, dict):
                 return 'answer with JSON like {"identifier": "...", "password": "..."}'
-            absent = [k for k in account if not str(parsed.get(k) or "").strip()]
+            absent = [k for k in need if not str(parsed.get(k) or "").strip()]
             return f"{' and '.join(absent)} missing" if absent else ""
 
         answer = await ctx.ask_agent(
@@ -717,14 +738,38 @@ async def _from_agent(ctx: RunContext, state: AuthState, screen: LoginScreen, mi
         )
         parsed = parse_json(answer) if answer else None
         if isinstance(parsed, dict):
-            for kind in account:
-                state.values[kind] = str(parsed[kind]).strip()
+            replaced = []
+            for kind in pair:
+                value = str(parsed.get(kind) or "").strip()
+                if not value:
+                    continue
+                if kind not in missing and state.values.get(kind) != value:
+                    replaced.append(f"{LABELS[kind].lower()} {state.values[kind] if kind == 'identifier' else '••••'}"
+                                    f" from {state.guessed.get(kind) or 'the settings'}")
+                state.values[kind] = value
                 if kind == "password":
-                    ctx.add_secret(state.values[kind])
+                    ctx.add_secret(value)
                 state.guessed[kind] = AGENT_SOURCE
-            ctx.log(f"using the test account {state.values.get('identifier', '')} the coding agent gave")
+            ctx.log(f"using the test account {state.values.get('identifier', '')} the coding agent gave"
+                    + (f" (instead of the {' and '.join(replaced)})" if replaced else ""))
             filled = True
     return filled
+
+
+async def _totp_code(ctx: RunContext, state: AuthState) -> None:
+    """The screen asks for a verification code and an authenticator secret is known: make the current code."""
+    from . import totp
+
+    try:
+        left = totp.seconds_left(state.totp_secret)
+        if left < 3:
+            await asyncio.sleep(left + 0.2)  # the code is about to change: send the next one, not a stale one
+        state.values["otp"] = totp.code(state.totp_secret)
+    except totp.BadSecret as exc:
+        ctx.log(f"cannot make a verification code: {exc} ({TOTP_ENV} or the role's totp_env)", "warning")
+        return
+    ctx.add_secret(state.values["otp"])
+    ctx.log("using a verification code made from the authenticator secret (TOTP)")
 
 
 def _not_asking(ctx: RunContext, url: str) -> bool:
@@ -749,22 +794,28 @@ def _not_asking(ctx: RunContext, url: str) -> bool:
 
 
 def _remember_agent_account(ctx: RunContext, state: AuthState) -> None:
-    """An account from the agent let LeanQA in: keep it in the project's settings, so it is never asked again."""
-    kinds = [k for k in ("identifier", "password") if state.guessed.get(k) == AGENT_SOURCE and state.values.get(k)]
+    """An account from the agent (a test_account answer, or a SIGNIN answer in a run the agent started) let LeanQA
+    in: keep it in the project's settings, so the next run is not asked again."""
+    if state.role:
+        return  # a role's account comes from the project file
+    kinds = [k for k in ("identifier", "password") if state.values.get(k)
+             and (state.guessed.get(k) == AGENT_SOURCE or k in state.agent_given)]
     project = ctx.db.get("projects", ctx.project["id"]) if kinds else None
     if not project:
         return
     settings = dict(project.get("settings") or {})
     settings["signin"] = {**(settings.get("signin") or {}), **{k: state.values[k] for k in kinds}}
     ctx.db.update("projects", project["id"], {"settings": settings})
+    ctx.log(f"kept the account {state.values.get('identifier', '')} for this project: the next run signs in "
+            "without asking")
 
 
 async def _ask(ctx: RunContext, url: str, screen: LoginScreen, missing: list[str],
-               page: Page | None = None) -> dict[str, str] | None:
+               page: Page | None = None, why: str = "") -> dict[str, str] | None:
     if ctx.ask_credentials is None:
         return None
     fields = [{"kind": k, "label": _label(k, screen), "secret": k != "identifier"} for k in missing]
-    note = screen.heading or ""
+    note = why or screen.heading or ""
     waiting = " and ".join(f["label"].lower() for f in fields)
     marked = [f["selector"] for f in screen.fields if f["kind"] in missing][:1]
     if page is not None:  # show, in the test browser and its live view, what the run is waiting for

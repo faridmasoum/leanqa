@@ -25,7 +25,7 @@ from .checks.monitor import PageMonitor
 from .checks.page import audit_page
 from .context import RunCancelled, RunContext, issue_origin, route_key, url_key
 from .crawler import BrowserGone, _body_excerpt, crawl, is_closed_error, settle
-from .locator import TargetNotFound, build_locators, resolve, testid_attribute
+from .locator import KINDS, TargetNotFound, build_locators, resolve, testid_attribute
 
 NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
 NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision"}
@@ -103,7 +103,8 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
                     result = _skipped(ctx, scenario_id, source, scenario, index, len(scenarios),
                                       f"role “{scenario.role}” could not sign in: {failed_roles[scenario.role]}")
                     break
-                result = await _run_scenario(ctx, session, scenario_id, source, scenario, index, len(scenarios))
+                run_one = _run_signed_out if not scenario.signed_in else _run_scenario
+                result = await run_one(ctx, session, scenario_id, source, scenario, index, len(scenarios))
                 if result["status"] == "cancelled" or attempt or await session.alive():
                     break
                 ctx.db.delete("results", result["id"])  # the cut-short attempt is replaced by the next one
@@ -835,7 +836,7 @@ def _timing(ctx: RunContext) -> dict[str, Any]:
                       "total_s": round(sum(times), 1)}
              for action, times in ctx.step_times.items() if times}
     phases = {k: round(v, 1) for k, v in ctx.phase_times.items()}
-    return {"steps": steps, "phases": phases}
+    return {"steps": steps, "phases": phases, **ctx.progress.timing()}  # before_s / after_s: see core._overhead
 
 
 def _untested_summary(ctx: RunContext) -> dict[str, Any]:
@@ -858,12 +859,37 @@ def _save_sitemap(ctx: RunContext) -> None:
     ctx.db.update("projects", project["id"], {"analysis": analysis})
 
 
+async def _run_signed_out(ctx: RunContext, session: BrowserSession, scenario_id: str, source: str,
+                          scenario: Scenario, index: int, total: int) -> dict[str, Any]:
+    """A scenario with ``signed_in: false``: it starts without the run's session (it signs in itself, or tests what
+    a visitor sees), and the session comes back after it for the scenarios that follow."""
+    origin = _origin_of(ctx.base_url)
+    kept = session.saved_state
+    if kept is None:
+        try:
+            kept = await session.context.storage_state()  # type: ignore[assignment]
+        except Exception:
+            kept = None
+    was = ctx.signed_in
+    await session.forget_state(origin)
+    ctx.signed_in, ctx.signed_out_scenario = False, True
+    ctx.log(f"“{scenario.name}” starts signed out (signed_in: false); the run's session comes back after it")
+    try:
+        return await _run_scenario(ctx, session, scenario_id, source, scenario, index, total)
+    finally:
+        ctx.signed_out_scenario = False
+        await session.forget_state(origin)  # whatever the scenario signed in as
+        if kept and (kept.get("cookies") or kept.get("origins") or kept.get("session_storage")):
+            await session.restore_state(kept)
+        ctx.signed_in = was
+
+
 async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: str, source: str,
                         scenario: Scenario, index: int, total: int) -> dict[str, Any]:
     ctx.scenario = scenario.name
     ctx.viewport = scenario.viewport
     ctx.page_actions, ctx.variables, ctx.last_status = [], dict(scenario.variables), None
-    ctx.idle_click, ctx.scenario_moved = "", False
+    ctx.idle_click, ctx.scenario_moved, ctx.signin_redirect = "", False, ""
     sequence = scenario.run_steps  # setup, then steps; the teardown runs after them, whatever happened
     if "ai" in scenario.tags:
         source = "ai"
@@ -920,6 +946,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             ctx.next_step = sequence[number] if number < len(sequence) else None
             ctx.current_step = f"step {number} ({label})"
             ctx.scenario_moved = bool(setup) or number > 1
+            ctx.failure_element = None
             try:
                 note = await _execute(page, step, ctx, monitor, record)
                 record["status"] = "healed" if note.startswith("healed") else "passed"
@@ -954,6 +981,18 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 if (ctx.signed_in and not isinstance(exc, StepFailed) and step.action != "goto"
                         and auth.SIGNIN_PATH.search(urlsplit(page.url).path)):
                     record["error"] = session_ended(ctx) + f"\n\n(The step itself said: {record['error'][:300]})"
+                elif ctx.signin_redirect and step.action != "goto":
+                    record["error"] = (
+                        f"The browser was already signed in when this step ran, so {ctx.signin_redirect} and the "
+                        "sign-in form is not there (LeanQA signs in once before the scenarios). Drop the scenario's "
+                        "sign-in steps, or set signed_in: false on the scenario so it starts signed out."
+                        f"\n\n(The step itself said: {record['error'][:300]})")
+                    record["cause"] = "scenario"
+                    ctx.log(f"step {number} failed after {ctx.signin_redirect}: said as a scenario problem")
+                record.setdefault("cause", failure_cause(exc, step, record["error"]))
+                element = ctx.failure_element or await _element_box(page, step, ctx)
+                if element:
+                    record["element"] = element
                 status, error = "failed", f"step {number} ({label}): {record['error']}"
             record["duration_ms"] = int((time.time() - began) * 1000)
             worked = ctx.progress.active() - working_since
@@ -975,17 +1014,23 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 ctx.forget_shot(page)
                 shot = await ctx.screenshot(page, "failure")
                 record["screenshot"] = shot
-                # A journey written by a model can contain a wrong guess, so it never fails a run by itself.
+                # A journey written by a model can contain a wrong guess, so it never fails a run by itself; nor
+                # does a scenario that cannot run as written (its target is not on the page, it signs in twice).
                 by_model = source == "ai"
+                cause = record.get("cause") or "unclear"
+                if cause == "scenario":
+                    ctx.log(f"step {number} failed because of how the scenario is written ({record['error'][:120]}"
+                            "): medium, listed under scenario problems")
                 await ctx.add_issue(
-                    "assertion", "medium" if by_model else "high",
+                    "assertion", "medium" if by_model or cause == "scenario" else "high",
                     f"Scenario “{scenario.name}” failed at step {number}",
                     f"Step: {label}\n\n{record['error']}"
                     + ("\n\nThis scenario was written by a model. Check that the expectation itself is right "
                        "before treating this as a defect; edit or delete the scenario if it is not." if by_model else ""),
                     page=page, screenshot=shot,
                     details={"step": number, "steps": [scenario.step_label(n) for n in range(1, len(sequence) + 1)],
-                             "source": source,
+                             "source": source, "cause": cause,
+                             **({"element": record["element"]} if record.get("element") else {}),
                              **({"call_log": record["call_log"]} if record.get("call_log") else {})},
                     fingerprint=f"assertion|{scenario.name}|{number}|{ctx.viewport}",
                 )
@@ -1198,6 +1243,52 @@ async def _scoped_text(page: Page, target: Any, ctx: RunContext) -> str | None:
     return None
 
 
+# Why a step failed, for the summary: "app" (the app did not do what was checked: an assertion that found its
+# target, an HTTP error, a crash), "scenario" (the scenario cannot run as written: its target is not on the page or
+# is not the kind of control the step needs, a secret is missing) or "unclear" (anything else: a timeout while
+# acting, a browser error).
+SCENARIO_ERRORS = ("could not find element", "no such enabled control", "elements match", "is not on the page")
+
+
+def failure_cause(exc: BaseException, step: Step, error: str) -> str:
+    from ..secrets import MissingSecret
+
+    if isinstance(exc, MissingSecret):
+        return "scenario"
+    if "the page crashed" in error or re.search(r"answered with HTTP 5\d\d", error):
+        return "app"
+    if step.action in ASSERTIONS:
+        return "app"  # a check that does not see what it names: the app does not show it (or the check is wrong)
+    if isinstance(exc, TargetNotFound) or any(error.startswith(e) for e in SCENARIO_ERRORS):
+        return "scenario"  # an action whose target is not there as written
+    if isinstance(exc, StepFailed):
+        return "app"
+    return "unclear"
+
+
+async def _element_box(page: Page, step: Step, ctx: RunContext) -> dict[str, Any] | None:
+    """The box and styles of the element a failed step names, when it is on the page at all."""
+    target = step.target
+    if target is None or page.is_closed():
+        return None
+    try:
+        for locator in build_locators(page, target, testid_attribute(ctx)):
+            if await locator.count():
+                return await locator.first.evaluate("e => window.__leanqa && window.__leanqa.box(e)", timeout=1000)
+    except Exception:
+        return None
+    return None
+
+
+async def _text_box(page: Page, text: str) -> dict[str, Any] | None:
+    """The box and styles of where a text stands (the first place it is shown, else the first place it is), and
+    what hides it: attached to a failed text check."""
+    try:
+        return await page.evaluate(js.TEXT_BOX, text)
+    except Exception:
+        return None
+
+
 async def _text_state(page: Page, text: str) -> str:
     """Where a text stands on the page: "shown", "hidden" (in the page, but not drawn where a person can read
     it) or "absent"."""
@@ -1256,7 +1347,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
     scoped = action in SCOPED_TEXT  # there the target is the `within` region, read by the check itself
     if target is not None and action not in ("expect_hidden", "expect_count") and not scoped:
         found = await resolve(page, target, ctx, want_visible=action != "upload", heal=action not in ASSERTIONS,
-                              acting=action in ("click", "dblclick", "hover"))
+                              acting=action in ("click", "dblclick", "hover"), kind=KINDS.get(action, ""))
         locator = found.locator
         if found.frame:
             note = f"found in the frame {found.frame[:80]}"
@@ -1277,6 +1368,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             expected = statuses(options["expect_status"]) if "expect_status" in options else None
             ctx.page_actions = []
             ctx.last_goto = wanted
+            ctx.signin_redirect = ""
             if expected is not None:
                 ctx.expected_status[url_key(wanted)] = set(expected)
                 # The status is what is tested: open the address itself, so the answer is the document's own.
@@ -1309,6 +1401,11 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                                  + (". If that is the expected answer, write goto: {path: ..., expect_status: "
                                     f"{status}}}" if status < 500 else ""))
             note = await _signin_on_the_way(page, ctx, monitor, wanted) or note
+            moved = _signin_page_left(ctx, wanted, page.url)
+            if moved:
+                ctx.signin_redirect = moved
+                note = f"already signed in: {moved}"
+                ctx.log(f"the scenario opened the sign-in page with a session alive: {moved}")
             if ctx.same_origin(page.url):
                 await overlays.handle(page, ctx, mode="step")
             if ctx.page_actions:
@@ -1428,9 +1525,15 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                     raise StepFailed(f"expected to see the text “{text}”, but {_no_region(target)}"
                                      + await _before(ctx, page))
                 where = f"in {_scope_name(target)}" if target is not None else "on the page"
-                hidden = (" (the text is in the page, but hidden: faded out, cut off, off the page or for screen "
-                          "readers only, so a person does not see it)"
-                          if target is None and await _text_state(page, text) == "hidden" else "")
+                box = await _text_box(page, text) if target is None else None
+                if box:
+                    ctx.failure_element = box
+                hidden = ""
+                if target is None and await _text_state(page, text) == "hidden":
+                    why = (box or {}).get("hidden_by") or ("faded out, cut off, off the page or for screen readers "
+                                                           "only")
+                    hidden = f" (the text is in the page, but hidden: {why}, so a person does not see it)"
+                    ctx.log(f"“{text[:60]}” is in the page but hidden: {why}")
                 raise StepFailed(f"expected to see the text “{text}” but it is not {where} after waiting "
                                  f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer){hidden}"
                                  + await _scope_shows(page, target, ctx) + await _before(ctx, page))
@@ -1615,7 +1718,8 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
 
 
 PAGE_GIST_JS = """() => {
-  const h = document.querySelector('h1, h2');
+  const q = window.__leanqa;  // the first heading a person can see, not a hidden "Loading..." one
+  const h = [...document.querySelectorAll('h1, h2')].find(e => !q || q.shown(e));
   const text = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim();
   return {title: (document.title || 'no title').slice(0, 80),
           heading: h ? h.innerText.trim().slice(0, 80) : '', text: text.slice(0, 400)};
@@ -1903,9 +2007,23 @@ async def _crash_cause(monitor: PageMonitor, since: int) -> str:
     return errors[-1][:400] + (f" (and {len(errors) - 1} more uncaught errors)" if len(errors) > 1 else "")
 
 
+def _signin_page_left(ctx: RunContext, wanted: str, now: str) -> str:
+    """A goto to the sign-in page that ended inside the app: the browser has a session, so the app skipped the
+    form. Returns "/login redirected to /dashboard" ("" when the sign-in page is open, or it was not asked for)."""
+    asked = urlsplit(wanted).path or "/"
+    roles = ctx.spec.signin.roles.values() if ctx.spec is not None else []
+    logins = {(urlsplit(ctx.resolve(r.login_url)).path or "/").rstrip("/") for r in roles if r.login_url}
+    if not ctx.same_origin(now) or not (auth.SIGNIN_PATH.search(asked) or asked.rstrip("/") in logins):
+        return ""
+    landed = urlsplit(now).path or "/"
+    if landed.rstrip("/") == asked.rstrip("/") or auth.SIGNIN_PATH.search(landed):
+        return ""
+    return f"{asked} redirected to {landed}"
+
+
 async def _signin_on_the_way(page: Page, ctx: RunContext, monitor: PageMonitor, wanted: str) -> str:
     """A scenario opened an address and the app answered with its sign-in screen: sign in and open it again."""
-    if ctx.signing_in or not ctx.same_origin(page.url):
+    if ctx.signing_in or ctx.signed_out_scenario or not ctx.same_origin(page.url):
         return ""
     await settle(page, quiet_ms=1500)
     if url_key(page.url) == url_key(wanted):

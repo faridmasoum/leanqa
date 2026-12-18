@@ -25,6 +25,25 @@ if TYPE_CHECKING:
 REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+TOTP_REFERENCE = re.compile(r"\$\{totp:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _totp(ctx: RunContext, name: str) -> str:
+    """``${totp:NAME}``: the current authenticator code for the TOTP secret in the secret NAME."""
+    from ..secrets import MissingSecret, Secrets
+    from . import totp
+
+    if ctx.secret_store is None:
+        ctx.secret_store = Secrets(on_use=ctx.add_secret)
+    seed = ctx.secret_store.get(name)
+    if not seed:
+        raise MissingSecret(name)
+    value = totp.code(seed)
+    ctx.add_secret(value)
+    ctx.log(f"${{totp:{name}}}: made the current authenticator code")
+    return value
+
+
 class StepError(Exception):
     """The step ran and its check did not hold (the runner turns it into a failed step)."""
 
@@ -39,6 +58,8 @@ def expand(ctx: RunContext, value: Any) -> Any:
         return [expand(ctx, v) for v in value]
     if not isinstance(value, str) or "${" not in value:
         return value
+    if TOTP_REFERENCE.search(value):
+        value = TOTP_REFERENCE.sub(lambda m: _totp(ctx, m.group(1)), value)
     whole = REFERENCE.fullmatch(value)
     if whole and whole.group(1) in ctx.variables:
         return ctx.variables[whole.group(1)]

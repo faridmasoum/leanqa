@@ -56,32 +56,76 @@ HELPERS = r"""
   q.rendered = (el) => q.visible(el) && !q.hiddenTree(el) && !q.clipped(el) && !q.srOnly(el);
   // Drawn where a sighted person can read it, for text checks: not faded out, not cut off by a parent that hides
   // its overflow, not parked outside the page, not for screen readers only. Scrolled out of view still counts (a
-  // person scrolls), and so does an inert or aria-hidden region (the page behind a dialog is still drawn).
-  q.shown = (el) => {
-    if (!el || !el.getBoundingClientRect) return false;
-    if (el.closest('[hidden], dialog:not([open]), details:not([open]) > :not(summary)')) return false;
+  // person scrolls), also inside a scrolling area of an app shell that hides its own overflow, and so does an inert
+  // or aria-hidden region (the page behind a dialog is still drawn). hiddenBy says why not ('' when shown).
+  q.name = (node) => {
+    if (!node || node.nodeType !== 1) return '';
+    const cls = typeof node.className === 'string' ? node.className.trim().split(/\s+/).filter(Boolean).slice(0, 2) : [];
+    return node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') + (cls.length ? '.' + cls.join('.') : '');
+  };
+  q.hiddenBy = (el) => {
+    if (!el || !el.getBoundingClientRect) return 'not an element';
+    const closed = el.closest('[hidden], dialog:not([open]), details:not([open]) > :not(summary)');
+    if (closed) return 'inside ' + q.name(closed) + ', which is closed or hidden';
     let own = getComputedStyle(el);
     while (own.display === 'contents' && el.parentElement) { el = el.parentElement; own = getComputedStyle(el); }
-    if (own.visibility === 'hidden' || own.display === 'none') return false;
+    if (own.display === 'none') return 'display: none on ' + q.name(el);
+    if (own.visibility === 'hidden') return 'visibility: hidden on ' + q.name(el);
     const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return false;
+    if (r.width < 1 || r.height < 1) return q.name(el) + ' has no size (' + Math.round(r.width) + 'x' + Math.round(r.height) + ')';
     const doc = document.documentElement;
-    if (r.right + scrollX <= 0 || r.bottom + scrollY <= 0 || r.left + scrollX >= Math.max(doc.scrollWidth, innerWidth)) return false;
+    if (r.right + scrollX <= 0 || r.bottom + scrollY <= 0 || r.left + scrollX >= Math.max(doc.scrollWidth, innerWidth))
+      return 'placed outside the page (at ' + Math.round(r.left + scrollX) + ', ' + Math.round(r.top + scrollY) + ')';
     let left = r.left, top = r.top, right = r.right, bottom = r.bottom, opacity = 1;
     for (let node = el; node && node.nodeType === 1 && node !== doc; node = node.parentElement) {
       const s = node === el ? own : getComputedStyle(node);
-      if (s.display === 'none') return false;
+      if (s.display === 'none') return 'display: none on ' + q.name(node);
       opacity *= parseFloat(s.opacity || '1');
-      if (opacity < 0.05 || q.srOnly(node)) return false;
+      if (opacity < 0.05) return 'faded out (opacity ' + s.opacity + ' on ' + q.name(node) + ')';
+      if (q.srOnly(node)) return 'for screen readers only (' + q.name(node) + ')';
       if (node === el || node === document.body) continue;
+      const b = node.getBoundingClientRect();
+      // A scrolling area: what is inside can be scrolled into its box, so from here up only its box counts.
+      const scrollsY = /auto|scroll/.test(s.overflowY) && node.scrollHeight > node.clientHeight + 1;
+      const scrollsX = /auto|scroll/.test(s.overflowX) && node.scrollWidth > node.clientWidth + 1;
+      if (scrollsY) { top = b.top; bottom = b.bottom; }
+      if (scrollsX) { left = b.left; right = b.right; }
       const cutX = /hidden|clip/.test(s.overflowX), cutY = /hidden|clip/.test(s.overflowY);
       if (!cutX && !cutY) continue;
-      const b = node.getBoundingClientRect();
       if (cutX) { left = Math.max(left, b.left); right = Math.min(right, b.right); }
       if (cutY) { top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); }
-      if (right - left < 1 || bottom - top < 1) return false;
+      if (right - left < 1 || bottom - top < 1)
+        return 'cut off by ' + q.name(node) + ' (overflow ' + (cutY ? s.overflowY : s.overflowX) + ', ' + Math.round(b.width)
+          + 'x' + Math.round(b.height) + ' at ' + Math.round(b.left) + ', ' + Math.round(b.top) + '; the text is at '
+          + Math.round(r.left) + ', ' + Math.round(r.top) + ')';
     }
-    return true;
+    return '';
+  };
+  q.shown = (el) => !q.hiddenBy(el);
+  // What a failed check shows about an element: its box and the styles that decide whether it is seen.
+  q.box = (el) => {
+    if (!el || !el.getBoundingClientRect) return null;
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return {element: q.name(el), box: {x: Math.round(r.left + scrollX), y: Math.round(r.top + scrollY),
+            width: Math.round(r.width), height: Math.round(r.height)}, viewport: {width: innerWidth, height: innerHeight},
+            display: s.display, visibility: s.visibility, opacity: s.opacity, hidden_by: q.hiddenBy(el)};
+  };
+  // The deepest elements whose text contains the needle (whitespace and case are not compared), up to 300; null
+  // when the page's text does not contain it at all.
+  q.textLeaves = (needle) => {
+    const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase();
+    needle = norm(needle).trim();
+    if (!document.body || !needle) return null;
+    const has = (el) => norm(el.innerText).includes(needle);
+    if (!has(document.body)) return null;
+    const stack = [document.body], out = [];
+    while (stack.length && out.length < 300) {
+      const el = stack.pop();
+      const kids = Array.from(el.children).filter(has);
+      if (kids.length) { stack.push(...kids.reverse()); continue; }
+      out.push(el);
+    }
+    return out;
   };
   q.path = (el) => {
     if (!el || el.nodeType !== 1) return '';
@@ -124,7 +168,7 @@ HEAL_CANDIDATES = r"""
     h1: 'heading', h2: 'heading', h3: 'heading', img: 'img', label: 'label' };
   const inputRole = { checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', range: 'slider',
     search: 'searchbox' };
-  const sel = 'a,button,input,select,textarea,summary,label,[role],[onclick],[data-testid],[data-test],[data-cy],[data-qa],[data-test-id],h1,h2,h3,img[alt]';
+  const sel = 'a,button,input,select,textarea,summary,label,[role],[onclick],[contenteditable],[data-testid],[data-test],[data-cy],[data-qa],[data-test-id],h1,h2,h3,img[alt]';
   const testAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa', 'data-test-id'];
   const out = [];
   let i = 0;
@@ -149,6 +193,8 @@ HEAL_CANDIDATES = r"""
       testid_attr: testAttrs.find(a => el.getAttribute(a)) || '',
       title: el.getAttribute('title') || '',
       alt: el.getAttribute('alt') || '',
+      editable: el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['checkbox', 'radio', 'submit',
+        'button', 'reset', 'image', 'file', 'range', 'color'].includes(el.type)),
     });
     if (out.length >= 400) break;
   }
@@ -812,15 +858,25 @@ ACTIONS = r"""
 """
 
 # Status messages showing now (role=status, a polite live region: "Saved", "No results", "Signing you in"): not
-# errors, but what the app last told the person. Short ones only, newest last.
+# errors, but what the app last told the person. Short ones only, newest last. A promotional banner that happens to
+# be a live region ("Your plan renews soon. Review email notifications →") is not a status: regions named like a
+# banner, a promotion or a call to action are left out, and so is the text of links and buttons inside a region.
 VISIBLE_STATUS = r"""
 () => {
   const q = window.__leanqa;
   const out = [];
+  const promo = /banner|promo|cta|call-to-action|announce|marketing|upsell|upgrade/i;
   for (const el of document.querySelectorAll('[role=status],[aria-live=polite]')) {
-    if (el.closest('[data-leanqa-hud]') || !q.visible(el)) continue;
+    if (el.closest('[data-leanqa-hud]') || !q.shown(el)) continue;
     if (el.querySelector('form, main, nav, input, select, textarea')) continue;
-    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (el.closest('a, button')) continue;
+    let named = false;
+    for (let node = el; node && node !== document.body; node = node.parentElement)
+      if (promo.test(typeof node.className === 'string' ? node.className : '') || promo.test(node.id || '')) named = true;
+    if (named) continue;
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll('a, button, [role=button], [role=link]').forEach((n) => n.remove());
+    const text = (copy.textContent || '').replace(/\s+/g, ' ').trim();
     if (text.length >= 3 && text.length <= 200 && !out.includes(text)) out.push(text);
   }
   return out.slice(-2);
@@ -833,21 +889,19 @@ VISIBLE_STATUS = r"""
 TEXT_SHOWN = r"""
 (needle) => {
   const q = window.__leanqa;
-  const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase();
-  needle = norm(needle).trim();
-  if (!document.body || !needle) return 'absent';
-  const has = (el) => norm(el.innerText).includes(needle);
-  if (!has(document.body)) return 'absent';
-  const stack = [document.body];
-  let checked = 0;
-  while (stack.length && checked < 300) {
-    const el = stack.pop();
-    const kids = Array.from(el.children).filter(has);
-    if (kids.length) { stack.push(...kids.reverse()); continue; }
-    checked++;
-    if (q.shown(el)) return 'shown';
-  }
-  return 'hidden';
+  const leaves = q.textLeaves(needle);
+  if (leaves === null) return 'absent';
+  return leaves.some(q.shown) ? 'shown' : 'hidden';
+}
+"""
+
+# Where a text stands, for a failed check: the box and styles of the first place it stands, and why it is hidden.
+TEXT_BOX = r"""
+(needle) => {
+  const q = window.__leanqa;
+  const leaves = q.textLeaves(needle);
+  if (!leaves || !leaves.length) return null;
+  return q.box(leaves.find(q.shown) || leaves[0]);
 }
 """
 

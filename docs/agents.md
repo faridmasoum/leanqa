@@ -211,8 +211,23 @@ A run can pause in three states; every report shows them:
   needs the user's consent`. The agent should ask the user and relay the decision with
   `answer_permission`; the user can also answer in the panel. Unanswered requests are denied after 15
   minutes.
-- `STATE: needs_user` (`waiting_signin`): a sign-in screen asks for details nobody gave. Ask the user,
-  then `answer_signin`.
+- `STATE: needs_user` (`waiting_signin`): a sign-in screen asks for details nobody gave. Answer with
+  `answer_signin` if you know a working account (seeders, the development database), otherwise ask the
+  user. When the account you gave in a `test_account` request was refused, the `SIGNIN` line says so
+  and quotes the app's error. `answer_request` takes a `SIGNIN #id` too (JSON `{identifier, password,
+  code}`), and `answer_signin` takes a `test_account` request id: the two are interchangeable. In a run
+  you started, an account that lets LeanQA in is kept for the project, so the next run does not ask.
+
+Projects are bound by folder first: `connect(project_path=..., url=...)` finds the project registered
+for that folder. A URL registered for another folder (another checkout served on the same port
+earlier) does not bind to it: the folder gets a project of its own, and the answer says so. Runs then
+report the build (commit and branch) of the folder you named.
+
+`get_run_summary` lists failed scenarios by cause: `app_defects` (the app did not do what the scenario
+checks) and `scenario_problems` (the scenario cannot run as written: a target that is not on the page,
+a fill on something that is not a field, sign-in steps while already signed in). Each failure has
+`cause` (`app | scenario | unclear`) and, when there is one, `element`: the element's box and its
+display, visibility and opacity, and what hides it. Scenario problems are reported at medium severity.
 
 ## Without MCP: plain HTTP
 

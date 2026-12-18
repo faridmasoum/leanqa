@@ -54,7 +54,10 @@ line per rule); `stable` is the key the baseline compares across runs. `details.
 that found it.
 - `severity`: `critical | high | medium | low | info`.
 - `kind`: `console | network | a11y | layout | image | link | form | security | seo | perf | i18n | visual |
-  assertion | locator`.
+  interaction | overlay | api | coverage | load | assertion | locator`.
+- An `assertion` issue has `details.cause`: `app` (the app did not do what was checked), `scenario` (the
+  scenario cannot run as written) or `unclear`, and `details.element` when the step names an element: its
+  `box`, `viewport`, `display`, `visibility`, `opacity` and `hidden_by` (what hides it, empty when shown).
 - `screenshot` is a path relative to `/artifacts/` (may be empty). Show it with `<img src="/artifacts/{screenshot}">`.
 - `details.viewport` is always present; `details.occurrences` counts repeats. Visual issues have
   `details.baseline`, `details.current`, `details.diff` (artifact paths) and `details.ratio`.

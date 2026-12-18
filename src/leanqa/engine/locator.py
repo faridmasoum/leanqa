@@ -122,8 +122,42 @@ async def _inert_region(locators: list[Locator]) -> str:
     return ""
 
 
+# What a step can act on: fill types into a text field, select picks in a list, check ticks a box. A label lookup
+# that matches anything else (a link whose name mentions "email") is not the field the scenario means.
+KINDS = {"fill": "field", "select": "choice", "check": "toggle", "uncheck": "toggle"}
+KIND_NAMES = {"field": "field", "choice": "select list", "toggle": "checkbox or radio button"}
+KIND_JS = """(el, kind) => {
+  const ok = (e) => {
+    const tag = e.tagName.toLowerCase(), role = (e.getAttribute('role') || '').toLowerCase();
+    const type = (e.getAttribute('type') || 'text').toLowerCase();
+    if (tag === 'label' && e.control) return ok(e.control);
+    if (kind === 'field') {
+      if (e.isContentEditable || tag === 'textarea') return true;
+      if (tag === 'input') return !['checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'hidden', 'file',
+                                    'range', 'color'].includes(type);
+      return ['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(role);
+    }
+    if (kind === 'choice') return tag === 'select' || role === 'listbox' || role === 'combobox';
+    if (kind === 'toggle') return (tag === 'input' && (type === 'checkbox' || type === 'radio'))
+      || ['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'].includes(role);
+    return true;
+  };
+  return ok(el);
+}"""
+
+
+async def kind_ok(candidate: Locator, kind: str) -> bool:
+    """Whether the element is the kind of control the step acts on (always true without a kind)."""
+    if not kind:
+        return True
+    try:
+        return bool(await candidate.evaluate(KIND_JS, kind, timeout=1000))
+    except Exception:
+        return True  # cannot tell: the step itself says what went wrong
+
+
 async def _first_match(locators: list[Locator], nth: int | None, want_visible: bool,
-                       skip_inert: bool = False) -> Locator | None:
+                       skip_inert: bool = False, kind: str = "") -> Locator | None:
     for locator in locators:
         try:
             count = await locator.count()
@@ -132,13 +166,17 @@ async def _first_match(locators: list[Locator], nth: int | None, want_visible: b
         if not count:
             continue
         if nth is not None:
-            return locator.nth(nth) if nth < count else None
+            found = locator.nth(nth) if nth < count else None
+            return found if found is not None and await kind_ok(found, kind) else None
         if not want_visible:
-            return locator.first
+            if await kind_ok(locator.first, kind):
+                return locator.first
+            continue
         for index in range(min(count, 8)):  # prefer the first visible match
             candidate = locator.nth(index)
             try:
-                if await candidate.is_visible() and not (skip_inert and await _inert(candidate)):
+                if (await candidate.is_visible() and not (skip_inert and await _inert(candidate))
+                        and await kind_ok(candidate, kind)):
                     return candidate
             except Exception:
                 continue
@@ -146,7 +184,7 @@ async def _first_match(locators: list[Locator], nth: int | None, want_visible: b
 
 
 async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: int | None = None,
-                  want_visible: bool = True, heal: bool = True, acting: bool = False) -> Resolved:
+                  want_visible: bool = True, heal: bool = True, acting: bool = False, kind: str = "") -> Resolved:
     timeout_ms = timeout_ms if timeout_ms is not None else ctx.settings.step_timeout_ms
     deadline = time.monotonic() + timeout_ms / 1000
     testid_attr = testid_attribute(ctx)
@@ -165,6 +203,7 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             remembered_locators = build_locators(page, Target(**json.loads(remembered["healed"])), testid_attr)
         except Exception:
             remembered_locators = []
+    wrong_kind = False  # the remembered heal found something the step cannot act on (a link for a fill)
 
     strict = heal  # an action must know which element it acts on; a check is satisfied by any match
     while True:
@@ -173,29 +212,37 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
         # before, and a click on it is then blocked by the dialog (closed when allowed, else "covered by").
         modal = await open_modal(page) if target.role and not target.frame and want_visible else None
         found = await _in_modal(modal, target, testid_attr, strict, acting) if modal is not None else None
-        if found is not None:
+        if found is not None and await kind_ok(found, kind):
             return Resolved(found)
         if target.frame:  # only in the frames named
             for frame in _frames(page, target.frame):
                 found = await _first_match(build_locators(frame, target, testid_attr, acting), target.nth,
-                                           want_visible, live)
+                                           want_visible, live, kind)
                 if found is not None:
                     return Resolved(found, frame=frame.url or frame.name)
         else:
             found = await _on_page(page, target) if strict and modal is None and want_visible else None
+            if found is not None and not await kind_ok(found, kind):
+                found = None
             if found is None:
-                found = await _first_match(locators, target.nth, want_visible, live)
+                found = await _first_match(locators, target.nth, want_visible, live, kind)
             if found is not None:
                 return Resolved(found)
             # Not in the page itself: fields of a payment form or an embedded widget live in iframes.
             for frame in page.frames[1:]:
                 found = await _first_match(build_locators(frame, target, testid_attr, acting), target.nth,
-                                           want_visible, live)
+                                           want_visible, live, kind)
                 if found is not None:
                     return Resolved(found, frame=frame.url or frame.name)
-        if remembered_locators and modal is None:
+        if remembered_locators and modal is None and not wrong_kind:
             found = await _first_match(remembered_locators, None, want_visible, live)
-            if found is not None:
+            if found is not None and not await kind_ok(found, kind):
+                wrong_kind = True
+                ctx.db.execute("DELETE FROM heals WHERE project_id = ? AND target_key = ?",
+                               [ctx.project["id"], target.key()])
+                ctx.log(f"forgot an earlier heal of {target.describe()}: it now finds something that is not a "
+                        f"{KIND_NAMES[kind]}")
+            elif found is not None:
                 return Resolved(found, healed="reused a previous heal")
         if time.monotonic() >= deadline:
             break
@@ -213,11 +260,17 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
                                  "so nobody can click, focus or type into it until the app opens that region. "
                                  "Open it first (a step before this one), or target the control that is in use")
     if heal and target.words() and not target.frame:
-        healed = await _heal(page, target, ctx)
+        healed = await _heal(page, target, ctx, kind)
         if healed is not None:
             return healed
     tried = (f" (looked for the test id in {', '.join(testid_attributes(testid_attr))}; set testid_attribute "
              "when the app uses another attribute)") if target.testid else ""
+    if kind and not target.frame:
+        what = target.label or target.placeholder or target.name or target.text or target.describe()
+        how = "labelled" if target.label else "named"
+        raise TargetNotFound(f"could not find element: {target.describe()} (no {KIND_NAMES[kind]} {how} “{what}”: a "
+                             f"{KIND_NAMES[kind]} is matched by its own label, never by a link or a text that "
+                             f"mentions it){tried}" + await _what_is_there(page, target))
     if not heal and target.words() and not target.frame:
         closest = await _closest(page, target)
         if closest:
@@ -486,11 +539,24 @@ def stable_target(cand: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-async def _heal(page: Page, target: Target, ctx: RunContext) -> Resolved | None:
+CANDIDATE_KINDS = {
+    "field": lambda c: c.get("editable") or (c.get("role") in FIELD_ROLES and c.get("tag") != "select"),
+    "choice": lambda c: c.get("tag") == "select" or c.get("role") in ("listbox", "combobox"),
+    "toggle": lambda c: c.get("role") in ("checkbox", "radio", "switch"),
+}
+
+
+async def _heal(page: Page, target: Target, ctx: RunContext, kind: str = "") -> Resolved | None:
     try:
         candidates: list[dict[str, Any]] = await page.evaluate(js.HEAL_CANDIDATES)
     except Exception:
         return None
+    if kind:
+        before = len(candidates)
+        candidates = [c for c in candidates if CANDIDATE_KINDS[kind](c)]
+        if before and not candidates:
+            ctx.log(f"no {KIND_NAMES[kind]} on the page to stand in for {target.describe()}; not matched by "
+                    "similarity")
     if not candidates:
         return None
     ranked = rank_candidates(target, candidates)

@@ -84,7 +84,9 @@ Unattended runs (no person in the loop): the project declares its answers in lea
 (get_project_file_format): how LeanQA starts the app on a throwaway database (env, setup, start, ready_url,
 teardown; teardown also runs after a failure or a cancel), test accounts per role (their values come from
 `secrets` passed to run_project / test_website for that run only, from the file signin.env_file names, or from
-LeanQA's environment; scenarios write them as ${{NAME}}; none is ever stored), whether forms may be submitted, which outside hosts the browser may reach,
+LeanQA's environment; scenarios write them as ${{NAME}}; none is ever stored; an authenticator secret for mandatory
+two-step verification goes in LEANQA_SIGNIN_TOTP_SECRET or a role's totp_env, and LeanQA makes a fresh code at each
+sign-in), whether forms may be submitted, which outside hosts the browser may reach,
 values for route parameters, the minimum severity to report. For Laravel, routes come from
 `php artisan route:list` when PHP and vendor/ are there (full URIs and middleware), else from the route files. With `unattended: true` a run never waits: one run_project call returns the finished report.
 The same keys can be passed as `settings` to run_project / test_website.
@@ -255,6 +257,17 @@ def split_by_change(issues: list[dict[str, Any]], paths: list[str]) -> tuple[lis
     return touched, rest
 
 
+CAUSES = {"app": "app defects (the app did not do what the scenario checks)",
+          "scenario": "scenario problems (the scenario cannot run as written: fix the scenario, not the app)",
+          "unclear": "unclear (look at the step's error)"}
+
+
+def failure_cause(result: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Why a failed scenario failed (app | scenario | unclear), and its failed step."""
+    step = next((s for s in result.get("steps") or [] if s.get("status") == "failed"), {})
+    return str(step.get("cause") or "unclear"), step
+
+
 def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
     """The run for a program: verdicts, failed scenarios, and new findings split into those on pages the change
     touches and the rest, so a caller never parses the text report."""
@@ -274,13 +287,22 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
     from ..scenarios.scope import coverage_verdict
 
     verdicts = summary.get("verdicts") or {}
+    failures = []
+    for result in run["results"]:
+        if result["status"] != "failed":
+            continue
+        cause, step = failure_cause(result)
+        failures.append({"name": result["name"], "error": result["error"], "cause": cause,
+                         **({"step": step["index"]} if step.get("index") else {}),
+                         **({"element": step["element"]} if step.get("element") else {})})
     return {
         "run_id": run_id, "status": run["status"],
         "verdicts": {"scenarios": verdicts.get("scenarios"), "audit": verdicts.get("audit"),
                      "blocking_issues": verdicts.get("blocking")} if verdicts else None,
-        "scenarios": {**(summary.get("scenarios") or {}),
-                      "failures": [{"name": r["name"], "error": r["error"]} for r in run["results"]
-                                   if r["status"] == "failed"]},
+        "scenarios": {**(summary.get("scenarios") or {}), "failures": failures},
+        "app_defects": [f["name"] for f in failures if f["cause"] == "app"],
+        "scenario_problems": [f["name"] for f in failures if f["cause"] == "scenario"]
+        + [i["title"] for i in new if i["kind"] == "locator"],
         "findings": {"new_on_changed_pages": [item(i) for i in touched], "new_elsewhere": [item(i) for i in rest],
                      "known": compare["open"] if compare is not None else None,
                      "fixed": len(compare["fixed"]) if compare is not None else None,
@@ -449,10 +471,9 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
             else:
                 lines.append(f"PERMISSION #{permission['id']} needs the user's consent (answer_permission): "
                              f"{permission['detail']}")
-        for request in run.get("signin_requests") or []:
-            wanted = ", ".join(f["label"] for f in request["fields"])
-            lines.append(f"SIGNIN #{request['id']} {request['url']} asks for: {wanted}. Ask the user, then "
-                         "answer_signin (or answer_signin with skip=true).")
+        signins = run.get("signin_requests") or []
+        for request in signins:
+            lines.append(signin_line(request))
         wait = f"wait_run('{run_id}', wait_seconds={protocol.suggest_wait(progress['eta_s'], _wait_limit(core))})"
         paused = run.get("paused")
         if state == "paused" and paused:
@@ -465,6 +486,9 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
                          f"wait_run('{run_id}', wait_seconds={_wait_limit(core)}) holds until it resumes or ends.")
         elif state == "needs_agent":
             lines.append(f"NEXT: answer the requests above, then {wait}.")
+        elif state == "needs_user" and signins and not run["permissions"]:
+            lines.append(f"NEXT: answer the SIGNIN request with a working account you know (seeders, the development "
+                         f"database), or ask the user for one; then {wait}.")
         elif state == "needs_user":
             lines.append(f"NEXT: ask the user, relay the answer, then {wait}.")
         else:
@@ -523,9 +547,16 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         lines.append("Audit steps checked the page as it was at that step, without reloading it; each finding "
                      "names the step it was taken after (get_issue).")
     failed = [r for r in run["results"] if r["status"] == "failed"]
-    if failed:
-        lines.append("Failed scenarios:")
-        lines += [f"- {r['name']}: {clip(r['error'] or '', 400)}" for r in failed[:5]]
+    by_cause: dict[str, list[dict[str, Any]]] = {}
+    for result in failed:
+        by_cause.setdefault(failure_cause(result)[0], []).append(result)
+    for cause in ("app", "scenario", "unclear"):
+        group = by_cause.get(cause) or []
+        if not group:
+            continue
+        lines.append(f"Failed scenarios, {CAUSES[cause]}:" if len(by_cause) > 1 or cause != "app"
+                     else "Failed scenarios:")
+        lines += [f"- {r['name']}: {clip(r['error'] or '', 400)}" for r in group[:5]]
     lines.append(f"Panel: {panel_url}/runs/{run_id}")
     lines.append(f"STATE: {state}")
     shown = compare["shown"] if compare is not None else run["issues"]
@@ -834,14 +865,10 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         return f"{exc}. Each check: " + "; ".join(f"{k}: {v}" for k, v in CHECKS.items())
 
     base = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
-    project = core.find_project_by_url(base)
-    if project is None:
-        try:
-            project = await core.create_project(path=project_path, base_url=base, with_outline=False)
-        except ValueError as exc:
-            return str(exc)
-    elif project_path and not project["path"]:
-        project = await core.create_project(path=project_path, base_url=base, with_outline=False)
+    try:
+        project, bound = await core.bind_project(path=project_path, base_url=base)
+    except ValueError as exc:
+        return str(exc)
 
     if not custom and not scope and SCENARIOS_ONLY_GOAL.search(goal or ""):
         return ("No scenarios arrived, and the goal asks to run only scenarios, so nothing was started (LeanQA "
@@ -849,7 +876,7 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
                 "objects; get_scenario_format shows the format), or say what to test in the goal.")
     # Given scenarios are the selection: a goal never adds pages or packs to them (it stays the run's description).
     planned, needs_flow = generator.scenarios_for_goal(goal) if not custom and not scope else ([], False)
-    notes: list[str] = []
+    notes: list[str] = [f"Note: {bound}."] if bound else []
     if custom and goal:  # said only when a goal came with them: without one there is nothing to misread
         rows = sum(len(s.expand_rows()) for s in custom)
         notes.append(f"PLAN: only your {rows} scenario{'s' if rows != 1 else ''} (the goal adds nothing to them).")
@@ -1052,19 +1079,8 @@ async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", 
     if url and not url.startswith(("http://", "https://")):
         return "The url needs http:// or https:// (for example http://localhost:3000)."
     base = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}" if url else ""
-    folder = str(Path(project_path).expanduser().resolve()) if project_path else ""
-    project = None
-    if folder:
-        project = core.db.one("SELECT * FROM projects WHERE path = ? ORDER BY created_at DESC LIMIT 1", [folder])
-    if project is None and base:
-        project = core.find_project_by_url(base)
     try:
-        if project is None:
-            project = await core.create_project(path=folder, base_url=base, with_outline=False)
-        elif folder and not project["path"]:
-            project = await core.create_project(path=folder, base_url=base or project["base_url"], with_outline=False)
-        elif base and base != project["base_url"]:
-            project = core.update_project(project["id"], {"base_url": base})
+        project, bound = await core.bind_project(path=project_path, base_url=base)
     except ValueError as exc:
         return str(exc)
     caps = protocol.clean_capabilities(capabilities)
@@ -1082,7 +1098,9 @@ async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", 
     own = len(stored) - from_tests - generated
     accounts = len(((analysis.get("data") or {}).get("accounts")) or [])
     lines = [
-        f"Connected to LeanQA (protocol {protocol.PROTOCOL_VERSION}). Project {project['id']}: {project['name']}",
+        f"Connected to LeanQA (protocol {protocol.PROTOCOL_VERSION}). Project {project['id']}: {project['name']}"
+        + (f" ({project['path']})" if project.get("path") else ""),
+        *([f"Note: {bound}."] if bound else []),
         f"App: {project['base_url'] or 'URL unknown'}"
         + (f" (start: `{project['start_command']}`)" if project["start_command"] else
            " (already running there, so LeanQA will not start or stop it; set_project_context(start_command=...) "
@@ -1207,8 +1225,41 @@ def set_context(core: LeanQA, project_id: str, *, base_url: str = "", start_comm
     return f"Saved {', '.join(saved)}." + (" Still missing: " + " ".join(remaining) if remaining else " Nothing missing.")
 
 
+def signin_line(request: dict[str, Any]) -> str:
+    """A SIGNIN request as the agent reads it: what the screen asks for, and why it is asked (a refused account)."""
+    wanted = ", ".join(f["label"] for f in request["fields"])
+    note = str(request.get("note") or "").strip()
+    return (f"SIGNIN #{request['id']} {request['url']} asks for: {wanted}" + (f" ({note})" if note else "")
+            + ". Answer with answer_signin (or answer_request with JSON {identifier, password, code}) if you know a "
+              "working account; else ask the user. skip=true continues without signing in.")
+
+
+SIGNIN_JSON_KEYS = {"identifier": "identifier", "email": "identifier", "username": "identifier", "password": "password",
+                    "code": "otp", "otp": "otp", "extra": "extra"}
+
+
+def _answer_signin_request(core: LeanQA, request_id: str, answer: str, decline: bool) -> str:
+    """answer_request on a SIGNIN id: the same as answer_signin, the answer being JSON (or the identifier alone)."""
+    from ..ai.router import parse_json
+
+    values: dict[str, str] | None = None
+    if not decline:
+        parsed = parse_json(answer)
+        if not isinstance(parsed, dict):
+            return (f"#{request_id} is a SIGNIN request: answer with JSON like {{\"identifier\": \"...\", "
+                    "\"password\": \"...\"}, or decline=true to continue without signing in.")
+        values = {SIGNIN_JSON_KEYS[k]: str(v) for k, v in parsed.items() if k in SIGNIN_JSON_KEYS and v}
+    try:
+        result = core.answer_credentials(request_id, values)
+    except NotFound as exc:
+        return f"#{request_id}: {exc}"
+    return f"#{request_id} recorded. NEXT: wait_run('{result['run_id']}', wait_seconds=60)."
+
+
 def _answer(core: LeanQA, request_id: str, answer: str, decline: bool) -> str:
     request_id = request_id.strip().lstrip("#")
+    if any(r["id"] == request_id for r in core.signin_requests()):
+        return _answer_signin_request(core, request_id, answer, decline)
     try:
         row = core.answer_question(request_id, answer, decline=decline)
     except (NotFound, ValueError) as exc:
@@ -1403,7 +1454,8 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
     @mcp.tool()
     async def answer_request(request_id: str, answer: str = "", decline: bool = False) -> str:
         """Answer a REQUEST #id a paused run sent you, in the format the request names. decline=true when you
-        cannot (the run continues with what LeanQA can do alone). Never invent data."""
+        cannot (the run continues with what LeanQA can do alone). Never invent data. A SIGNIN #id is answered here
+        too, with JSON {"identifier": "...", "password": "...", "code": "..."} (the same as answer_signin)."""
         return _answer(core, request_id, answer, decline)
 
     @mcp.tool()
@@ -1437,14 +1489,21 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         """Give the sign-in details a SIGNIN #id request asks for, all in one call: identifier (username, email or
         phone), password, code (verification code) and extra (another code the screen names, such as an
         invitation code: the value as text, or {"<field label>": "<value>"}). Send every detail you have, even one
-        the request did not list. Only details the user gave you. skip=true continues the run without signing in.
-        Better: declare accounts in leanqa.yml (signin.roles, values in environment variables), so no password
-        passes through this channel."""
+        the request did not list: details the user gave you, or a test account you know works (seeders, the
+        development database). skip=true continues the run without signing in. A test_account REQUEST id works here
+        too, and answer_request takes a SIGNIN id (JSON): the two are interchangeable. In a run you started, an
+        account that lets LeanQA in is kept for the project, so the next run does not ask. Better still: declare
+        accounts in leanqa.yml (signin.roles, values in environment variables)."""
         if isinstance(extra, dict):
             extra = next((str(v) for v in extra.values() if str(v or "").strip()), "")
+        request_id = request_id.strip().lstrip("#")
+        question = core.db.get("questions", request_id)
+        if question is not None and question.get("kind") == "test_account":  # the REQUEST for the same login
+            account = {k: v for k, v in (("identifier", identifier), ("password", password)) if v}
+            return _answer(core, request_id, json.dumps(account), skip)
         values = None if skip else {"identifier": identifier, "password": password, "otp": code, "extra": extra}
         try:
-            result = core.answer_credentials(request_id.lstrip("#"), values, remember)
+            result = core.answer_credentials(request_id, values, remember)
         except NotFound as exc:
             return str(exc)
         return f"Recorded. NEXT: wait_run('{result['run_id']}', wait_seconds=60)."
@@ -1744,7 +1803,11 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
     @mcp.tool()
     def get_run_summary(run_id: str) -> str:
         """A finished run as JSON: status, verdicts (scenarios / audit), failed scenarios with their errors, and new
-        findings split into those on the pages a change touched (changed_files) and the rest."""
+        findings split into those on the pages a change touched (changed_files) and the rest. Each failure has a
+        cause: app (the app did not do what was checked), scenario (the scenario cannot run as written: a target
+        that is not on the page, a fill on something that is not a field, sign-in steps while already signed in)
+        or unclear; app_defects and scenario_problems list them apart, so a scenario mistake is not triaged as a
+        bug of the app. A failure carries the element's box and styles (element) when there is one."""
         try:
             return json.dumps(run_json(core, run_id), ensure_ascii=False)
         except NotFound as exc:

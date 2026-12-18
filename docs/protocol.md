@@ -68,7 +68,7 @@ NEXT: wait_run('3fa9c1', wait_seconds=90)
 |---|---|---|
 | `running` | queued, starting, running | call what `NEXT` says (a `wait_run`) |
 | `needs_agent` | waiting_agent | answer each `REQUEST #id`, then `wait_run` |
-| `needs_user` | waiting_permission, waiting_signin | ask the user, relay with `answer_permission` / `answer_signin` |
+| `needs_user` | waiting_permission, waiting_signin | ask the user, relay with `answer_permission`; a `SIGNIN #id` is answered with `answer_signin` (or `answer_request` with JSON), with a working account you know or one the user gives |
 | `paused` | paused | nothing: a person paused it (test bar, panel, closed window) and resumes it. Reported once, with `PAUSED BY` and where the run stopped; later `wait_run` calls hold quietly. `resume_run` / `cancel_run` only on the user's word |
 | `interrupted` | interrupted | the run stopped from the inside (the server stopped or restarted, the browser did not start). `Reason:` says why, the report lists the finished and the remaining scenarios; `resume_run(run_id)` runs only the remaining ones in the same run |
 | `done` | passed, failed, cancelled | read issues, fix, run again. A run a person cancelled says `CANCELLED BY` and how far it got |

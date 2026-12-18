@@ -98,6 +98,7 @@ Each role names environment variables, never values. A file that contains a valu
 | `identifier_env` | Variable holding the email or user name. |
 | `password_env` | Variable holding the password. |
 | `otp_env` | Variable holding a fixed one-time code, if the app asks for one. |
+| `totp_env` | Variable holding an authenticator (TOTP) secret: the base32 text an authenticator app takes, or an `otpauth://` link. A fresh code is made at every sign-in that asks for one; it is never stored. |
 | `extra_env` | Other fields: `{field label or name: VARIABLE}`. |
 | `login_url` | Sign-in page, for example `/login` or `/wp-login.php`. |
 | `check_url` | A page only this role can open; used to confirm the sign-in worked. |

@@ -488,6 +488,7 @@ class Scenario(BaseModel):
     tags: list[str] = Field(default_factory=list)
     viewport: str = "desktop"
     role: str = ""  # a role declared in the project file (signin.roles); "" = signed out, or the only account
+    signed_in: bool = True  # False: starts signed out, and nothing signs in for it (it tests the sign-in itself)
     steps: list[Step]
     setup: list[Step] = Field(default_factory=list)  # run first, like steps
     teardown: list[Step] = Field(default_factory=list)  # run last, also when a step failed
@@ -545,6 +546,12 @@ class Scenario(BaseModel):
         each = data.get("each") or []
         if not isinstance(each, list) or not all(isinstance(r, dict) and r for r in each):
             raise ScenarioError("each is a list of rows, one run per row: each: [{mode: dark}, {mode: light}]")
+        signed_in = data.get("signed_in", data.get("auto_signin", True))
+        if not isinstance(signed_in, bool):
+            raise ScenarioError("signed_in is true or false (false: the scenario starts signed out and signs in "
+                                "itself, if it needs to)")
+        if not signed_in and str(data.get("role") or "").strip():
+            raise ScenarioError("a scenario with a role is signed in as that role; signed_in: false cannot go with it")
         return cls(
             name=str(data["name"]),
             description=str(data.get("description") or ""),
@@ -556,6 +563,7 @@ class Scenario(BaseModel):
             teardown=_steps(data.get("teardown"), "teardown"),
             variables={str(k): v for k, v in variables.items()},
             each=[{str(k): v for k, v in row.items()} for row in each],
+            signed_in=signed_in,
         )
 
     @classmethod
@@ -572,6 +580,8 @@ class Scenario(BaseModel):
             data["viewport"] = self.viewport
         if self.role:
             data["role"] = self.role
+        if not self.signed_in:
+            data["signed_in"] = False
         if self.variables:
             data["variables"] = self.variables
         if self.each:
@@ -587,8 +597,8 @@ class Scenario(BaseModel):
         return yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True, width=100)
 
 
-SCENARIO_KEYS = {"name", "description", "tags", "viewport", "role", "steps", "setup", "teardown", "variables",
-                 "each", "id", "enabled", "source", "origin"}
+SCENARIO_KEYS = {"name", "description", "tags", "viewport", "role", "signed_in", "auto_signin", "steps", "setup",
+                 "teardown", "variables", "each", "id", "enabled", "source", "origin"}
 
 
 def _steps(raw: Any, where: str) -> list[Step]:
