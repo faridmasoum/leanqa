@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import WithJsonSchema
 
-from .. import projectfile
+from .. import __version__, projectfile
 from ..core import ACTIVE, LeanQA, NotFound
 from ..engine.context import issue_origin
 from ..scenarios import generator
@@ -1277,7 +1277,7 @@ def _answer(core: LeanQA, request_id: str, answer: str, decline: bool) -> str:
 
 def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServer:
     mcp = MCPServer(
-        name="leanqa", title="LeanQA", version="0.1.0", instructions=INSTRUCTIONS,
+        name="leanqa", title="LeanQA", version=__version__, instructions=INSTRUCTIONS,
         description="Real-browser web testing with minimal AI spend.",
     )
 

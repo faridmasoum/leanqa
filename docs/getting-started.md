@@ -28,7 +28,7 @@ Installed 1 executable: leanqa
 
 ==> Downloading Chromium for LeanQA (a few hundred MB on disk; the first time takes a while)
 ...
-LeanQA 0.1.0 is installed.
+LeanQA 0.2.0 is installed.
 
 Start the panel:     leanqa up          (then open http://localhost:7878)
 Test a running app:  leanqa run http://localhost:3000
@@ -125,7 +125,7 @@ panel (`make web`). See [CONTRIBUTING.md](../CONTRIBUTING.md).
 1. Start it: `leanqa up`. The terminal prints:
 
    ```text
-   LeanQA 0.1.0  panel: http://127.0.0.1:7878   MCP for agents: http://127.0.0.1:7878/mcp
+   LeanQA 0.2.0  panel: http://127.0.0.1:7878   MCP for agents: http://127.0.0.1:7878/mcp
    data: /Users/you/.leanqa   stop with Ctrl+C
    ```
 

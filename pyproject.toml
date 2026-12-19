@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "leanqa"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Real-browser web testing with the least possible AI spend: local-first checks, smart scenarios, a live web panel, and optional cheap LLM/vision assistance."
 readme = "README.md"
 license = { text = "MIT" }
@@ -53,6 +53,9 @@ leanqa = "leanqa.cli:app"
 [project.urls]
 Homepage = "https://github.com/faridmasoum/leanqa"
 Issues = "https://github.com/faridmasoum/leanqa/issues"
+
+[tool.hatch.version]
+path = "src/leanqa/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/leanqa"]

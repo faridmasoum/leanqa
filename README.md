@@ -213,14 +213,19 @@ any MCP-capable agent can use it. For example, Cursor's `.cursor/mcp.json`:
 The agent's workflow:
 
 1. `connect(project_path, url, capabilities)` once, then `test_website(url, goal)`, with its own
-   `scenarios` for a specific journey;
+   `scenarios` for a specific journey. A project is bound by its folder: another checkout once served
+   at the same URL gets a project of its own, so each run reports the commit of the folder you named;
 2. every report ends with `STATE`, `PROGRESS` (percent and time left) and `NEXT`; `wait_run` holds until
    the run finishes or needs the agent, so waiting costs no tokens (`leanqa wait RUN_ID` from a shell);
 3. LeanQA hands the agent only what it cannot do itself (a test account, a code in the database), as a
-   `REQUEST #id` answered with `answer_request`. A run an agent started does not interrupt you: no
-   desktop notification, no prompt popping up in the panel. Its requests stay listed there, so you can
-   still answer one yourself;
-4. `get_issue(id)` for details, fix the code and run again.
+   `REQUEST #id` answered with `answer_request`. A sign-in screen it has no details for is a `SIGNIN #id`
+   (`answer_signin`; the two answer tools take each other's requests). A test account the agent gives is
+   kept for the project once it signs in, so the next run does not ask. A run an agent started does not
+   interrupt you: no desktop notification, no prompt popping up in the panel. Its requests stay listed
+   there, so you can still answer one yourself;
+4. `get_issue(id)` for details, fix the code and run again. `get_run_summary(run_id)` gives the run as
+   JSON and lists `app_defects` apart from `scenario_problems` (a scenario that cannot run as written),
+   so a mistake in a scenario is not taken for a bug in the app.
 
 **Load and stress tests over MCP.** `start_load_test(project_id, kind="stress", users=100, paths=[...])`
 starts one as a normal run; `get_load_stats(run_id)` shows the live numbers (visitors, requests per second,
@@ -305,7 +310,10 @@ steps:
 
 Every page the journey reaches is audited automatically. When a target stops matching after a
 redesign, LeanQA **heals** it locally by fuzzy-matching the page's interactive elements, remembers the
-heal for next time, and tells you to update the scenario. You can also record scenarios with the
+heal for next time, and tells you to update the scenario. A heal never changes the kind of control: a
+`fill` only lands on a field, a `select` on a select list, a `check` on a checkbox or radio; checks
+(`expect_*`) are never healed. A scenario that signs in by itself sets `signed_in: false`, because LeanQA
+otherwise signs in once before the scenarios. You can also record scenarios with the
 companion extension, and export all of them as a plain pytest + Playwright file
 (`GET /api/projects/{id}/export.py`), so there is no lock-in. Beyond clicks, a scenario can expect a status
 (`goto: {path: /settings, expect_status: 403}`), send HTTP requests with the role's session and save values from
@@ -508,7 +516,7 @@ Installed with the script: run it again to update; `uv tool uninstall leanqa` to
 
 Contributions are welcome: new checks, framework detectors, test translators, fixes for false
 positives. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as
-described in [SECURITY.md](SECURITY.md).
+described in [SECURITY.md](SECURITY.md). What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
