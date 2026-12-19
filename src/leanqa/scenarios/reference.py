@@ -42,6 +42,9 @@ Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - che
                target, or settled: true for an SPA route that stopped changing); timeout_ms up to 300000, default
                the step timeout. For what happens later (a timeout in the app, a cron job). There is no time limit
                for a whole run.
+             - stable_ms: N (wait_until, expect_no_text, expect_hidden; up to 10000): the state must hold N ms
+               without a break. An app that clears a header while it loads the next screen passes a plain "gone"
+               check at once: {no_text: "Question 1 of", stable_ms: 500} waits until the next screen is there.
              A scenario whose last click, fill, select or press is not followed by a check (expect_*, wait_until,
              wait_for) is reported as incomplete, not passed: end each path with what it should lead to.
 Assertions   Each waits up to the step timeout for the page to match, then fails. A check passes only on what it

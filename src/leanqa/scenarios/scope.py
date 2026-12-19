@@ -35,6 +35,17 @@ CHECKS: dict[str, str] = {
                   "wrong nonce): an access matrix. On by default for WordPress plugins (audits.api_access)",
     "mobile": "the same pages and checks again at phone size",
     "tablet": "the same pages and checks again at tablet size",
+    "console": "console errors, uncaught exceptions and failed requests on each page opened (always watched; named "
+               "alone it opens the pages in scope and runs no other check)",
+    "flicker": "content (a heading, a status line) that goes blank while a click's requests are in flight, then "
+               "comes back: opt-in, for scenario clicks",
+}
+# Names people use for a check, and the check they mean.
+CHECK_HINTS = {
+    "errors": "console", "js": "console", "javascript": "console", "console_errors": "console", "network": "console",
+    "js_errors": "console", "accessibility": "a11y", "axe": "a11y", "contrast": "a11y", "responsive": "layout",
+    "performance": "perf", "speed": "perf", "lighthouse": "perf", "tab": "keyboard", "focus": "keyboard",
+    "headers": "security", "security_headers": "security", "broken_links": "links", "404": "not_found",
 }
 DEFAULT_CHECKS = (*PAGE_AUDITS, "clicks", "forms", "keyboard", "api")
 # checks=["scenarios"] / ["none"] / [] (explicitly empty): run only the given scenarios, no audits. Stored as NONE.
@@ -46,22 +57,45 @@ class ScopeError(ValueError):
     pass
 
 
-def clean_checks(checks: Any) -> list[str]:
-    """The check names asked for. None or "": every default check. "scenarios" or "none": no check at all, only
-    the given scenarios run (console errors and failed requests are still watched)."""
+def suggest(name: str) -> str:
+    """The check someone most likely meant by an unknown name, or ""."""
+    import difflib
+
+    key = name.strip().lower().replace("-", "_").replace(" ", "_")
+    if key in CHECK_HINTS:
+        return CHECK_HINTS[key]
+    close = difflib.get_close_matches(key, list(CHECKS), n=1, cutoff=0.6)
+    return close[0] if close else ""
+
+
+def unknown_text(unknown: list[str]) -> str:
+    """“console” (did you mean …?), one per unknown name."""
+    return ", ".join(f"“{n}”" + (f" (did you mean {s}?)" if (s := suggest(n)) else "") for n in unknown)
+
+
+def split_checks(checks: Any) -> tuple[list[str], list[str]]:
+    """The check names asked for, and the unknown ones (left out). None or "": every default check. "scenarios"
+    or "none": no check at all, only the given scenarios run (console errors and failed requests are still
+    watched). Raises ScopeError only when no name at all is known: a typo in one name does not stop the others."""
     if checks in (None, "", []):
-        return list(DEFAULT_CHECKS)
+        return list(DEFAULT_CHECKS), []
     if isinstance(checks, str):
         checks = [c.strip() for c in checks.replace(";", ",").split(",")]
     names = [str(c).strip().lower() for c in checks if str(c).strip()]
     if names and all(n in SCENARIOS_ONLY for n in names):
-        return [NONE]
+        return [NONE], []
     names = [n for n in names if n not in SCENARIOS_ONLY]
     unknown = [n for n in names if n not in CHECKS]
-    if unknown:
-        raise ScopeError(f"unknown checks {unknown}; known: {', '.join(CHECKS)}; or \"scenarios\" (also \"none\" "
-                         "or an empty list) to run only the given scenarios, without audits")
-    return list(dict.fromkeys(names))
+    known = list(dict.fromkeys(n for n in names if n in CHECKS))
+    if unknown and not known:
+        raise ScopeError(f"unknown checks: {unknown_text(unknown)}. Known: {', '.join(CHECKS)}; or \"scenarios\" "
+                         "(also \"none\" or an empty list) to run only the given scenarios, without audits")
+    return known, unknown
+
+
+def clean_checks(checks: Any) -> list[str]:
+    """The known check names asked for (see split_checks); unknown ones are left out."""
+    return split_checks(checks)[0]
 
 
 def clean_paths(paths: Any) -> list[str]:
@@ -102,17 +136,8 @@ def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bo
     steps: list[dict[str, Any]] = [{"crawl": crawl}]
     if "forms" in checks:
         steps.append({"fuzz_forms": {"max_forms": 8 if follow_links else max(4, 2 * len(openable))}})
-    for path in openable:
-        if "keyboard" in checks:
-            steps += [{"goto": path}, {"keyboard_nav": None}]
-        if "slow_network" in checks:
-            steps += [{"goto": path}, {"slow_network": None}]
-    if "nav_resilience" in checks:
-        steps += [{"goto": openable[0]}, {"nav_resilience": None}]
-    if "not_found" in checks:
-        steps.append({"not_found": None})
-    label = "the whole site" if whole else \
-        ", ".join(openable[:3]) + (f" and {len(openable) - 3} more" if len(openable) > 3 else "")
+    steps += _step_checks(openable, checks)
+    label = _label(openable, whole)
     where = f" ({selector})" if selector else ""
     scenarios = [Scenario.from_dict({"name": f"Requested: {label}{where}", "tags": ["scope"], "steps": steps})]
     for viewport in ("mobile", "tablet"):
@@ -123,6 +148,41 @@ def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bo
                                                  "viewport": viewport, "tags": ["scope"],
                                                  "steps": [{"crawl": small}]}))
     return scenarios
+
+
+# Checks that only run as a step of their own (a crawl's page audits never run them).
+STEP_CHECKS = ("keyboard", "slow_network", "nav_resilience", "not_found")
+
+
+def _label(openable: list[str], whole: bool) -> str:
+    return "the whole site" if whole else \
+        ", ".join(openable[:3]) + (f" and {len(openable) - 3} more" if len(openable) > 3 else "")
+
+
+def _step_checks(openable: list[str], checks: list[str]) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    for path in openable:
+        if "keyboard" in checks:
+            steps += [{"goto": path}, {"keyboard_nav": None}]
+        if "slow_network" in checks:
+            steps += [{"goto": path}, {"slow_network": None}]
+    if "nav_resilience" in checks:
+        steps += [{"goto": openable[0]}, {"nav_resilience": None}]
+    if "not_found" in checks:
+        steps.append({"not_found": None})
+    return steps
+
+
+def checks_beside_scenarios(paths: list[str], checks: list[str], *, start: str = "") -> list[Scenario]:
+    """Given scenarios run as they are, and the page audits asked for run on the pages they open. A check that
+    only runs as its own step (keyboard, slow_network, nav_resilience, not_found) would never run there: one
+    added scenario runs those on the requested pages (or the start page)."""
+    wanted = [c for c in checks if c in STEP_CHECKS]
+    if not wanted:
+        return []
+    openable = [p for p in paths if ":" not in p and "*" not in p] or [start or "/"]
+    return [Scenario.from_dict({"name": f"Requested checks ({', '.join(wanted)}): {_label(openable, False)}",
+                                "tags": ["scope"], "steps": _step_checks(openable, wanted)})]
 
 
 def coverage_verdict(summary: dict[str, Any], how: str = "") -> dict[str, Any] | None:
@@ -140,7 +200,11 @@ def coverage_verdict(summary: dict[str, Any], how: str = "") -> dict[str, Any] |
                 "own steps (and console errors and failed requests) judged them.")
     elif gaps:
         state = "incomplete"
-        text = (f"COVERAGE: {count} pages. SCOPE INCOMPLETE: {gaps} check(s) did not run somewhere"
+        never = coverage.get("never_ran") or {}
+        named = "; ".join(f"{check} did not run on any page ({why})" for check, why in never.items())
+        rest = gaps - len(never)
+        text = (f"COVERAGE: {count} pages. SCOPE INCOMPLETE: " + "; ".join(filter(None, [
+            named, f"{rest} check(s) did not run somewhere" if rest else ""]))
                 + (f"; {how} says which and why" if how else "") + ". Do not report those parts as tested.")
     else:
         state = "complete"
@@ -164,9 +228,15 @@ def describe(scope: dict[str, Any], visited: list[str] | None = None, audits: li
                 + "; watched for errors and failed requests, page audits only inside the requested paths)")
     if scope.get("selector"):
         line += f", inside {scope['selector']}"
+    ignored = scope.get("ignored") or []
+    tail = f"; not run, unknown: {unknown_text(ignored)}" if ignored else ""
     if scenarios_only(scope.get("checks")):
-        return line + "; checks: none (only the given scenarios ran; console errors and failed requests were watched)"
+        return (line + "; checks: none (only the given scenarios ran; console errors and failed requests were "
+                "watched)" + tail)
     checks = list(scope.get("checks") or DEFAULT_CHECKS)
     if audits is not None:
         checks = [c for c in checks if c not in PAGE_AUDITS or c in audits]
-    return line + f"; checks: {', '.join(checks) or 'none'}"
+    own = int(scope.get("scenarios") or 0)
+    if own:  # the caller's scenarios ran too: "scenarios" was asked for, or they came with the checks
+        checks.insert(0, f"scenarios ({own})")
+    return line + f"; checks: {', '.join(checks) or 'none'}" + tail

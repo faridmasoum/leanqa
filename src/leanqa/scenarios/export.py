@@ -50,6 +50,14 @@ def _pattern(value: Any) -> str:
 
 
 def _line(step: Step) -> str:
+    line = _code(step)
+    stable = step.stable_ms or (step.value.get("stable_ms") if isinstance(step.value, dict) else 0)
+    if stable and not line.startswith("#"):  # Playwright has no "must hold for N ms"
+        line += f"  # LeanQA also required this to hold for {stable} ms (stable_ms): no Playwright equivalent"
+    return line
+
+
+def _code(step: Step) -> str:
     action, value = step.action, step.value
     loc = _locator(step.target) if step.target else ""
     match action:
@@ -72,6 +80,9 @@ def _line(step: Step) -> str:
             return f"expect(page.get_by_text({str(value['text'])!r}).first).to_be_visible(timeout={timeout})"
         case "wait_until" if isinstance(value, dict) and value.get("settled"):
             return 'page.wait_for_load_state("networkidle")'
+        case "wait_until" if isinstance(value, dict) and value.get("no_text"):
+            timeout = int(value.get("timeout_ms") or 30000)
+            return f"expect(page.get_by_text({str(value['no_text'])!r})).to_have_count(0, timeout={timeout})"
         case "wait_until" if isinstance(value, dict) and value.get("url"):
             timeout = int(value.get("timeout_ms") or 30000)
             return f"expect(page).to_have_url({_pattern(value['url'])}, timeout={timeout})"

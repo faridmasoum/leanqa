@@ -192,6 +192,9 @@ class RunContext:
     # url key -> check -> {"status": "done" | "skipped", "reason": ...}: what was checked on each page, and what
     # was not and why. Reported to the agent (get_coverage), so silence never reads as "fine".
     coverage: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
+    # check -> why a step that would have run it was never reached ("“Scenario” stopped at step 3"): the reason a
+    # check asked for ran nowhere.
+    not_reached_checks: dict[str, str] = field(default_factory=dict)
     # What a person did during the run (pause, resume, cancel, closed the window, answered in the panel, ...),
     # in order. Told to the agent that started the run, each once (see LeanQA.user_actions_since).
     user_actions: list[dict[str, Any]] = field(default_factory=list)

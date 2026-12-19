@@ -21,6 +21,15 @@ change below only adds to it.
   since the last run and how many remain ("Partly fixed"), and get_issue lists them.
 - A failure cause `tool` (`leanqa_problems` in `get_run_summary`): the browser shows what a check looked for,
   but LeanQA's own lookup missed it.
+- `stable_ms` on `wait_until`, `expect_no_text` and `expect_hidden`: the state must hold that long without a
+  break. A "gone" check that passes while the page still has requests in flight says so in its step note and
+  in the run's notices.
+- An opt-in `flicker` check: headings and status lines that go blank during a scenario click's requests and then
+  come back.
+- A `console` check name: opens the pages in scope and runs nothing else (console errors and failed requests are
+  watched on every page anyway).
+- `get_run_summary` lists every screenshot of the run (name and full path) and the run's artifacts folder; the
+  text report lists the steps' screenshots, the JSON and HTML reports list them too.
 
 ### Changed
 - Text checks, `wait_until`, failure quotes and blank-page checks look into open shadow roots. A target aimed
@@ -41,6 +50,15 @@ change below only adds to it.
 - Time to first byte and largest contentful paint measured on a local development server are information only.
 - Broken images under one storage folder on every page become one environment hint ("storage link missing?").
 - A role blocked at sign-in (a captcha) is reported as NOT TESTED with its skipped scenarios.
+- The SCOPE line names the given scenarios next to the checks (`checks: scenarios (3), a11y`).
+- A check named in `checks` that ran on no page is named in the coverage verdict with its reason; `keyboard`,
+  `slow_network`, `nav_resilience` and `not_found` named next to given scenarios run in one added scenario.
+- An unknown name in `checks` is left out with the closest known one and the other checks run; only a list with
+  no known name stops, and it lists the checks once.
+- An unknown step name LeanQA has under another form points to it (`wait_for_url` → `wait_until: {url: ...}`).
+- The note for a folder that is new at an address another checkout used says it was matched by its folder.
+- The build line reads git from the checkout that serves the address (found from the process on a local port);
+  a run bound only by its address whose server cannot be traced shows no commit instead of another checkout's.
 - Each run's report names the `leanqa.yml` it read; `connect` shows it and its key settings.
 
 ### Fixed
@@ -49,6 +67,8 @@ change below only adds to it.
 - `forms.hosts: [localhost]` did not allow form submits on 127.0.0.1.
 - A `POST .../v1/session` of a REST namespace (a visitor starting a chat) was counted as a sign-in.
 - `GET /mcp` answered 406; it now answers 405 (POST only), as the MCP specification says.
+- `wait_until` cut its note at the first " to " of the waited text.
+- `leanqa run <url with a path>` did not find the project stored at that address's origin.
 
 ## [0.2.0] - 2026-12-18
 

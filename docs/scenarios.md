@@ -99,7 +99,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `upload: {target: TARGET, value: path/to/file}` | Set a file input. Relative paths are relative to the project folder. |
 | `press: Enter` | Press a key (Playwright key names: `Enter`, `Tab`, `Escape`, `Control+A`, ...). |
 | `wait: 500` | Wait this many milliseconds, 0 to 120000. A larger or non-numeric value is refused when the scenario is read, not clamped. |
-| `wait_until: {text: "Chat ended", timeout_ms: 90000}` | Poll until it is true: `text` shows, `no_text` is gone, `url` matches, `target` is visible, or `settled: true` (an SPA's router stopped changing the address and the page is quiet) (exactly one). Text is looked for in open shadow roots too. `timeout_ms` goes up to 300000; the default is the step timeout. For what happens later: a timeout in the app, a cron job. |
+| `wait_until: {text: "Chat ended", timeout_ms: 90000}` | Poll until it is true: `text` shows, `no_text` is gone, `url` matches, `target` is visible, or `settled: true` (an SPA's router stopped changing the address and the page is quiet) (exactly one). Text is looked for in open shadow roots too. `timeout_ms` goes up to 300000; the default is the step timeout. `stable_ms` (up to 10000) requires the state to hold that long without a break. For what happens later: a timeout in the app, a cron job. |
 | `wait_for: TARGET` | Wait until the element is visible. |
 | `screenshot: name` | Save a screenshot as an artifact of the run. |
 
@@ -108,7 +108,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | Step | Passes when |
 |---|---|
 | `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). |
-| `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. |
+| `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. `{text: "words", stable_ms: 500}` requires it to stay gone for 500 ms (`expect_hidden` takes `stable_ms` too). |
 | `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. |
 | `expect_title: "words"` | The page title contains the words (`re:` works here too). |
 | `expect_visible: TARGET` | The element is visible. |
@@ -203,6 +203,23 @@ widget or web component is tested like the rest of the page. A CSS selector may 
 `click: {css: "#chatomatic-root .send"}` goes into its open root. A failed check quotes the text of each open shadow
 root next to the page's own. A closed shadow root (`attachShadow({mode: "closed"})`) cannot be reached by any test
 tool: a target aimed into one fails and says the root is closed.
+
+### Screens that blank while they load
+
+Many apps clear a header or a list while the request for the next screen is in flight. A check that something is
+gone (`wait_until: {no_text: ...}`, `expect_no_text`, `expect_hidden`) passes at that moment, before the next screen
+is there. When such a check passes while the page still has requests in flight, the step note and the run's
+notices say so. Add `stable_ms` to require the state to hold:
+
+```yaml
+- click: {role: button, name: Skip}
+- wait_until: {no_text: "Question 1 of", stable_ms: 500}
+- expect_text: "Question 2 of"
+```
+
+Checking for the next screen's own text (the last line above) is the firmest form. The `flicker` check
+(`checks: [scenarios, flicker]`) reports headings and status lines that go blank during a scenario click and then
+come back. What it cannot measure (an image or a colour that changes) needs `ask_vision`.
 
 ### Scenarios that end on an action
 

@@ -27,7 +27,8 @@ def render_report(core: LeanQA, run_id: str, fmt: str) -> tuple[bytes, str]:
     if fmt == "json":
         everything = run["issues"]
         run = {**run, "issues": [i for i in everything if i["origin"] == "own"],
-               "other_issues": [i for i in everything if i["origin"] != "own"]}
+               "other_issues": [i for i in everything if i["origin"] != "own"],
+               "screenshots": core.run_screenshots(run_id, run)}
         return json.dumps(run, ensure_ascii=False, indent=2).encode(), "application/json"
     if fmt in ("xml", "junit", "junit.xml"):
         return junit(run).encode(), "application/xml"
@@ -122,6 +123,17 @@ def _facts_block(summary: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _shots_block(shots: list[dict[str, str]]) -> str:
+    """The screenshots the steps took (screenshot steps and failures), each with its file path."""
+    e = html.escape
+    steps = [s for s in shots if s["source"] in ("step", "failure")]
+    if not steps:
+        return ""
+    rows = "".join(f"<tr><td>{e(s['name'])}{' (failure)' if s['source'] == 'failure' else ''}</td>"
+                   f"<td><code>{e(s['path'])}</code></td></tr>" for s in steps)
+    return f"\n<h2>Screenshots</h2><table><tr><th>Step</th><th>File</th></tr>{rows}</table>"
+
+
 def html_report(core: LeanQA, run: dict[str, Any]) -> str:
     e = html.escape
     summary = run.get("summary") or {}
@@ -167,7 +179,7 @@ def html_report(core: LeanQA, run: dict[str, Any]) -> str:
     info = "".join(note(n, "info") for n in notices if n.get("level") == "info")
     notes_block = (f"<h2>Needs your attention</h2>{attention}" if attention else "") + \
         (f"<h2>Notes</h2>{info}" if info else "")
-    facts_block = _facts_block(summary)
+    facts_block = _facts_block(summary) + _shots_block(core.run_screenshots(run["id"], run))
     verdict = coverage_verdict(summary, "get_coverage")
     scope = summary.get("scope")
     coverage_block = "".join([

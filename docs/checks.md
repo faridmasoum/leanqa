@@ -239,7 +239,9 @@ like an error message (`role=alert`, classes containing `error`, `invalid-feedba
 
 ### Keyboard (`keyboard_nav`)
 
-Presses Tab up to 40 times from the top of the page.
+Presses Tab up to 40 times from the top of the page. A page with fewer than two focusable elements has no Tab
+order to check: the coverage says so. When `checks` names `keyboard` next to given scenarios, one added scenario
+(“Requested checks (keyboard)”) runs it on the requested pages, since scenario steps never run it themselves.
 
 | Finding | Kind | Severity | False positives? |
 |---|---|---|---|
@@ -287,6 +289,25 @@ an address alone cannot:
 | A link does nothing when clicked, yet its address opens (a click handler that never navigates) | interaction | medium |
 | A page opens when its link is clicked, but the server answers 404 for its address: a reload, a bookmark or a shared link fails (no history-API fallback) | link | medium |
 
+### Content that goes blank during a click (`flicker`, opt-in)
+
+Asked for by name only (`checks: [scenarios, flicker]`). Around every scenario click, the innermost headings,
+status lines (`role=status`, `aria-live`) and progress bars that show text are sampled each frame until the click's
+requests settle.
+
+| Finding | Kind | Severity | False positives? |
+|---|---|---|---|
+| A heading or status line was blank for 100 ms or more, then showed text again (the same or the next) | interaction | low | Possible for an intended loading state; it is still what people see. |
+
+A click that leads to another page ends the check. What it cannot see (an image or a colour that changes) needs
+`ask_vision`.
+
+## Console errors (`console`)
+
+Console errors, uncaught exceptions and failed requests are watched on every page opened by every run (the table
+at the top). `console` can be named in `checks` to open the pages in scope and run nothing else; its coverage is
+each page opened.
+
 ## The app's API (`api`, on by default)
 
 Every same-origin XHR / fetch answer the pages receive is read; nothing extra is sent, except where noted.
@@ -310,6 +331,10 @@ When the app serves an OpenAPI / Swagger description (`/openapi.json`, `/swagger
 Every check records, per page, whether it ran or why it did not (a limit was reached, a permission was
 denied, the page was blank, a load timing cannot be measured after a client-side route change, ...).
 `get_coverage(run_id)` (MCP) lists it; the run report ends with `SCOPE COMPLETE` or `SCOPE INCOMPLETE`.
+A check named in `checks` that ran on no page at all is named first, with its reason (its own skips, a step that
+was never reached, page audits turned off with `auto_audit: false`): "keyboard did not run on any page (...)".
+An unknown name in `checks` is left out with the closest known one ("did you mean keyboard?") and the others run;
+only when no name is known does nothing start.
 
 ## Scenario results
 

@@ -337,6 +337,8 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
         "coverage": coverage_verdict(summary, f"get_coverage('{run_id}')"),
         "notices": [{"title": n["title"], "detail": n["detail"], "level": n.get("level", "attention")}
                     for n in summary.get("notices") or []],
+        "artifacts_dir": str(core.settings.artifacts_dir / run_id),
+        "screenshots": core.run_screenshots(run_id, run),
     }
 
 
@@ -385,7 +387,7 @@ def _run_facts(summary: dict[str, Any]) -> list[str]:
     elif summary.get("project_folder"):  # a folder without leanqa.yml, or a run bound to another checkout
         lines.append("Project file: none (no leanqa.yml was read: its audits, scope and sign-in did not apply)")
     build = summary.get("build") or {}
-    if build.get("label") and not build["label"].startswith("unknown"):
+    if build.get("label") and (not build["label"].startswith("unknown") or build.get("unconfirmed")):
         lines.append(f"Build: {build['label']}" + (" (same build as the previous run)" if build.get("same_as_previous")
                                                    else ""))
     for role, who in (summary.get("identities") or {}).items():
@@ -624,8 +626,24 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     elif status == "passed" and not layout:
         lines.append("No new issues." if compare is not None and compare["baseline"] else
                      ("No issues found." if not run["issues"] else "No new issues above the minimum severity."))
+    lines += _screenshot_lines(core, run_id, run) if summary else []
     lines += _no_model_lines(core, summary, run.get("project_id") or "")
     return "\n".join(lines)
+
+
+def _screenshot_lines(core: LeanQA, run_id: str, run: dict[str, Any], limit: int = 20) -> list[str]:
+    """The screenshots of the steps (screenshot steps and failures), name -> path, and where the rest are."""
+    shots = core.run_screenshots(run_id, run)
+    steps = [s for s in shots if s["source"] in ("step", "failure")]
+    if not steps:  # issue screenshots: get_issue gives each, get_run_summary lists them all
+        return []
+    lines = [f"SCREENSHOTS of steps (all {len(shots)} with paths: get_run_summary; folder "
+             f"{core.settings.artifacts_dir / run_id}):"]
+    lines += [f"- {s['name']}{' (failure)' if s['source'] == 'failure' else ''} → {s['path']}"
+              for s in steps[:limit]]
+    if len(steps) > limit:
+        lines.append(f"- and {len(steps) - limit} more: get_run_summary lists every one")
+    return lines
 
 
 def _user_action_lines(core: LeanQA, run_id: str) -> list[str]:
@@ -884,8 +902,9 @@ def _scope(paths: Any, checks: Any, selector: str, follow_links: bool) -> dict[s
         named = [scoping.NONE]  # an explicit checks=[]: the given scenarios only, no audits
     if not paths and not named and not selector:
         return None
-    return {"paths": paths, "checks": scoping.clean_checks(named), "selector": (selector or "").strip(),
-            "follow_links": bool(follow_links)}
+    known, unknown = scoping.split_checks(named)
+    return {"paths": paths, "checks": known, "selector": (selector or "").strip(),
+            "follow_links": bool(follow_links), **({"ignored": unknown} if unknown else {})}
 
 
 async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: Any = None, project_path: str = "",
@@ -905,8 +924,10 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
 
     try:
         scope = _scope(paths, checks, selector, follow_links)
-    except ScopeError as exc:
-        return f"{exc}. Each check: " + "; ".join(f"{k}: {v}" for k, v in CHECKS.items())
+    except ScopeError as exc:  # no known check at all: nothing to run
+        return (str(exc).split(" Known: ")[0] + " Nothing was started. Each check: "
+                + "; ".join(f"{k}: {v}" for k, v in CHECKS.items())
+                + ". Or \"scenarios\" (also \"none\") to run only the given scenarios.")
 
     base = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
     try:
@@ -921,6 +942,13 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
     # Given scenarios are the selection: a goal never adds pages or packs to them (it stays the run's description).
     planned, needs_flow = generator.scenarios_for_goal(goal) if not custom and not scope else ([], False)
     notes: list[str] = [f"Note: {bound}."] if bound else []
+    if scope and scope.get("ignored"):
+        from ..scenarios.scope import unknown_text
+
+        notes.append(f"Note: unknown check name {unknown_text(scope['ignored'])} left out; the other checks ran.")
+        from .. import serverlock
+
+        serverlock.log(core.settings.home, f"test_website: unknown checks left out: {scope['ignored']}")
     if custom and goal:  # said only when a goal came with them: without one there is nothing to misread
         rows = sum(len(s.expand_rows()) for s in custom)
         notes.append(f"PLAN: only your {rows} scenario{'s' if rows != 1 else ''} (the goal adds nothing to them).")
@@ -970,6 +998,7 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
     try:
         run = await core.start_run(project["id"], scenarios=custom + planned, options={
             "agent": True, "goal": goal, "auto_approve": approve_side_effects,
+            "bound_by": "folder" if project_path else "address",
             **({"given_only": True} if custom and not scope else {}),
             "settings": _with_unattended(settings, unattended), **({"scope": scope} if scope else {}),
             **({"changed_files": _as_list(changed_files), "only_changed": only_changed} if changed_files else {}),
@@ -2153,6 +2182,10 @@ def coverage_text(summary: dict[str, Any], only_gaps: bool = False) -> str:
     if not pages and not (summary.get("api") or {}):
         return "No coverage recorded for this run (it ran before coverage was recorded, or opened no page)."
     lines = []
+    never = coverage.get("never_ran") or {}
+    if never:  # first: a check asked for by name that ran on no page is the biggest gap
+        lines.append("Never ran (asked for, ran on no page):")
+        lines += [f"    {check}: {why}" for check, why in never.items()]
     for page in pages[:200]:
         skipped = page.get("skipped") or {}
         if only_gaps and not skipped:

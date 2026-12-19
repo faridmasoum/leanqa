@@ -1813,3 +1813,51 @@ EMPTY_PANEL = r"""
   return loading ? { loading: true } : null;
 }
 """
+
+
+# The flicker check (checks: [flicker]): headings and status lines that go blank while a click's requests are in
+# flight, then come back. FLICKER_START notes up to 40 of them with their text and samples each animation frame
+# (and every 16 ms as a fallback); FLICKER_STOP returns, per element, its text before and after and the longest
+# time it was blank (empty, hidden or out of the page). An element replaced by the app is followed by its path.
+FLICKER_START = r"""
+() => {
+  const q = window.__leanqa;
+  if (q.flicker) clearInterval(q.flicker.timer);
+  const sel = 'h1, h2, h3, [role=heading], header, [role=status], [aria-live], [role=progressbar]';
+  const text = (el) => (el && el.isConnected && q.shown(el)) ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  const cands = (q.deepAll(sel) || []).filter((el) => !el.closest('[data-leanqa-hud]'))
+    .map((el) => ({ el, t: text(el) })).filter((c) => c.t && c.t.length <= 300);
+  // The innermost ones: a <header> whose heading blanks while its menu stays is still caught by the heading.
+  const found = cands.filter((c) => !cands.some((o) => o !== c && c.el.contains(o.el))).slice(0, 40)
+    .map((c) => ({ el: c.el, path: q.path(c.el), before: c.t.slice(0, 160), blankFrom: 0, longest: 0 }));
+  const now = () => performance.now();
+  const sample = () => {
+    const t0 = now();
+    for (const f of found) {
+      if (!f.el.isConnected && f.path) { try { f.el = document.querySelector(f.path) || f.el; } catch (e) {} }
+      const blank = !text(f.el);
+      if (blank && !f.blankFrom) f.blankFrom = t0;
+      if (!blank && f.blankFrom) { f.longest = Math.max(f.longest, t0 - f.blankFrom); f.blankFrom = 0; }
+    }
+  };
+  const state = { found, timer: setInterval(sample, 16), on: true };
+  const frame = () => { if (!state.on) return; sample(); requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
+  q.flicker = state;
+  return found.length;
+}
+"""
+FLICKER_STOP = r"""
+() => {
+  const q = window.__leanqa;
+  const state = q.flicker;
+  if (!state) return [];
+  state.on = false;
+  clearInterval(state.timer);
+  q.flicker = null;
+  const text = (el) => (el && el.isConnected && q.shown(el)) ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  return state.found.map((f) => ({ path: f.path, before: f.before, after: text(f.el).slice(0, 160),
+    blank_ms: Math.round(f.blankFrom ? Math.max(f.longest, performance.now() - f.blankFrom) : f.longest),
+    still_blank: !!f.blankFrom }));
+}
+"""

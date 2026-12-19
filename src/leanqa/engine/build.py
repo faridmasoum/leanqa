@@ -5,7 +5,10 @@ tell. The build is read once, while the start page is open, from the first sourc
 
 1. ``app.version_url`` in the project file: a text or JSON answer (a version, a commit, a build number);
 2. ``app.version_command``: run in the project folder, its first line of output;
-3. git: the project folder's commit (short hash, date, and "dirty" when files are changed);
+3. git: the commit (short hash, date, and "dirty" when files are changed) of the folder that serves the address
+   (found from the process listening on a local port), else of the project folder when the run was bound to it
+   by folder; a run bound only by its address whose server cannot be traced shows no commit, never another
+   checkout's;
 4. always, as well: a hash of the start page's own scripts and stylesheets (their addresses carry the bundler's
    content hashes) and its ``<meta name="version">`` / ``generator``.
 
@@ -42,6 +45,61 @@ def _git(folder: str, *args: str) -> str:
     except (OSError, subprocess.SubprocessError):
         return ""
     return done.stdout.strip() if done.returncode == 0 else ""
+
+
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0", "[::1]")
+
+
+def _run(args: list[str]) -> str:
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def served_folder(url: str) -> str:
+    """The git checkout that serves a local address: the working folder of the process listening on its port,
+    up to its repository's top. "" when it cannot be told (a remote host, Docker, a server started outside any
+    checkout, no permission). Never raises."""
+    import os
+    import sys
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return ""
+    if host not in LOCAL_HOSTS:
+        return ""
+    pids = [p for p in _run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"]).split() if p.isdigit()]
+    for pid in dict.fromkeys(pids):
+        if int(pid) == os.getpid():
+            continue  # LeanQA itself
+        cwd = ""
+        if sys.platform.startswith("linux"):
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = ""
+        if not cwd:
+            for line in _run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"]).splitlines():
+                if line.startswith("n"):
+                    cwd = line[1:]
+        if cwd and cwd != "/" and Path(cwd).is_dir():
+            top = _git(cwd, "rev-parse", "--show-toplevel")
+            if top:
+                return str(Path(top).resolve())
+    return ""
+
+
+def _same_folder(a: str, b: str) -> bool:
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return a == b
 
 
 def git_build(folder: str) -> dict[str, Any]:
@@ -104,7 +162,27 @@ async def detect(ctx: RunContext, page: Page) -> dict[str, Any]:
         out = await _command(app.version_command, folder)
         if out:
             build.update(version=out, source="version_command")
-    git = await asyncio.to_thread(git_build, folder)
+    # Which checkout's commit: the one serving the address wins; a run bound only by its address (several
+    # checkouts take turns on a port) never borrows the project folder's commit.
+    served = await asyncio.to_thread(served_folder, ctx.base_url)
+    project_top = await asyncio.to_thread(_git, folder, "rev-parse", "--show-toplevel") if folder else ""
+    git_folder = folder
+    if served:
+        git_folder = served
+        if project_top and not _same_folder(served, project_top):
+            build["served_from"] = served
+            ctx.notice("served-elsewhere", "The address is served from another checkout than the project's folder",
+                       f"{ctx.base_url} is served from {served}, not from the project folder {folder}: the build "
+                       "shown is the served one. Pass project_path with that folder so its runs, history and "
+                       "settings are its own.")
+            ctx.log(f"build: {ctx.base_url} is served from {served}, not from the project folder {folder}",
+                    "warning")
+    elif (ctx.options or {}).get("bound_by") == "address" and folder:
+        git_folder = ""
+        build["unconfirmed"] = True
+        ctx.log(f"build: could not tell which folder serves {ctx.base_url} and the run was bound by its address "
+                f"only: the commit of {folder} is not shown")
+    git = await asyncio.to_thread(git_build, git_folder) if git_folder else {}
     if git:
         build.update({f"git_{k}": v for k, v in git.items()})
         build.setdefault("source", "git")
@@ -130,10 +208,15 @@ def label(build: dict[str, Any]) -> str:
         parts.append(str(build["version"]))
     if build.get("git_commit"):
         extra = ", ".join(filter(None, [build.get("git_date"), build.get("git_branch"),
-                                        "uncommitted changes" if build.get("git_dirty") else ""]))
+                                        "uncommitted changes" if build.get("git_dirty") else "",
+                                        f"served from {build['served_from']}" if build.get("served_from") else ""]))
         parts.append(f"commit {build['git_commit']}" + (f" ({extra})" if extra else ""))
     if build.get("assets"):
         parts.append(f"assets {build['assets']}")
+    if build.get("unconfirmed"):
+        why = ("commit not shown: which folder serves this address could not be confirmed, and the run named no "
+               "folder; pass project_path")
+        return " · ".join(parts) + f" ({why})" if parts else f"unknown ({why})"
     return " · ".join(parts) or "unknown (set app.version_url or app.version_command in leanqa.yml)"
 
 
@@ -147,4 +230,4 @@ def same_build(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return bool(a.get("assets")) and a.get("assets") == b.get("assets")
 
 
-__all__ = ["detect", "git_build", "label", "same_build"]
+__all__ = ["detect", "git_build", "label", "same_build", "served_folder"]

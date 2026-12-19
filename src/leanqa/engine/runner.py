@@ -547,10 +547,50 @@ def _coverage_summary(ctx: RunContext) -> dict[str, Any]:
                                "skipped": {"*": "the page was opened but no check ran on it (only visited)"}
                                if requested else {}}
     listed = list(pages.values())
+    console_asked = "console" in ((ctx.scope or {}).get("checks") or [])
     for page in listed:
+        if console_asked and not page.get("answered"):  # watched on every page opened (PageMonitor)
+            page["done"] = sorted({*page["done"], "console"})
+            page["skipped"].pop("*", None)
         page["skipped"] = {c: r for c, r in page["skipped"].items() if c not in page["done"]}
-    gaps = sum(len(p["skipped"]) for p in listed)
-    return {"count": len(listed), "pages": listed[:300], "gaps": gaps, "inert_links": ctx.inert_links[:50]}
+    never = _never_ran(ctx) if requested else {}
+    gaps = sum(len(p["skipped"]) for p in listed) + len(never)
+    return {"count": len(listed), "pages": listed[:300], "gaps": gaps, "inert_links": ctx.inert_links[:50],
+            **({"never_ran": never} if never else {})}
+
+
+# Steps that run a check of the same name (scope.STEP_CHECKS): a step never reached explains a check that never ran.
+STEP_CHECK_ACTIONS = {"keyboard_nav": "keyboard", "slow_network": "slow_network", "nav_resilience": "nav_resilience",
+                      "not_found": "not_found", "fuzz_forms": "forms"}
+# Checks that record on every page they run on (ctx.cover), so "no record anywhere" means they never ran.
+RECORDED_CHECKS = (*scoping.PAGE_AUDITS, "clicks", "forms", "keyboard", "flicker")
+
+
+def _never_ran(ctx: RunContext) -> dict[str, str]:
+    """Each check the run was asked for by name that ran on no page at all, and the likeliest reason: its own
+    skips, a step that was never reached, or nothing that would run it."""
+    asked = [c for c in (ctx.scope or {}).get("checks") or [] if c in RECORDED_CHECKS]
+    out: dict[str, str] = {}
+    for check in asked:
+        def base(label: str) -> str:
+            return label.split("@")[0].split(" (")[0]
+        done = any(base(label) == check and entry["status"] == "done"
+                   for checks in ctx.coverage.values() for label, entry in checks.items())
+        if done:
+            continue
+        skips = [entry["reason"] for checks in ctx.coverage.values() for label, entry in checks.items()
+                 if base(label) == check and entry["status"] != "done"]
+        if skips:
+            out[check] = skips[0]
+        elif ctx.not_reached_checks.get(check):
+            out[check] = f"its step was never reached ({ctx.not_reached_checks[check]})"
+        elif check in scoping.PAGE_AUDITS and not ctx.project_settings.get("auto_audit", True):
+            out[check] = ("page audits after each scenario step are off for this project (setting auto_audit: "
+                          "false), and no crawl ran them")
+        else:
+            out[check] = "no page or step of this run ran it"
+        ctx.log(f"coverage: {check} was asked for and ran on no page: {out[check]}", "warning")
+    return out
 
 
 class AppDidNotRender(RuntimeError):
@@ -1186,8 +1226,13 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             parts = urlsplit(ctx.base_url)
             await session.reset_state(f"{parts.scheme}://{parts.netloc}")
 
+    stopped_at = len(steps)
     steps += _not_reached(scenario, len(steps), "an earlier step failed" if status == "failed" else
                           "the scenario was cancelled" if status == "cancelled" else "the scenario stopped")
+    for number, step in enumerate(scenario.run_steps, start=1):
+        check = STEP_CHECK_ACTIONS.get(step.action)
+        if check and number > stopped_at:
+            ctx.not_reached_checks.setdefault(check, f"“{scenario.name}” stopped at step {stopped_at}")
     checks, unchecked = _checks_of(sequence, steps)
     if status == "passed" and unchecked:
         # It did what it said, but nothing confirmed the result of its last action: not a pass.
@@ -1294,47 +1339,80 @@ async def route_settled(page: Page, timeout_ms: int) -> bool:
     return True
 
 
-async def _wait_until(check, timeout_ms: int) -> bool:
+async def _wait_until(check, timeout_ms: int, stable_ms: int = 0) -> bool:
+    """Poll ``check`` until it is true (and, with ``stable_ms``, has stayed true that long without a break)."""
     deadline = time.monotonic() + timeout_ms / 1000
+    held_since: float | None = None
     while True:
         try:
-            if await check():
-                return True
+            ok = bool(await check())
         except Exception:
-            pass
-        if time.monotonic() >= deadline:
+            ok = False
+        now = time.monotonic()
+        if ok:
+            held_since = now if held_since is None else held_since
+            if (now - held_since) * 1000 >= stable_ms:
+                return True
+        else:
+            held_since = None  # a break: the hold starts again
+        if now >= deadline:
             return False
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.05 if held_since is not None else 0.15)
+
+
+async def _passed_while_busy(page: Page, ctx: RunContext, what: str, stable_ms: int) -> str:
+    """A negative check (a text gone, an element hidden) that passed while the page still had requests in
+    flight may have caught a moment of loading, not the next state: said in the step note and as a notice."""
+    if stable_ms:
+        return ""
+    from .netwatch import NetWatch
+
+    busy = NetWatch.of(page).busy()
+    if not busy:
+        return ""
+    warning = (f"passed while {busy} request{'s' if busy != 1 else ''} from the page {'were' if busy != 1 else 'was'} "
+               "in flight, so the app may have cleared it only while loading; add stable_ms (e.g. 500) to require "
+               "the state to hold")
+    ctx.log(f"{what}: {warning}", "warning")
+    ctx.notice("negative-while-busy", "A “gone” check passed while the page was still loading",
+               f"{what} {warning}. A screen that blanks its content during a request passes such a check before "
+               "the next screen is there.", url=page.url)
+    return f"; {warning}"
 
 
 async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], default_ms: int) -> str:
     """Poll until the text shows (or is gone), the address matches or the target is visible: for what becomes
     true later (a reply after a timeout, a cron job). Checks every second for a pause or cancel."""
     limit = int(value.get("timeout_ms") or default_ms)
+    stable = int(value.get("stable_ms") or 0)
     began = time.monotonic()
 
     # Text is looked for where a person reads it: in the page and in its open shadow roots (a chat widget), and
     # only where it is drawn (not hidden, not for screen readers only), like expect_text.
     if value.get("text"):
         wanted = str(value["text"])
-        what = f"the text “{wanted}” to show"
+        subject = f"the text “{wanted}”"
+        what = f"{subject} to show"
 
         async def check() -> bool:
             return await _text_state(page, wanted) == "shown"
     elif value.get("no_text"):
         wanted = str(value["no_text"])
-        what = f"the text “{wanted}” to go away"
+        subject = f"the text “{wanted}”"
+        what = f"{subject} to go away"
 
         async def check() -> bool:
             return await _text_state(page, wanted) != "shown"
     elif value.get("settled"):
-        what = "the app's route to settle (the address unchanged and the page quiet)"
+        subject = "the app's route"
+        what = f"{subject} to settle (the address unchanged and the page quiet)"
 
         async def check() -> bool:
             return await route_settled(page, 1000)
     elif value.get("url"):
         wanted = str(value["url"])
-        what = f"the address to contain “{wanted}”"
+        subject = "the address"
+        what = f"{subject} to contain “{wanted}”"
 
         async def check() -> bool:
             return _matches(page.url, wanted)
@@ -1342,7 +1420,8 @@ async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], d
         from ..scenarios.model import Target
 
         target = Target.parse(value["target"])
-        what = f"{target.describe()} to be visible"
+        subject = target.describe()
+        what = f"{subject} to be visible"
 
         async def check() -> bool:
             try:
@@ -1351,12 +1430,19 @@ async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], d
             except TargetNotFound:
                 return False
     deadline = began + limit / 1000
+    held = f" and stay so for {stable / 1000:g}s" if stable else ""
     while True:
-        slice_ms = max(0, min(1000, (deadline - time.monotonic()) * 1000))
-        if await _wait_until(check, int(slice_ms)):
-            return f"{what.split(' to ')[0]} after {time.monotonic() - began:.1f}s"
+        # A hold must not be cut by the slices (they exist for pause and cancel): with stable_ms one slice is
+        # long enough to hold it.
+        slice_ms = max(0, min(max(1000, stable + 500), (deadline - time.monotonic()) * 1000))
+        if await _wait_until(check, int(slice_ms), stable):
+            note = f"{subject} after {time.monotonic() - began:.1f}s" + (f" (held {stable / 1000:g}s)" if stable
+                                                                         else "")
+            if value.get("no_text"):
+                note += await _passed_while_busy(page, ctx, f"wait_until no_text “{value['no_text']}”", stable)
+            return note
         if time.monotonic() >= deadline:
-            message = (f"waited {limit / 1000:g}s for {what}, but it did not happen (wait_until timeout_ms "
+            message = (f"waited {limit / 1000:g}s for {what}{held}, but it did not happen (wait_until timeout_ms "
                        f"waits longer, up to 300000)")
             if value.get("text") and await _missed(page, str(value["text"])):
                 ctx.log(f"wait_until: “{str(value['text'])[:60]}” is visible to the browser but not to LeanQA's "
@@ -1598,6 +1684,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 raise StepFailed(str(exc)) from None
         case "click":
             watch = await _watch_click(page, locator, monitor)
+            flicker = await _flicker_start(page, ctx)
             await _blocked_says_by_what(page, locator, lambda: _unblocked(
                 page, ctx, lambda: human.click(page, locator, ctx, timeout=timeout)))  # type: ignore[arg-type]
             if await _click_did_nothing(page, ctx, monitor, watch):
@@ -1606,6 +1693,8 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                                                      "no change on the page)"]))
             else:
                 ctx.idle_click = ""
+            if flicker:
+                note = "; ".join(filter(None, [note, await _flicker_stop(page, ctx, watch, step)]))
         case "dblclick":
             await _blocked_says_by_what(page, locator, lambda: human.dblclick(
                 page, locator, ctx, timeout=timeout))  # type: ignore[arg-type]
@@ -1676,6 +1765,8 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
         case "screenshot":
             shot = await ctx.screenshot(page, str(value or "screenshot"))
             ctx.event({"type": "artifact", "kind": "screenshot", "path": shot, "name": str(value or "screenshot")})
+            if record is not None and shot:  # listed with its step in get_run_summary and the reports
+                record["screenshot"] = shot
         case "expect_text":
             text = str(value)
             async def has_text() -> bool:
@@ -1742,7 +1833,12 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                     shown = await _scoped_text(page, target, ctx)
                     return shown is not None and text.lower() not in shown.lower()
                 return await _text_state(page, text) != "shown"  # text nobody can see is not "on the page"
-            if not await _wait_until(gone, timeout):
+            stable = int(step.stable_ms or 0)
+            if await _wait_until(gone, max(timeout, stable + 500), stable):
+                note = (f"gone, and stayed gone for {stable / 1000:g}s" if stable else "")
+                note += await _passed_while_busy(page, ctx, f"expect_no_text “{text}”", stable)
+                note = note.removeprefix("; ")
+            else:
                 if target is not None and await _scoped_text(page, target, ctx) is None:
                     raise StepFailed(f"cannot tell that the text “{text}” is gone: {_no_region(target)}"
                                      + await _before(ctx, page))
@@ -1750,8 +1846,9 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 hint = "" if target is not None else (
                     ". It checks the whole page, earlier messages included: {text: ..., within: TARGET, last: 1} "
                     "checks only the newest")
+                held = f" (or it did not stay gone for {stable / 1000:g}s)" if stable else ""
                 raise StepFailed(f"the text “{text}” should not be {where}, but it is still there after waiting "
-                                 f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer){hint}"
+                                 f"{timeout / 1000:g}s{held} (settings={{\"step_timeout_ms\": ...}} waits longer){hint}"
                                  + await _scope_shows(page, target, ctx) + await _before(ctx, page))
         case "expect_url":
             expected = str(value)
@@ -1776,9 +1873,14 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                     return False
                 except TargetNotFound:
                     return True
-            if not await _wait_until(gone, timeout):
-                raise StepFailed(f"expected {target.describe()} to be hidden, but it is visible"  # type: ignore[union-attr]
+            stable = int(step.stable_ms or 0)
+            if not await _wait_until(gone, max(timeout, stable + 500), stable):
+                held = f" (or it did not stay hidden for {stable / 1000:g}s)" if stable else ""
+                raise StepFailed(f"expected {target.describe()} to be hidden, but it is visible{held}"  # type: ignore[union-attr]
                                  + await _before(ctx, page))
+            note = (f"hidden, and stayed hidden for {stable / 1000:g}s" if stable else "")
+            note += await _passed_while_busy(page, ctx, f"expect_hidden {target.describe()}", stable)  # type: ignore[union-attr]
+            note = note.removeprefix("; ")
         case "expect_value":
             actual = await locator.input_value(timeout=timeout)  # type: ignore[union-attr]
             if actual != str(value):
@@ -2173,6 +2275,54 @@ async def _watch_click(page: Page, locator: Any, monitor: PageMonitor) -> dict[s
     except Exception:
         pass
     return watch
+
+
+FLICKER_MIN_MS = 100  # blank for less than this is a repaint, not something a person sees
+
+
+async def _flicker_start(page: Page, ctx: RunContext) -> bool:
+    """Start the flicker check before a scenario click. Opt-in: only when checks names flicker."""
+    if "flicker" not in ((ctx.scope or {}).get("checks") or []):
+        return False
+    try:
+        return bool(await page.evaluate(js.FLICKER_START))
+    except Exception as exc:
+        ctx.log(f"flicker: could not start watching ({str(exc).splitlines()[0][:120]})", "warning")
+        return False
+
+
+async def _flicker_stop(page: Page, ctx: RunContext, watch: dict[str, Any], step: Step) -> str:
+    """After the click's requests settle: each heading or status line that was blank for a while and then had
+    text again is an issue (once per page and element). A navigation ends the check: a new page is no flicker."""
+    try:
+        await watch["net"].settle(watch["net_mark"], grace_ms=150, timeout_ms=4000)
+        await page.wait_for_timeout(150)
+        if page.url != watch["url"]:
+            await page.evaluate(js.FLICKER_STOP)
+            return ""
+        seen = await page.evaluate(js.FLICKER_STOP)
+    except Exception:
+        return ""  # the document went away: a navigation
+    ctx.cover(page.url, "flicker")
+    hits = [f for f in seen or [] if f["blank_ms"] >= FLICKER_MIN_MS and not f["still_blank"] and f["after"]]
+    for hit in hits:
+        same = hit["after"] == hit["before"]
+        await ctx.add_issue(
+            "interaction", "low", "Content disappears during a transition",
+            f"After “{step.label()}”, the text “{hit['before'][:80]}” went blank for {hit['blank_ms']} ms while the "
+            "page's requests were in flight, then "
+            + ("came back unchanged" if same else f"showed “{hit['after'][:80]}”")
+            + ". People see the area empty for a moment, and a check that the old text is gone passes during that "
+            "moment (use stable_ms). Keep the old content (or a placeholder of the same size) until the new one "
+            "arrives.", page=page, elements=[hit["path"]] if hit["path"] else None,
+            details={"check": "flicker", "before": hit["before"], "after": hit["after"], "blank_ms": hit["blank_ms"],
+                     "step": step.label(), "element": hit["path"]},
+            fingerprint=f"flicker|{url_key(page.url)}|{hit['path']}")
+    if hits:
+        ctx.log(f"flicker: {len(hits)} element(s) went blank after “{step.label()}”: "
+                + ", ".join(f"{h['path']} {h['blank_ms']}ms" for h in hits[:5]))
+        return f"{len(hits)} element{'s' if len(hits) != 1 else ''} went blank during this click (flicker check)"
+    return ""
 
 
 async def _click_did_nothing(page: Page, ctx: RunContext, monitor: PageMonitor, watch: dict[str, Any]) -> bool:

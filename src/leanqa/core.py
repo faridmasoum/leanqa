@@ -429,8 +429,11 @@ class LeanQA:
         if project is None and base:
             by_url = self.find_project_by_url(base)
             if by_url is not None and folder and by_url["path"] and by_url["path"] != folder:
-                note = (f"{base} was registered for {by_url['name']} ({by_url['path']}), another folder; "
-                        f"{Path(folder).name} is a new project, so its runs report its own build")
+                # Said so the agent does not read it as a mismatch: matching is by folder, and checkouts that
+                # take turns on one port are normal.
+                note = (f"{Path(folder).name} is a new project, matched by its folder ({folder}); {base} was "
+                        f"registered for {by_url['name']} ({by_url['path']}) before, which is normal when checkouts "
+                        "share a port. Each folder keeps its own project, history and build")
                 serverlock.log(self.settings.home, f"bind_project: {note}")
                 by_url = None
             if by_url is not None and folder and not by_url["path"]:
@@ -611,6 +614,33 @@ class LeanQA:
         run["paused"] = dict(ctx.paused) if ctx is not None and ctx.paused else None
         return run
 
+    def run_screenshots(self, run_id: str, run: dict[str, Any] | None = None) -> list[dict[str, str]]:
+        """Every image the run saved, each with what it shows and its full path: the step that took it (a
+        screenshot step, or a failure), else the issue it belongs to, else its file name. Steps first, in order."""
+        folder = self.settings.artifacts_dir / run_id
+        if not folder.is_dir():
+            return []
+        run = run or self.run_detail(run_id)
+        named: dict[str, tuple[str, str]] = {}  # file name -> (name, source)
+        for result in run.get("results") or []:
+            for step in result.get("steps") or []:
+                shot = isinstance(step, dict) and step.get("screenshot")
+                if shot:
+                    kind = "step" if step.get("status") != "failed" else "failure"
+                    named.setdefault(Path(shot).name, (f"{result['name']}, step {step.get('index')}: "
+                                                       f"{step.get('label', '')}"[:160], kind))
+        for issue in run.get("issues") or []:
+            if issue.get("screenshot"):
+                named.setdefault(Path(issue["screenshot"]).name, (issue["title"][:160], "issue"))
+        out, rest = [], []
+        for file in sorted(folder.iterdir(), key=lambda f: f.stat().st_mtime):
+            if file.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                continue
+            name, source = named.get(file.name, (file.stem, "file"))
+            (out if source in ("step", "failure") else rest).append({"name": name, "path": str(file),
+                                                                     "source": source})
+        return out + rest
+
     def run_issues(self, run_id: str, min_severity: str = "", role: str = "", origin: str = "") -> dict[str, Any]:
         """A run's issues in a stable, machine-readable shape (GET /api/runs/{id}/issues): ``id`` is the reference
         the reports show (#...), stable across runs; ``selector`` the first affected element; ``role`` the role the
@@ -711,17 +741,28 @@ class LeanQA:
         if scope:
             from .scenarios import scope as scoping
 
-            scope = {"paths": scoping.clean_paths(scope.get("paths")),
-                     "checks": scoping.clean_checks(scope.get("checks")),
+            known, unknown = scoping.split_checks(scope.get("checks"))  # raises when no name is known
+            ignored = list(dict.fromkeys([*(scope.get("ignored") or []), *unknown]))
+            scope = {"paths": scoping.clean_paths(scope.get("paths")), "checks": known,
                      "selector": str(scope.get("selector") or "").strip(),
                      "follow_links": bool(scope.get("follow_links")),
-                     **({"start": str(scope["start"])} if scope.get("start") else {})}
+                     **({"start": str(scope["start"])} if scope.get("start") else {}),
+                     **({"ignored": ignored} if ignored else {})}
+            if unknown:
+                serverlock.log(self.settings.home, f"run of {project_id}: unknown checks left out: {unknown}")
             options["scope"] = scope
             if not scenarios and not scenario_ids and not scoping.scenarios_only(scope["checks"]):
                 # saved or given scenarios run as they are, kept inside the scope; checks "none" runs the saved ones
                 scenarios = scoping.scenarios_for_scope(scope["paths"], scope["checks"],
                                                         follow_links=scope["follow_links"],
                                                         selector=scope["selector"], start=scope.get("start", ""))
+            elif scenarios and not scoping.scenarios_only(scope["checks"]):
+                beside = scoping.checks_beside_scenarios(scope["paths"], scope["checks"],
+                                                         start=scope.get("start", ""))
+                if beside:
+                    serverlock.log(self.settings.home, f"run of {project_id}: added “{beside[0].name}” beside "
+                                   "the given scenarios (those checks only run as their own step)")
+                    scenarios = [*scenarios, *beside]
         if scenarios:
             items = [("", "agent" if (options or {}).get("agent") else "adhoc", s) for s in scenarios]
         else:
@@ -738,6 +779,11 @@ class LeanQA:
         items = [(sid, source, row) for sid, source, s in items for row in s.expand_rows()]  # each: one per row
         items = expand_for_roles(items, spec)
         options["scenarios"] = [s.name for _, _, s in items]
+        if scope:  # the SCOPE line names the caller's own scenarios next to the checks
+            own = sum("scope" not in s.tags for _, _, s in items)
+            options["scope"]["scenarios"] = own
+            serverlock.log(self.settings.home, f"run of {project_id}: scope with {own} own scenario row(s), checks "
+                           f"{', '.join(options['scope']['checks'])}")
         # What LeanQA added (goal packs, a scope's crawl, changed pages) is counted apart from the caller's own.
         added = [s.name for _, _, s in items if ADDED_TAGS & set(s.tags)]
         if added and len(added) < len(items):

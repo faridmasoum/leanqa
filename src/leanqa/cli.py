@@ -114,6 +114,24 @@ def run(
     raise typer.Exit(exit_code)
 
 
+def _project_at(core: Any, target: str) -> dict[str, Any] | None:
+    """The project last tested at this address: first at the exact URL (as an earlier `leanqa run <url>` stored
+    it), then at its origin (as test_website and connect store it), so a URL with a path finds the project too."""
+    from urllib.parse import urlsplit
+
+    from . import serverlock
+
+    known = core.find_project_by_url(target)
+    if known is None:
+        parts = urlsplit(target)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if origin != target.rstrip("/"):
+            known = core.find_project_by_url(origin)
+            if known is not None:
+                serverlock.log(core.settings.home, f"cli: {target} bound to project {known['id']} by its origin")
+    return known
+
+
 def _cli_scope(paths: list[str] | None, checks: list[str] | None, selector: str,
                follow_links: bool) -> dict[str, Any] | None:
     """The part of the project to test, as test_website takes it; None for the whole project."""
@@ -181,7 +199,7 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
         if project_id:
             known = core.project(project_id)
         else:
-            known = core.find_project_by_url(target) if is_url else (
+            known = _project_at(core, target) if is_url else (
                 core.find_project_by_path(target) if Path(target).is_dir() else None)
         project = known or await core.create_project(
             path="" if is_url else target, base_url=target if is_url else (url or ""), with_outline=False)
@@ -237,6 +255,7 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
     try:
         started = await core.start_run(project["id"], scenarios=scenarios, options={
             "ai_mode": ai, "auto_approve": yes, "settings": settings_override, "changed_files": changed or [],
+            "bound_by": "address" if is_url else "folder",
             "only_changed": only_changed, **({"scope": scope} if scope else {})}, secrets=secrets or None)
         finished = await core.wait_run(started["id"])
         await asyncio.sleep(0.1)
@@ -374,7 +393,7 @@ async def _load(target: str, project_id: str | None, spec: dict[str, Any], profi
         if project_id:
             project = core.project(project_id)
         else:
-            known = core.find_project_by_url(target) if is_url else core.find_project_by_path(target)
+            known = _project_at(core, target) if is_url else core.find_project_by_path(target)
             project = known or await core.create_project(path="" if is_url else target,
                                                          base_url=target if is_url else "", with_outline=False)
         started = await core.start_load_test(project["id"], {k: v for k, v in spec.items() if v},

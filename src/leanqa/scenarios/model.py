@@ -80,6 +80,10 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
 
 MAX_WAIT_MS = 120_000  # wait: a fixed pause
 MAX_WAIT_UNTIL_MS = 300_000  # wait_until and request retry_until: polling for something that becomes true later
+MAX_STABLE_MS = 10_000  # stable_ms: how long a waited-for state must hold
+# Steps that take stable_ms: the state must hold that long, not only be true once (a text the app clears for a
+# moment while it loads the next screen is not "gone").
+STABLE_STEPS = ("wait_until", "expect_no_text", "expect_hidden")
 MAX_COMMAND_MS = 600_000
 WAIT_UNTIL_KEYS = ("text", "no_text", "url", "target", "settled")
 COMMAND_KEYS = {"run", "expect_exit", "timeout_ms", "save", "cwd"}
@@ -95,6 +99,29 @@ def did_you_mean(word: str, choices: Any) -> str:
     """' (did you mean css?)' when a close match exists, else ''."""
     close = difflib.get_close_matches(str(word).lower(), [str(c) for c in choices], n=1, cutoff=0.6)
     return f" (did you mean {close[0]}?)" if close else ""
+
+
+# Step names people write that LeanQA has under another form: checked before the closest-spelling guess, which
+# would pick a step that does something else (wait_for_url -> wait_for, which waits for an element).
+STEP_HINTS = (
+    (re.compile(r"^(assert|check|verify|expect)_?(url|path|location|address)"), "to check the address use expect_url: /part"),
+    (re.compile(r"(url|navigation|navigate|location|address|path)"),
+     "to wait for an address use wait_until: {url: /part}; to check it, expect_url: /part"),
+    (re.compile(r"^wait_?(for_?)?(text|message|reply)"), "to wait for a text use wait_until: {text: ...}"),
+    (re.compile(r"^wait_?(for_?)?(no_?text|text_?gone|hidden|gone|disappear)"),
+     "to wait for a text to go use wait_until: {no_text: ...}; for an element, expect_hidden: TARGET"),
+    (re.compile(r"^wait_?for_?(selector|element|locator|visible)"), "to wait for an element use wait_for: TARGET"),
+    (re.compile(r"^(wait_?for_?)?(network_?idle|load_?state|idle)"), "to wait until the page is quiet use wait_until: {settled: true}"),
+)
+
+
+def step_hint(action: str) -> str:
+    """' (use wait_until: {url: ...})' for a step name LeanQA has under another form, else ''."""
+    name = action.strip().lower()
+    for pattern, use in STEP_HINTS:
+        if pattern.search(name):
+            return f" ({use}; see get_scenario_format)"
+    return ""
 
 
 class ScenarioError(ValueError):
@@ -192,6 +219,7 @@ class Step(BaseModel):
     target: Target | None = None
     value: Any = None
     note: str | None = None
+    stable_ms: int | None = None  # expect_no_text / expect_hidden: the state must hold this long (wait_until: value)
 
     @classmethod
     def parse(cls, raw: Any) -> Step:
@@ -208,8 +236,15 @@ class Step(BaseModel):
             action, body = next(iter(raw.items()))
         else:
             raise ValueError(f"step has more than one action: {list(raw)}")
+        stable = None
+        if action in ("expect_no_text", "expect_hidden") and isinstance(body, dict) and "stable_ms" in body:
+            body = dict(body)
+            stable = _millis(action, body.pop("stable_ms"), MAX_STABLE_MS, "stable_ms ")
+            if action == "expect_no_text" and set(body) == {"text"}:
+                body = body["text"]
         if action not in ACTIONS:
-            hint = did_you_mean(action, ACTIONS) or did_you_mean(str(action).replace("assert", "expect"), ACTIONS)
+            hint = step_hint(str(action)) or did_you_mean(action, ACTIONS) \
+                or did_you_mean(str(action).replace("assert", "expect"), ACTIONS)
             if not hint and str(action).startswith("assert"):
                 hint = " (the checks are the expect_* steps and wait_for; see get_scenario_format)"
             raise ValueError(f"unknown action {action!r}{hint}")
@@ -233,7 +268,7 @@ class Step(BaseModel):
         if target is not None and target.last is not None and action not in SCOPED_TEXT:
             raise ValueError(f"{action}: last is only for the within of expect_text and expect_no_text; to pick one "
                              "of several matches use nth (0 is the first)")
-        return cls(action=action, target=target, value=value, note=note)
+        return cls(action=action, target=target, value=value, note=note, stable_ms=stable or None)
 
     def to_raw(self) -> dict[str, Any]:
         takes_target, takes_value = ACTIONS[self.action]
@@ -246,6 +281,11 @@ class Step(BaseModel):
             body = {"text": self.value, "within": target}
         else:
             body = self.value
+        if self.stable_ms:
+            if self.action == "expect_hidden":
+                body = {"target": body, "stable_ms": self.stable_ms}
+            else:
+                body = {**(body if isinstance(body, dict) else {"text": body}), "stable_ms": self.stable_ms}
         raw = {self.action: body}
         if self.note:
             raw["note"] = self.note
@@ -353,10 +393,10 @@ def _check_value(action: str, value: Any) -> Any:
             value = {"text": value}
         if not isinstance(value, dict):
             raise ValueError("wait_until takes {text: ..., timeout_ms: ...} (or no_text, url, target, settled)")
-        unknown = set(value) - {*WAIT_UNTIL_KEYS, "timeout_ms", "every_ms"}
+        unknown = set(value) - {*WAIT_UNTIL_KEYS, "timeout_ms", "every_ms", "stable_ms"}
         if unknown:
             raise ValueError(f"wait_until does not know {', '.join(sorted(unknown))}; it takes one of "
-                             f"{', '.join(WAIT_UNTIL_KEYS)}, plus timeout_ms")
+                             f"{', '.join(WAIT_UNTIL_KEYS)}, plus timeout_ms and stable_ms")
         named = [k for k in WAIT_UNTIL_KEYS if value.get(k) not in (None, "")]
         if len(named) != 1:
             raise ValueError("wait_until needs exactly one of text, no_text, url, target, settled")
@@ -371,6 +411,8 @@ def _check_value(action: str, value: Any) -> Any:
             value[named[0]] = str(value[named[0]])
         if "timeout_ms" in value:
             value["timeout_ms"] = _millis("wait_until", value["timeout_ms"], MAX_WAIT_UNTIL_MS, "timeout_ms ")
+        if "stable_ms" in value:
+            value["stable_ms"] = _millis("wait_until", value["stable_ms"], MAX_STABLE_MS, "stable_ms ")
         return value
     if action == "command":
         if isinstance(value, str):
