@@ -22,6 +22,17 @@ from ..netwatch import NetWatch
 # A post to a sign-in or sign-out address starts or ends a session: listed with the writes, not a data change.
 SIGNIN_WRITE = re.compile(r"(^|/)(wp-login|log[-_]?in|log[-_]?out|sign[-_]?in|sign[-_]?out|signon|session|"
                           r"sanctum/csrf-cookie|otp|two[-_]?factor|2fa|mfa)(/|$|\.)", re.I)
+# A "session" inside a versioned API namespace (/wp-json/chat/v1/session: a visitor starting a chat) is the app's
+# own resource, not the account's sign-in.
+APP_SESSION = re.compile(r"(/wp-json/|[?&]rest_route=|/v\d+/).*(^|/)session(/|$)", re.I)
+
+
+def signin_write(path: str) -> bool:
+    """Does a write to this path start or end the account's session?"""
+    match = SIGNIN_WRITE.search(path)
+    if not match:
+        return False
+    return not (match.group(2).lower() == "session" and APP_SESSION.search(path))
 
 NOISE = ("favicon.ico",)
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -104,6 +115,14 @@ class PageMonitor:
             finding.details["third_party"] = True
             finding.details["source_root"] = root
             finding.rule = f"third-party:{finding.kind}:{root}"
+            inferred = self.ctx.inferred_scope
+            if inferred and plugin_folder(source):
+                # No scope.scripts: the plugin under test is known from its code, and this script is not in it.
+                finding.details["scope_inferred"] = inferred
+                finding.description += (f"\n\nscope.scripts is empty, so LeanQA took the plugin under test from its "
+                                        f"code ({inferred}); this script is outside it. Set scope.scripts in "
+                                        "leanqa.yml to decide yourself.")
+                self.ctx.log(f"third party by the inferred scope {inferred}: {root}")
         if self.ctx.action:
             finding.details.setdefault("after_action", self.ctx.action)
             if not finding.description.endswith(self.ctx.action):
@@ -121,8 +140,10 @@ class PageMonitor:
             entry = {"method": request.method, "url": request.url[:300], "path": urlsplit(request.url).path,
                      "status": None, "scenario": self.ctx.scenario, "role": self.ctx.role or "",
                      "action": self.ctx.action or self.ctx.current_step or "",
-                     "signin": bool(self.ctx.signing_in or SIGNIN_WRITE.search(urlsplit(request.url).path)),
+                     "signin": bool(self.ctx.signing_in or signin_write(urlsplit(request.url).path)),
                      "at": round(time.time(), 3)}
+            # Sent by a signed-out visitor (a chat started, a cart filled): public, nobody's account was used.
+            entry["public"] = not entry["signin"] and not self.ctx.signed_in and not self.ctx.role
             self.ctx.writes.append(entry)
             self._writes[request] = entry
 

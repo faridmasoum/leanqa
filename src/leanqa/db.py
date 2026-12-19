@@ -32,7 +32,7 @@ CREATE INDEX IF NOT EXISTS ix_runs_project ON runs(project_id);
 CREATE TABLE IF NOT EXISTS results (
     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, scenario_id TEXT DEFAULT '', name TEXT NOT NULL,
     source TEXT DEFAULT '', status TEXT NOT NULL, duration_ms INTEGER DEFAULT 0,
-    steps TEXT DEFAULT '[]', error TEXT DEFAULT ''
+    steps TEXT DEFAULT '[]', error TEXT DEFAULT '', host TEXT DEFAULT '', checks TEXT DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS ix_results_run ON results(run_id);
 CREATE TABLE IF NOT EXISTS issues (
@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS ai_usage (
 );
 """
 
-JSON_COLUMNS = {"settings", "analysis", "options", "summary", "steps", "details", "payload", "plan", "build"}
+JSON_COLUMNS = {"settings", "analysis", "options", "summary", "steps", "details", "payload", "plan", "build",
+                "checks"}
 BOOL_COLUMNS = {"enabled", "remember", "cached"}
 # Columns added after the first release: databases created earlier get them on open (there are no migrations).
 ADDED_COLUMNS = {
@@ -94,6 +95,8 @@ ADDED_COLUMNS = {
     "issues": {"rule": "TEXT DEFAULT ''", "stable": "TEXT DEFAULT ''", "ref": "TEXT DEFAULT ''"},
     "runs": {"owner": "TEXT DEFAULT ''", "reason": "TEXT DEFAULT ''", "plan": "TEXT DEFAULT '[]'",
              "build": "TEXT DEFAULT '{}'"},
+    # the host the scenario's last page was on; the checks that ran and passed
+    "results": {"host": "TEXT DEFAULT ''", "checks": "TEXT DEFAULT '[]'"},
 }
 
 

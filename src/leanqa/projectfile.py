@@ -8,6 +8,7 @@ environment variables that hold their values. The same structure can be passed t
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,6 +16,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .load.model import LoadSection
+
+log = logging.getLogger("leanqa.projectfile")
 
 FILE_NAMES = ("leanqa.yml", "leanqa.yaml", ".leanqa.yml", ".leanqa.yaml")
 SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -75,6 +78,10 @@ class RoleSpec(_Strict):
     extra_env: str = ""  # another code the sign-in screen asks for (an invitation code)
     login_url: str = ""  # where to sign in (default: the start page, which usually sends there)
     check_url: str = ""  # a page only this role can open: proves the sign-in worked
+    # A Playwright storage-state file (cookies of a signed-in browser, relative to the project): used instead of the
+    # sign-in form when check_url opens with it, e.g. when the login page has a captcha. It holds a session: keep it
+    # out of version control.
+    storage_state: str = ""
     identity_url: str = ""  # answers with the signed-in user (e.g. /api/user): must name this role's account
     identity: str = ""  # text that proves who is signed in (default: the identifier's value)
 
@@ -188,7 +195,18 @@ class ProjectFile(_Strict):
     scope: ScopeSpec = Field(default_factory=ScopeSpec)
     commands: CommandsSpec = Field(default_factory=CommandsSpec)
     load: LoadSection = Field(default_factory=LoadSection)
+    # Other addresses of the same app (a public tunnel next to localhost): the pages a run opened signed out are
+    # opened there too, and buttons or links shown on one host only are reported (a license tied to one host).
+    also_hosts: list[str] = Field(default_factory=list)
     source: str = ""  # where it came from (file path, "settings", or both); filled by load/resolve
+
+    @field_validator("also_hosts")
+    @classmethod
+    def _full_urls(cls, value: list[str]) -> list[str]:
+        for url in value:
+            if not str(url).startswith(("http://", "https://")):
+                raise ValueError(f"{url!r} needs http:// or https://")
+        return [str(url).rstrip("/") for url in value]
 
     # --- what was decided in advance -------------------------------------------------------------------------
     def decided(self, kind: str, base_url: str = "") -> bool | None:
@@ -217,12 +235,21 @@ class ProjectFile(_Strict):
         return open_
 
 
+LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
+
+
 def host_allowed(host: str, patterns: list[str]) -> bool:
+    """Is ``host`` one of ``patterns`` (``*.example.com`` for subdomains)? The names of this machine (localhost,
+    127.0.0.1, ::1) are one host: a file that allows localhost allows a run on 127.0.0.1."""
     host = (host or "").lower().strip(".")
     for raw in patterns:
         pattern = str(raw).lower().strip()
         if not pattern:
             continue
+        if host in LOOPBACK and pattern in LOOPBACK:
+            if host != pattern:
+                log.info("forms.hosts: %s allowed as the same machine as %s", host, pattern)
+            return True
         if pattern.startswith("*."):
             if host == pattern[2:] or host.endswith(pattern[1:]):
                 return True
@@ -329,11 +356,19 @@ def read_file(path: Path) -> dict[str, Any]:
     return data
 
 
+# Audits written either as true/false or as a mapping: `true` in settings must not drop the file's mapping.
+SWITCHED = {"links", "api_access"}
+
+
 def _merge(base: dict[str, Any], top: dict[str, Any]) -> dict[str, Any]:
     out = dict(base)
     for key, value in top.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict) and key not in ("env", "params", "values"):
             out[key] = _merge(out[key], value)
+        elif key in SWITCHED and isinstance(value, bool) and isinstance(out.get(key), dict):
+            # audits.api_access: true in a run's settings keeps the file's public list, owner and methods
+            log.info("settings %s: %s kept the project file's %s mapping", key, value, key)
+            out[key] = {**out[key], "enabled": value}
         else:
             out[key] = value
     return out

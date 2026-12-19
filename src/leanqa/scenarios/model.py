@@ -81,7 +81,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
 MAX_WAIT_MS = 120_000  # wait: a fixed pause
 MAX_WAIT_UNTIL_MS = 300_000  # wait_until and request retry_until: polling for something that becomes true later
 MAX_COMMAND_MS = 600_000
-WAIT_UNTIL_KEYS = ("text", "no_text", "url", "target")
+WAIT_UNTIL_KEYS = ("text", "no_text", "url", "target", "settled")
 COMMAND_KEYS = {"run", "expect_exit", "timeout_ms", "save", "cwd"}
 RETRY_KEYS = {"status", "json", "timeout_ms", "every_ms", "resend"}
 
@@ -352,17 +352,21 @@ def _check_value(action: str, value: Any) -> Any:
         if isinstance(value, str):
             value = {"text": value}
         if not isinstance(value, dict):
-            raise ValueError("wait_until takes {text: ..., timeout_ms: ...} (or no_text, url, target)")
+            raise ValueError("wait_until takes {text: ..., timeout_ms: ...} (or no_text, url, target, settled)")
         unknown = set(value) - {*WAIT_UNTIL_KEYS, "timeout_ms", "every_ms"}
         if unknown:
             raise ValueError(f"wait_until does not know {', '.join(sorted(unknown))}; it takes one of "
                              f"{', '.join(WAIT_UNTIL_KEYS)}, plus timeout_ms")
         named = [k for k in WAIT_UNTIL_KEYS if value.get(k) not in (None, "")]
         if len(named) != 1:
-            raise ValueError("wait_until needs exactly one of text, no_text, url, target")
+            raise ValueError("wait_until needs exactly one of text, no_text, url, target, settled")
         value = dict(value)
         if named[0] == "target":
             value["target"] = Target.parse(value["target"]).model_dump(exclude_none=True, exclude_defaults=True)
+        elif named[0] == "settled":
+            if value["settled"] is not True:
+                raise ValueError("wait_until settled takes true: {settled: true} waits until the app's router stops "
+                                 "changing the address and the page is quiet")
         else:
             value[named[0]] = str(value[named[0]])
         if "timeout_ms" in value:

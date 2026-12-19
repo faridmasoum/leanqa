@@ -77,6 +77,7 @@ name: Click heals
 steps:
   - goto: /order
   - click: {role: button, name: "Edit order"}
+  - expect_url: /order
 """)
     results = by_name(detail)
     for name in ("Wait for", "Visible"):

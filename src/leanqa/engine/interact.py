@@ -606,12 +606,19 @@ async def _dialog_a11y(page: Page, ctx: RunContext, overlay: dict[str, Any], inf
         return
     site = urlsplit(base).netloc
     quote = overlays._quote(overlay, 80)
+    layout = await _navigation_drawer(page, overlay.get("selector") or "")
     if not info.get("role"):
+        if layout:
+            ctx.log(f"the overlay «{quote[:40]}» is the site's navigation drawer: reported as shared layout")
         await ctx.add_issue(
-            "a11y", "low", "A dialog is not marked as a dialog",
-            f"«{quote}» on {_path(base)} covers the page but has no role=dialog or aria-modal, so screen readers "
-            "do not announce it and let users wander behind it.",
-            page=page, highlight=overlay.get("selector") or None, fingerprint=f"a11y|dialog-role|{site}|{fp}",
+            "a11y", "low", "A dialog is not marked as a dialog" + (" (shared navigation drawer)" if layout else ""),
+            (f"The site's navigation opened as a drawer over {_path(base)} (a layout every page shares, not this "
+             "page's content)" if layout else f"«{quote}» on {_path(base)}")
+            + " covers the page but has no role=dialog or aria-modal, so screen readers do not announce it and let "
+            "users wander behind it.",
+            page=page, highlight=overlay.get("selector") or None,
+            details={"layout": "navigation"} if layout else None,
+            fingerprint=f"a11y|dialog-role|{site}|" + ("layout|navigation" if layout else fp),
         )
     elif not info.get("name"):
         await ctx.add_issue(
@@ -899,6 +906,28 @@ async def _dismiss(dialog: Dialog) -> None:
         await dialog.dismiss()
     except Exception:
         pass
+
+
+async def _navigation_drawer(page: Page, selector: str) -> bool:
+    """Is the overlay the site's navigation (a sidebar opened as a drawer): a nav, or mostly links inside one?"""
+    if not selector:
+        return False
+    try:
+        return bool(await page.evaluate("""(sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return false;
+          if (el.matches('nav, [role=navigation]') || el.closest('nav, [role=navigation]')) return true;
+          const nav = el.querySelector('nav, [role=navigation]');
+          const all = (el.innerText || '').trim().length;
+          if (nav && (nav.innerText || '').length >= all * 0.6) return true;
+          // a list of the site's links, or a box named as a sidebar, drawer or menu
+          const links = [...el.querySelectorAll('a[href]')];
+          const linked = links.reduce((n, a) => n + (a.innerText || '').trim().length, 0);
+          const named = /sidebar|drawer|side-?nav|off-?canvas|main-?menu/i.test((el.className || '') + ' ' + el.id);
+          return links.length >= 4 && (linked >= all * 0.6 || named) && !el.querySelector('input, textarea, select');
+        }""", selector))
+    except Exception:
+        return False
 
 
 def within(ctx: RunContext, url: str) -> bool:

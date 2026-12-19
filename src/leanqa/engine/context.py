@@ -152,6 +152,7 @@ class RunContext:
     # the address was opened): a failed check says it, so a dialog LeanQA closed is never mistaken for an app bug.
     page_actions: list[str] = field(default_factory=list)
     last_goto: str = ""  # the address the scenario's last goto asked for (a failure says if the app moved)
+    moved: dict[str, str] = field(default_factory=dict)  # path the app moved a goto to -> the path the goto asked for
     private_paths: set[str] = field(default_factory=set)  # paths that sent a signed-out visitor to the sign-in page
     data_names: set[str] = field(default_factory=set)  # names of people and records seen in the app's API answers
     idle_click: str = ""  # the last click step that changed nothing (no request, navigation or page change)
@@ -226,7 +227,12 @@ class RunContext:
         from ..projectfile import path_matches
 
         path = urlsplit(url).path or "/"
-        return any(path_matches(pattern.split("?")[0], path) for pattern in paths)
+        if any(path_matches(pattern.split("?")[0], path) for pattern in paths):
+            return True
+        # The app moved an address in scope to this one (an SPA router: /orders -> /main?tab=list): it is the page
+        # that was asked for.
+        source = self.moved.get(path.rstrip("/") or "/")
+        return bool(source) and any(path_matches(pattern.split("?")[0], source) for pattern in paths)
 
     def wants(self, check: str) -> bool:
         """Was this kind of check asked for? Always, unless the run was asked for some checks only."""
@@ -312,6 +318,17 @@ class RunContext:
             return not any(not self.third_party(url) for url in urls)
         return self.third_party(urls[0]) if urls else False
 
+    @property
+    def inferred_scope(self) -> str:
+        """Without scope.scripts, the folder of the WordPress plugin or theme under test (from its code): scripts
+        of other plugins are then someone else's. "" when the project is not one."""
+        if self.scope_scripts:
+            return ""
+        from ..analyzer.wordpress import assets_prefix
+
+        info = (self.project.get("analysis") or {}).get("wordpress") or {}
+        return assets_prefix(info) if isinstance(info, dict) else ""
+
     def third_party(self, source: str) -> bool:
         """Is ``source`` (a script or request address) outside what is under test? With ``scope.scripts`` declared,
         only addresses matching one of them are under test; otherwise everything on the app's own host is."""
@@ -330,7 +347,12 @@ class RunContext:
                 elif path.startswith("/" + pattern.lstrip("/")) or pattern in source:
                     return False
             return True
-        return not self.same_origin(source)
+        if not self.same_origin(source):
+            return True
+        own = self.inferred_scope
+        if own and re.match(r"/wp-content/(plugins|themes|mu-plugins)/[^/]+/", urlsplit(source).path):
+            return not urlsplit(source).path.startswith(own)  # another plugin's script on the same site
+        return False
 
     def mark_untested(self, url_or_path: str, reason: str) -> None:
         """Record why an address was not tested (the first reason wins; a later visit removes it)."""
@@ -703,6 +725,13 @@ class RunContext:
         details.setdefault("viewport", self.viewport)
         if self._step_label():
             details.setdefault("after_step", self._step_label())
+        if self.action and "after_click" not in details and "after_action" not in details:
+            # Found in a state a click of the crawl produced (a drawer, a menu): say which click, so it is not
+            # taken for how the page looks when it opens.
+            details["after_click"] = self.action
+            description = (description + f"\n\nSeen after LeanQA clicked {self.action}; the page does not show "
+                           "this state when it opens.")[:4000]
+            self.log(f"issue “{title[:80]}” is from the state after clicking {self.action}")
         if self.role:
             details["roles"] = [self.role]
         rule = rule or (f"{kind}:{details['rule']}" if details.get("rule") else f"{kind}:{rule_of(title)}")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import re
 import shutil
 from collections.abc import Awaitable, Callable
 from functools import lru_cache
@@ -29,8 +30,12 @@ BLUR_THRESHOLD = 14.0
 TEMPLATE_RULES = {"meta-viewport", "meta-viewport-large", "landmark-one-main", "page-has-heading-one", "region",
                   "html-has-lang", "html-lang-valid", "document-title", "bypass", "landmark-no-duplicate-main"}
 HTML_TYPES = ("text/html", "application/xhtml+xml")
+MAX_ELEMENTS = 50  # affected elements kept per accessibility issue
 BLANK_JS = ("() => !document.body || ((document.body.innerText || '').trim().length === 0 "
-            "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0)")
+            "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0 "
+            # a page drawn by web components: their open shadow roots hold the content
+            "&& !(window.__leanqa && window.__leanqa.roots().some((r) => (r.textContent || '').trim() "
+            "|| r.querySelector('img,svg,canvas,video,iframe,input,button'))))")
 
 
 @lru_cache
@@ -86,11 +91,18 @@ async def audit_a11y(page: Page, ctx: RunContext, scope: str | None = None, wher
     )
     for violation in result or []:
         all_nodes = violation.get("nodes", [])
-        for origin, nodes in await _split_nodes(page, ctx, violation["id"], all_nodes):
+        page_nodes, layout = await _split_layout(page, violation["id"], all_nodes) if not scope else (all_nodes, {})
+        for part, nodes in layout.items():
+            await _layout_issue(page, ctx, violation, part, nodes)
+        for origin, nodes in await _split_nodes(page, ctx, violation["id"], page_nodes) if page_nodes else []:
             selectors = [" ".join(map(str, n["target"])) for n in nodes[:5] if n.get("target")]
             summary = (nodes[0].get("failureSummary") or "") if nodes else ""
             details = {"rule": violation["id"], "impact": violation.get("impact"), "elements": selectors,
-                       "html": [n.get("html", "")[:300] for n in nodes[:3]], "wcag": violation.get("tags", [])}
+                       "html": [n.get("html", "")[:300] for n in nodes[:3]], "wcag": violation.get("tags", []),
+                       # every affected element, so the next run can say which were fixed and which remain
+                       "all_elements": [" ".join(map(str, n["target"])) for n in nodes[:MAX_ELEMENTS]
+                                        if n.get("target")],
+                       "element_count": len(nodes)}
             if origin:
                 details["origin"] = origin
             await ctx.add_issue(
@@ -102,6 +114,61 @@ async def audit_a11y(page: Page, ctx: RunContext, scope: str | None = None, wher
                             + (_site(page.url) if violation["id"] in TEMPLATE_RULES else url_key(page.url)) + where
                             + (f"|{origin}" if origin and origin != "own" else ""),
             )
+
+
+# Where a node sits when it is part of the layout every page shares: the site's header, navigation, sidebar or
+# footer (not one inside the page's own content). "" for the page's content.
+LAYOUT_OF = r"""
+(selectors) => selectors.map((sel) => {
+  let el = null;
+  try { el = document.querySelector(sel); } catch (e) { return ''; }
+  if (!el) return '';
+  const part = el.closest('footer, [role=contentinfo], nav, [role=navigation], header, [role=banner], aside, [role=complementary]');
+  if (!part || part.closest('main, [role=main], article')) return '';
+  if (part.matches('footer, [role=contentinfo]')) return 'footer';
+  if (part.matches('nav, [role=navigation]')) return 'navigation';
+  if (part.matches('header, [role=banner]')) return 'header';
+  return 'sidebar';
+})
+"""
+
+
+async def _split_layout(page: Page, rule: str, nodes: list[dict[str, Any]]
+                        ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """The nodes in the page's own content, and those in the shared layout by part (footer, navigation, ...)."""
+    if rule in TEMPLATE_RULES or not nodes:
+        return nodes, {}
+    selectors = [" ".join(map(str, n["target"])) if n.get("target") and ">>>" not in str(n["target"]) else ""
+                 for n in nodes]
+    try:
+        parts = await page.evaluate(LAYOUT_OF, selectors)
+    except Exception:
+        return nodes, {}
+    own: list[dict[str, Any]] = []
+    layout: dict[str, list[dict[str, Any]]] = {}
+    for node, part in zip(nodes, parts, strict=False):
+        (layout.setdefault(part, []) if part else own).append(node)
+    return own, layout
+
+
+async def _layout_issue(page: Page, ctx: RunContext, violation: dict[str, Any], part: str,
+                        nodes: list[dict[str, Any]]) -> None:
+    """A finding in the layout every page shares: one issue for the site, listing the pages it was seen on."""
+    selectors = [" ".join(map(str, n["target"])) for n in nodes if n.get("target")]
+    ctx.log(f"a11y {violation['id']}: {len(nodes)} element(s) in the shared {part}, reported once for the site")
+    await ctx.add_issue(
+        "a11y", AXE_SEVERITY.get(violation.get("impact") or "minor", "low"),
+        f"Accessibility: {violation['help']} (shared {part})",
+        f"{violation['description']}\n\nIn the site's {part}, which every page shares, so it is reported once "
+        f"rather than per page. Affected elements: {len(nodes)}\n"
+        f"{(nodes[0].get('failureSummary') or '') if nodes else ''}\n\nMore: {violation['helpUrl']}",
+        page=page, highlight=_simple_selector(selectors),
+        details={"rule": violation["id"], "impact": violation.get("impact"), "elements": selectors[:5],
+                 "html": [n.get("html", "")[:300] for n in nodes[:3]], "wcag": violation.get("tags", []),
+                 "all_elements": selectors[:MAX_ELEMENTS], "element_count": len(nodes), "layout": part},
+        fingerprint=f"a11y|{violation['id']}|{_site(page.url)}|layout|{part}",
+        rule=f"a11y:{violation['id']}:layout",
+    )
 
 
 async def _split_nodes(page: Page, ctx: RunContext, rule: str, nodes: list[dict[str, Any]]
@@ -132,8 +199,29 @@ def _simple_selector(selectors: list[str]) -> str | None:
 
 
 # --- performance -----------------------------------------------------------
+# What a development server's answers look like: its timings say nothing about production.
+DEV_SERVERS = (("php -S (PHP's built-in server)", lambda h: "php" in h.get("x-powered-by", "").lower()
+                and not h.get("server")),
+               ("Werkzeug", lambda h: "werkzeug" in h.get("server", "").lower()),
+               ("Python's http.server", lambda h: re.search(r"simplehttp|basehttp|wsgiserver", h.get("server", ""), re.I)),
+               ("uvicorn", lambda h: "uvicorn" in h.get("server", "").lower()),
+               ("the Vite dev server", lambda h: "vite" in (h.get("server", "") + h.get("x-powered-by", "")).lower()),
+               ("webpack-dev-server", lambda h: "webpack" in h.get("x-powered-by", "").lower()),
+               ("Express (development)", lambda h: "express" in h.get("x-powered-by", "").lower()))
+
+
+def dev_server(ctx: RunContext, url: str) -> str:
+    """The development server a local page is served by ("" when not local or not recognised)."""
+    if not _local(url):
+        return ""
+    headers = ctx.main_headers.get(url) or next(
+        (h for u, h in ctx.main_headers.items() if url_key(u) == url_key(url)), None) or {}
+    return next((name for name, test in DEV_SERVERS if test(headers)), "")
+
+
 async def audit_perf(page: Page, ctx: RunContext) -> None:
     m: dict[str, Any] = await page.evaluate(js.PERF)
+    dev = dev_server(ctx, page.url)
     entry = ctx.sitemap.get(url_key(page.url))
     if entry is not None:
         entry["perf"] = m
@@ -165,8 +253,20 @@ async def audit_perf(page: Page, ctx: RunContext) -> None:
         problems.append(("low", "Heavy page", "transfer_kb", f"{m['transfer_kb'] / 1024:.1f} MB transferred",
                          _heavy(m)))
     for severity, title, metric, measured, description in problems:
+        extra: dict[str, Any] = {}
+        if dev and metric in ("ttfb", "lcp"):
+            # A development server answers slowly by design (php -S serves one request at a time): information only.
+            severity, extra = "info", {"dev_server": dev}
+            description += (f" Measured on a development server ({dev}), which does not show how fast the app is in "
+                            "production; run it behind a real web server to measure this.")
+            if "dev-server" not in ctx.notices:
+                ctx.log(f"perf: {page.url} is served by {dev}: server timings reported as info")
+                ctx.notice("dev-server", f"Speed measured on a development server ({dev})",
+                           "Server response and page-load timings are reported as info only: a development server "
+                           "is not what production runs.", level="info")
         await ctx.add_issue("perf", severity, title, f"Measured: {measured}. {description}", page=page,
-                            details={"metrics": m, "metric": metric, "value": m[metric], "measured": measured},
+                            details={"metrics": m, "metric": metric, "value": m[metric], "measured": measured,
+                                     **extra},
                             fingerprint=f"perf|{title}|{url_key(page.url)}|{ctx.viewport}")
 
 

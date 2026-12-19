@@ -118,7 +118,9 @@ async def run(ctx: RunContext) -> dict[str, Any]:
     spec = settings(ctx)
     analysis = ctx.project.get("analysis") or {}
     routes, source = await asyncio.to_thread(wordpress_live.rest_routes, ctx.base_url, analysis)
-    routes = [r for r in routes if not any(path_matches(p, r["path"]) for p in spec.public)][:MAX_ROUTES]
+    routes = [r for r in routes if not public(spec.public, r["path"])][:MAX_ROUTES]
+    if spec.public:
+        ctx.log(f"api_access: {len(spec.public)} public route patterns from {ctx.spec.source if ctx.spec else '?'}")
     if not routes:
         ctx.log(f"api_access: no REST routes of the project found (looked in {source})")
         ctx.mark_untested("/wp-json/", "api_access: no REST routes of the project were found")
@@ -170,9 +172,26 @@ async def run(ctx: RunContext) -> dict[str, Any]:
             "source": source}
 
 
+def public(patterns: list[str], path: str) -> bool:
+    """Is a route listed as public? Patterns may leave out the /wp-json prefix (/chatomatic/v1/cart)."""
+    for pattern in patterns:
+        if path_matches(pattern, path):
+            return True
+        if not pattern.startswith("/wp-json") and path.startswith("/wp-json/") and path_matches(
+                "/wp-json/" + pattern.lstrip("/"), path):
+            return True
+    return False
+
+
 async def _report(ctx: RunContext, route: dict[str, Any], matrix: list[dict[str, Any]], opened: list[dict[str, Any]],
                   owner: str, source: str) -> None:
     severity = "high" if any(m["severity"] == "high" for m in opened) else "medium"
+    # Nobody said which routes are public: an anonymous answer may be a shop's cart, not a leak. It needs a person's
+    # look, and does not block the run.
+    review = not settings(ctx).public and all(m["identity"] == SIGNED_OUT for m in opened)
+    if review:
+        severity = "medium"
+        ctx.log(f"api_access: {route['path']} answers signed out and no public list is set: needs review, medium")
     who = sorted({f"{m['method']} as {m['identity']} → {m['status']}" for m in opened})
     lines = [f"{m['method']:6} {m['identity']:<32} {m['status'] or 'no answer'}"
              + (" (after a retry with dummy arguments)" if m.get("retried_with_dummy_values") else "")
@@ -181,9 +200,12 @@ async def _report(ctx: RunContext, route: dict[str, Any], matrix: list[dict[str,
         "api", severity, f"REST route answers callers below its owner: {route['path']}",
         f"{route['path']} belongs to “{owner or 'the signed-in user'}”, yet it answered "
         + "; ".join(who[:6]) + ". Only 401 or 403 is expected. If the route is meant to be public, list it under "
-        "audits.api_access.public.\n\nAccess matrix:\n" + "\n".join(lines),
+        "audits.api_access.public."
+        + (" Needs review: the public list (audits.api_access.public) was empty in this run, so LeanQA cannot tell "
+           "a public route from a leak; it does not block the run." if review else "")
+        + "\n\nAccess matrix:\n" + "\n".join(lines),
         url=ctx.resolve(route["path"]),
         details={"route": route["path"], "methods": route["methods"], "owner": owner, "matrix": matrix,
-                 "source": source},
+                 "source": source, **({"needs_review": True, "public_list": "empty"} if review else {})},
         fingerprint=f"api_access|{route['path']}", rule="REST route answers callers below its owner",
     )

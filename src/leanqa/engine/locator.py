@@ -265,6 +265,14 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             return healed
     tried = (f" (looked for the test id in {', '.join(testid_attributes(testid_attr))}; set testid_attribute "
              "when the app uses another attribute)") if target.testid else ""
+    closed = await _closed_roots(page, target) if not target.frame else {}
+    if closed.get("first"):
+        ctx.log(f"{target.describe()} starts at {closed['first']}, whose shadow root is closed")
+        raise TargetNotFound(f"could not find element: {target.describe()} ({closed['first']} has a closed shadow "
+                             "root: its page code chose mode \"closed\", so no test tool can look inside it. Selectors "
+                             "reach into open shadow roots only)")
+    tried += (f" (the page also has closed shadow roots, which no test tool can look into: "
+              f"{', '.join(closed['hosts'])})") if closed.get("hosts") else ""
     if kind and not target.frame:
         what = target.label or target.placeholder or target.name or target.text or target.describe()
         how = "labelled" if target.label else "named"
@@ -277,6 +285,14 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             raise TargetNotFound(f"could not find element: {target.describe()} (closest on the page: {closest}; "
                                  f"checks are never matched by similarity){tried}")
     raise TargetNotFound(f"could not find element: {target.describe()}{tried}" + await _what_is_there(page, target))
+
+
+async def _closed_roots(page: Page, target: Target) -> dict[str, Any]:
+    """Closed shadow roots on the page; ``first`` when the target's selector starts at one of their hosts."""
+    try:
+        return await page.evaluate(js.CLOSED_ROOTS, target.css or "") or {}
+    except Exception:
+        return {}
 
 
 MODAL = '[aria-modal="true"], dialog:modal'

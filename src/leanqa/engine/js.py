@@ -6,6 +6,33 @@ HELPERS = r"""
   if (window.__leanqa) return;
   const q = {};
   q.xss = 0;
+  // Hosts whose shadow root is closed: nothing outside the page's own code can look in, so a failed lookup there
+  // says so instead of "not found". Wrapped before the page's scripts run.
+  q.closed = new WeakSet();
+  q.closedHosts = [];
+  try {
+    const attach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+      const root = attach.call(this, init);
+      if (init && init.mode === 'closed') { q.closed.add(this); q.closedHosts.push(this); }
+      return root;
+    };
+  } catch (e) {}
+  // The open shadow roots in the page (a chat widget, a web component), nested ones included.
+  q.roots = () => {
+    const out = [];
+    const walk = (root) => { for (const el of root.querySelectorAll('*')) if (el.shadowRoot) { out.push(el.shadowRoot); walk(el.shadowRoot); } };
+    if (document.documentElement) walk(document);
+    return out;
+  };
+  // querySelectorAll in the page and in every open shadow root.
+  q.deepAll = (sel) => {
+    const out = Array.from(document.querySelectorAll(sel));
+    for (const root of q.roots()) out.push(...root.querySelectorAll(sel));
+    return out;
+  };
+  // The parent of a node, from the top of a shadow tree to its host.
+  q.up = (node) => node.parentElement || (node.parentNode && node.parentNode.host) || null;
   q.visible = (el) => {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -18,7 +45,7 @@ HELPERS = r"""
   q.hiddenTree = (el) => {
     if (!el || !el.closest) return true;
     if (el.closest('[inert], [aria-hidden=true], [hidden], dialog:not([open]), details:not([open]) > :not(summary)')) return true;
-    for (let node = el.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+    for (let node = q.up(el); node && node !== document.documentElement; node = q.up(node)) {
       const s = getComputedStyle(node);
       if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) < 0.05) return true;
     }
@@ -77,11 +104,13 @@ HELPERS = r"""
     if (r.right + scrollX <= 0 || r.bottom + scrollY <= 0 || r.left + scrollX >= Math.max(doc.scrollWidth, innerWidth))
       return 'placed outside the page (at ' + Math.round(r.left + scrollX) + ', ' + Math.round(r.top + scrollY) + ')';
     let left = r.left, top = r.top, right = r.right, bottom = r.bottom, opacity = 1;
-    for (let node = el; node && node.nodeType === 1 && node !== doc; node = node.parentElement) {
+    for (let node = el; node && node.nodeType === 1 && node !== doc; node = q.up(node)) {
       const s = node === el ? own : getComputedStyle(node);
       if (s.display === 'none') return 'display: none on ' + q.name(node);
       opacity *= parseFloat(s.opacity || '1');
       if (opacity < 0.05) return 'faded out (opacity ' + s.opacity + ' on ' + q.name(node) + ')';
+      // A shadow host is often a box of no size whose widget is drawn fixed on screen: it hides nothing.
+      if (node !== el && node.shadowRoot) continue;
       if (q.srOnly(node)) return 'for screen readers only (' + q.name(node) + ')';
       if (node === el || node === document.body) continue;
       const b = node.getBoundingClientRect();
@@ -112,20 +141,42 @@ HELPERS = r"""
   };
   // The deepest elements whose text contains the needle (whitespace and case are not compared), up to 300; null
   // when the page's text does not contain it at all.
+  // Open shadow roots are searched too: a widget's text is not in the page's own innerText.
   q.textLeaves = (needle) => {
     const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase();
     needle = norm(needle).trim();
     if (!document.body || !needle) return null;
-    const has = (el) => norm(el.innerText).includes(needle);
-    if (!has(document.body)) return null;
-    const stack = [document.body], out = [];
-    while (stack.length && out.length < 300) {
-      const el = stack.pop();
-      const kids = Array.from(el.children).filter(has);
-      if (kids.length) { stack.push(...kids.reverse()); continue; }
-      out.push(el);
+    const has = (el) => !/^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT)$/.test(el.tagName) && norm(el.innerText).includes(needle);
+    const out = [];
+    const leaves = (stack) => {
+      while (stack.length && out.length < 300) {
+        const el = stack.pop();
+        const kids = Array.from(el.children).filter(has);
+        if (kids.length) { stack.push(...kids.reverse()); continue; }
+        out.push(el);
+      }
+    };
+    if (has(document.body)) leaves([document.body]);
+    for (const root of q.roots()) leaves(Array.from(root.children).filter(has).reverse());
+    return out.length ? out : null;
+  };
+  // The text a person can read under a root (the page, or one shadow root), up to max characters: text that is
+  // hidden, for screen readers only or inside a shadow root of its own is left out.
+  q.shownText = (root, max) => {
+    const parts = [];
+    let size = 0;
+    const seen = new Map();
+    const ok = (el) => { if (!seen.has(el)) seen.set(el, q.shown(el)); return seen.get(el); };
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node && size < max; node = walker.nextNode()) {
+      const text = node.textContent.replace(/\s+/g, ' ').trim();
+      const parent = node.parentElement;
+      if (!text || !parent || /^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT)$/.test(parent.tagName)) continue;
+      if (parent.closest('[data-leanqa-hud]') || !ok(parent)) continue;
+      parts.push(text);
+      size += text.length + 1;
     }
-    return out;
+    return parts.join(' ').slice(0, max);
   };
   q.path = (el) => {
     if (!el || el.nodeType !== 1) return '';
@@ -172,7 +223,7 @@ HEAL_CANDIDATES = r"""
   const testAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa', 'data-test-id'];
   const out = [];
   let i = 0;
-  for (const el of document.querySelectorAll(sel)) {
+  for (const el of q.deepAll(sel)) {  // widget controls in open shadow roots too
     if (!q.visible(el) || el.closest('[inert]')) continue;  // nobody can use a control in an inert region
     const tag = el.tagName.toLowerCase();
     if (tag === 'input' && el.type === 'hidden') continue;
@@ -581,7 +632,7 @@ VISIBLE_ERRORS = r"""
     if (text.length >= 3 && text.length <= 200 && !out.includes(text) && !out.some((t) => t.includes(text)))
       out.push(text);
   };
-  for (const el of document.querySelectorAll(sel)) {
+  for (const el of q.deepAll(sel)) {
     if (el.closest('[data-leanqa-hud]') || !q.visible(el)) continue;
     if (el.matches('input,select,textarea,[aria-invalid=true]')) {
       for (const id of (el.getAttribute('aria-errormessage') || el.getAttribute('aria-describedby') || '').split(/\s+/)) {
@@ -866,7 +917,7 @@ VISIBLE_STATUS = r"""
   const q = window.__leanqa;
   const out = [];
   const promo = /banner|promo|cta|call-to-action|announce|marketing|upsell|upgrade/i;
-  for (const el of document.querySelectorAll('[role=status],[aria-live=polite]')) {
+  for (const el of q.deepAll('[role=status],[aria-live=polite]')) {
     if (el.closest('[data-leanqa-hud]') || !q.shown(el)) continue;
     if (el.querySelector('form, main, nav, input, select, textarea')) continue;
     if (el.closest('a, button')) continue;
@@ -1708,5 +1759,57 @@ NEUTRAL_POINT = r"""
     }
   }
   return null;
+}
+"""
+
+# Closed shadow roots a failed lookup may have been aimed into: the host the selector starts at, when it has a
+# closed root, and the other closed hosts on the page (LeanQA's own bar is left out).
+CLOSED_ROOTS = r"""
+(css) => {
+  const q = window.__leanqa;
+  if (!q || !q.closedHosts) return { first: '', hosts: [] };
+  const hosts = q.closedHosts.filter((h) => h.isConnected && !h.closest('[data-leanqa-hud], leanqa-hud')
+    && h.tagName.toLowerCase() !== 'leanqa-hud');
+  let first = '';
+  const lead = (css || '').trim().split(/\s*[\s>+~]\s*/)[0];
+  if (lead) { try { const el = document.querySelector(lead); if (el && q.closed.has(el)) first = q.name(el); } catch (e) {} }
+  return { first, hosts: hosts.slice(0, 3).map(q.name) };
+}
+"""
+
+# A large panel or dialog on screen that shows only its header (a chat panel opened with an empty body), in the page
+# or an open shadow root. {loading: true} while it says it is loading, {empty, heading} when empty, null otherwise.
+# Only panels with a header of their own are judged: a plain backdrop or overlay is not a panel.
+EMPTY_PANEL = r"""
+() => {
+  const q = window.__leanqa;
+  if (!q) return null;
+  const vw = innerWidth, vh = innerHeight;
+  const HEAD = 'header, h1, h2, h3, [class*=header i], [class*=title i], [aria-label*=close i], [class*=close i], style, script';
+  const sel = 'dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true], [class*=panel i], [class*=drawer i], [class*=modal i], [class*=chat i]';
+  let loading = false;
+  for (const el of q.deepAll(sel)) {
+    if (el.closest('[data-leanqa-hud]') || !q.visible(el) || q.hiddenTree(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height < vw * vh * 0.2) continue;
+    const dialog = el.matches('dialog, [role=dialog], [role=alertdialog], [aria-modal=true]');
+    if (!dialog && getComputedStyle(el).position !== 'fixed') continue;
+    const head = el.querySelector('header, h1, h2, h3, [class*=header i]');
+    if (!head) continue;
+    const said = q.text(el, 200);
+    if (el.getAttribute('aria-busy') === 'true' || /loading|please wait|connecting|one moment|\u2026\s*$|\.\.\.\s*$/i.test(said)
+        || el.querySelector('[aria-busy=true], [role=progressbar], [class*=spinner i], [class*=loader i], [class*=loading i], [class*=typing i], [class*=skeleton i]')) {
+      loading = true;
+      continue;
+    }
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll(HEAD).forEach((n) => n.remove());
+    const text = (copy.textContent || '').replace(/\s+/g, ' ').trim();
+    const things = copy.querySelectorAll('img, svg, canvas, video, iframe, input, button, select, textarea, a[href], li, p, [role=button]').length;
+    if (text || things) continue;
+    return { empty: q.name(el) + (el.getRootNode() !== document ? ' inside ' + q.name(el.getRootNode().host) : ''),
+             heading: q.text(head, 60) };
+  }
+  return loading ? { loading: true } : null;
 }
 """

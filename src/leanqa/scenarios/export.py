@@ -70,6 +70,8 @@ def _line(step: Step) -> str:
         case "wait_until" if isinstance(value, dict) and value.get("text"):
             timeout = int(value.get("timeout_ms") or 30000)
             return f"expect(page.get_by_text({str(value['text'])!r}).first).to_be_visible(timeout={timeout})"
+        case "wait_until" if isinstance(value, dict) and value.get("settled"):
+            return 'page.wait_for_load_state("networkidle")'
         case "wait_until" if isinstance(value, dict) and value.get("url"):
             timeout = int(value.get("timeout_ms") or 30000)
             return f"expect(page).to_have_url({_pattern(value['url'])}, timeout={timeout})"

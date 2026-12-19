@@ -99,7 +99,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `upload: {target: TARGET, value: path/to/file}` | Set a file input. Relative paths are relative to the project folder. |
 | `press: Enter` | Press a key (Playwright key names: `Enter`, `Tab`, `Escape`, `Control+A`, ...). |
 | `wait: 500` | Wait this many milliseconds, 0 to 120000. A larger or non-numeric value is refused when the scenario is read, not clamped. |
-| `wait_until: {text: "Chat ended", timeout_ms: 90000}` | Poll until it is true: `text` shows, `no_text` is gone, `url` matches or `target` is visible (exactly one). `timeout_ms` goes up to 300000; the default is the step timeout. For what happens later: a timeout in the app, a cron job. |
+| `wait_until: {text: "Chat ended", timeout_ms: 90000}` | Poll until it is true: `text` shows, `no_text` is gone, `url` matches, `target` is visible, or `settled: true` (an SPA's router stopped changing the address and the page is quiet) (exactly one). Text is looked for in open shadow roots too. `timeout_ms` goes up to 300000; the default is the step timeout. For what happens later: a timeout in the app, a cron job. |
 | `wait_for: TARGET` | Wait until the element is visible. |
 | `screenshot: name` | Save a screenshot as an artifact of the run. |
 
@@ -195,6 +195,20 @@ command.
 Commands run only when allowed: `commands: {allow: true}` in `leanqa.yml` (or in `settings`), or
 `approve_side_effects=true` on the call. Otherwise LeanQA asks once per command; an unattended run does not run
 it and the step fails, naming the setting.
+
+### Widgets in shadow roots
+
+Targets and text checks (`expect_text`, `expect_no_text`, `wait_until`) look into open shadow roots, so a chat
+widget or web component is tested like the rest of the page. A CSS selector may start at the shadow host:
+`click: {css: "#chatomatic-root .send"}` goes into its open root. A failed check quotes the text of each open shadow
+root next to the page's own. A closed shadow root (`attachShadow({mode: "closed"})`) cannot be reached by any test
+tool: a target aimed into one fails and says the root is closed.
+
+### Scenarios that end on an action
+
+A scenario whose last click, fill, select or press is not followed by a check (`expect_*`, `wait_until`,
+`wait_for`) ends as **incomplete**: it ran, but nothing confirmed what that action should lead to. It does not fail
+the run; the report counts it apart ("1 incomplete"). Each result lists the checks that ran (`checks`).
 
 ### Fields inside iframes and Stripe test payments
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -25,6 +26,8 @@ from ..scenarios import generator
 from ..scenarios.model import Scenario, ScenarioError
 from ..scenarios.reference import DSL_REFERENCE
 from . import protocol
+
+log = logging.getLogger("leanqa.mcp")
 
 INSTRUCTIONS = f"""\
 LeanQA tests web applications in a real Chromium browser and reports defects with screenshots.
@@ -211,6 +214,15 @@ def clip(text: str, limit: int) -> str:
     return head[:head.rfind(" ")].rstrip(",;:( ") + " …"
 
 
+def _short_why(why: str) -> str:
+    """A role's sign-in problem in a few words, for the verdict line."""
+    if "captcha" in why:
+        return "sign-in blocked by a captcha"
+    if "not set" in why:
+        return "its sign-in secrets were not given"
+    return "it could not sign in"
+
+
 def _why_failed(summary: dict[str, Any]) -> str:
     """Which verdict made a run FAILED: its scenarios, its audit (critical/high issues), or both."""
     verdicts = summary.get("verdicts")
@@ -225,8 +237,12 @@ def _why_failed(summary: dict[str, Any]) -> str:
     parts = []
     if verdicts.get("roles") == "failed":
         failed = summary.get("roles_failed") or {}
-        parts.append(f"role{'s' if len(failed) != 1 else ''} {', '.join(failed) or '?'} could not sign in as "
-                     "themselves")
+        untested = summary.get("roles_not_tested") or {}
+        for role, info in untested.items():
+            parts.append(f"{role}: NOT TESTED ({_short_why(info['why'])})")
+        rest = [r for r in failed if r not in untested]
+        if rest:
+            parts.append(f"role{'s' if len(rest) != 1 else ''} {', '.join(rest)} could not sign in as themselves")
     if verdicts.get("scenarios") == "failed":
         parts.append("scenarios failed")
     if verdicts.get("audit") == "failed":
@@ -259,6 +275,8 @@ def split_by_change(issues: list[dict[str, Any]], paths: list[str]) -> tuple[lis
 
 CAUSES = {"app": "app defects (the app did not do what the scenario checks)",
           "scenario": "scenario problems (the scenario cannot run as written: fix the scenario, not the app)",
+          "tool": "LeanQA problems (the browser shows what the check looked for, but LeanQA missed it: not the "
+                  "app's fault, please report it)",
           "unclear": "unclear (look at the step's error)"}
 
 
@@ -293,6 +311,7 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
             continue
         cause, step = failure_cause(result)
         failures.append({"name": result["name"], "error": result["error"], "cause": cause,
+                         **({"host": result["host"]} if result.get("host") else {}),
                          **({"step": step["index"]} if step.get("index") else {}),
                          **({"element": step["element"]} if step.get("element") else {})})
     return {
@@ -303,9 +322,11 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
         "app_defects": [f["name"] for f in failures if f["cause"] == "app"],
         "scenario_problems": [f["name"] for f in failures if f["cause"] == "scenario"]
         + [i["title"] for i in new if i["kind"] == "locator"],
+        "leanqa_problems": [f["name"] for f in failures if f["cause"] == "tool"],
         "findings": {"new_on_changed_pages": [item(i) for i in touched], "new_elsewhere": [item(i) for i in rest],
                      "known": compare["open"] if compare is not None else None,
                      "fixed": len(compare["fixed"]) if compare is not None else None,
+                     "partly_fixed": (compare or {}).get("changed") or [],
                      "baseline_from": (compare or {}).get("baseline_from")},
         "changed_pages": paths,
         "blocked_hosts": [{"host": b["host"], "count": b["count"], "related": bool(b.get("related"))}
@@ -359,6 +380,10 @@ def _run_facts(summary: dict[str, Any]) -> list[str]:
     """What the run was tested against and what it did: the build, who each role really was, the steps it never
     reached, and every write it sent to the app."""
     lines: list[str] = []
+    if summary.get("project_file"):
+        lines.append(f"Project file: {summary['project_file']}")
+    elif summary.get("project_folder"):  # a folder without leanqa.yml, or a run bound to another checkout
+        lines.append("Project file: none (no leanqa.yml was read: its audits, scope and sign-in did not apply)")
     build = summary.get("build") or {}
     if build.get("label") and not build["label"].startswith("unknown"):
         lines.append(f"Build: {build['label']}" + (" (same build as the previous run)" if build.get("same_as_previous")
@@ -372,7 +397,10 @@ def _run_facts(summary: dict[str, Any]) -> list[str]:
             lines.append(f"Role {role}: signed in; the account could not be confirmed (set identity_url).")
     for role, why in (summary.get("roles_failed") or {}).items():
         if (summary.get("identities") or {}).get(role, {}).get("status") != "mismatch":
-            lines.append(f"Role {role}: could not sign in ({clip(why, 200)}); its pages were not tested.")
+            skipped = ((summary.get("roles_not_tested") or {}).get(role) or {}).get("scenarios") or []
+            lines.append(f"Role {role}: NOT TESTED, {_short_why(why)} ({clip(why, 200)}); its pages were not tested"
+                         + (f", and its {len(skipped)} scenario{'s' if len(skipped) != 1 else ''} were skipped: "
+                            + ", ".join(skipped[:5]) if skipped else "") + ".")
     not_reached = summary.get("not_reached") or {}
     if not_reached:
         total = sum(len(v) for v in not_reached.values())
@@ -383,8 +411,10 @@ def _run_facts(summary: dict[str, Any]) -> list[str]:
     if changes > 0:
         shown = ", ".join(f"{w['method']} {w['path']}" + (f" ×{w['count']}" if w.get("count", 1) > 1 else "")
                           for w in (writes.get("grouped") or []) if not w.get("signin"))[:300]
-        lines.append(f"Writes: {changes} request{'s' if changes != 1 else ''} that may change data ({shown}); all "
-                     "in summary.writes.")
+        public = int(writes.get("public") or 0)
+        lines.append(f"Writes: {changes} request{'s' if changes != 1 else ''} that may change data ({shown})"
+                     + (f", {public} of them sent by a signed-out visitor (public)" if public else "")
+                     + "; all in summary.writes.")
     return lines
 
 
@@ -416,6 +446,8 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         lines[0] += (
             f" in {summary['duration_ms'] / 1000:.0f}s. Scenarios: {sc['passed']}/{sc['total']} passed"
             + (f" ({sc['skipped']} skipped)" if sc.get("skipped") else "")
+            + (f", {sc['incomplete']} incomplete (no check after their last action: "
+               f"{', '.join(sc.get('incomplete_names') or [])[:120]})" if sc.get("incomplete") else "")
             + (f" (+ added by LeanQA: {sc['added']['passed']}/{sc['added']['total']} passed, "
                f"{', '.join(sc['added']['names'][:2])})" if sc.get("added") else "")
             + (f", {healed} step{'s' if healed != 1 else ''} healed (a click or fill target matched by similarity;"
@@ -508,6 +540,12 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
             line += (f" (baseline of project {compare['baseline_from']['id']} “{compare['baseline_from']['name']}”, "
                      "another checkout of the same git repository; accept_baseline(run_id) gives this one its own)")
         lines.append(line)
+        for change in (compare.get("changed") or [])[:5]:
+            fixed, remaining = len(change["fixed_elements"]), len(change["remaining"])
+            lines.append(f"Partly fixed: #{change['ref']} {change['title']} on {_path(change['url'])}: "
+                         f"{fixed} element{'s' if fixed != 1 else ''} fixed, {remaining} remain"
+                         + (f", {len(change['added'])} new" if change["added"] else "")
+                         + (f" (now: {', '.join(change['remaining'][:3])})" if remaining else ""))
     impact = (run.get("options") or {}).get("impact") or {}
     if impact:
         lines.append(f"Changed files: {impact.get('files', 0)} -> {len(impact.get('paths') or [])} pages tested first"
@@ -550,7 +588,7 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     by_cause: dict[str, list[dict[str, Any]]] = {}
     for result in failed:
         by_cause.setdefault(failure_cause(result)[0], []).append(result)
-    for cause in ("app", "scenario", "unclear"):
+    for cause in ("app", "scenario", "tool", "unclear"):
         group = by_cause.get(cause) or []
         if not group:
             continue
@@ -560,6 +598,12 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     lines.append(f"Panel: {panel_url}/runs/{run_id}")
     lines.append(f"STATE: {state}")
     shown = compare["shown"] if compare is not None else run["issues"]
+    # The header, navigation and footer every page shares: listed apart, never as one page's content.
+    layout = [i for i in shown if (i.get("details") or {}).get("layout")]
+    shown = [i for i in shown if not (i.get("details") or {}).get("layout")]
+    if layout:
+        lines.append(f"Shared layout (header, navigation, footer; on every page, so once each) ({len(layout)}):")
+        lines += _group_lines(layout, max(2, max_issues // 3))
     if shown:
         touched, rest = split_by_change(shown, impact.get("paths") or [])
         if touched:
@@ -577,7 +621,7 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     elif compare is not None and status == "failed" and not failed:
         lines.append(f"No new issues, but the run failed on blocking issues already in the baseline: "
                      f"list_issues('{run_id}', min_severity='high').")
-    elif status == "passed":
+    elif status == "passed" and not layout:
         lines.append("No new issues." if compare is not None and compare["baseline"] else
                      ("No issues found." if not run["issues"] else "No new issues above the minimum severity."))
     lines += _no_model_lines(core, summary, run.get("project_id") or "")
@@ -990,6 +1034,17 @@ def issue_text(core: LeanQA, issue: dict[str, Any], panel_url: str) -> str:
         lines += ["", f"Screenshot ({when}): {panel_url}/artifacts/{issue['screenshot']}",
                   f"Screenshot file: {core.settings.artifacts_dir / issue['screenshot']}"]
     history = core.issue_history(issue)
+    older = [h for h in history if (h.get("created_at") or 0) < (issue.get("created_at") or 0)]
+    before = (older[0].get("details") or {}).get("all_elements") if older else None
+    now = raw.get("all_elements")
+    if before is not None and now is not None:  # what changed since the run before, element by element
+        fixed = [e for e in before if e not in now]
+        added = [e for e in now if e not in before]
+        if fixed or added:
+            lines += ["", f"Since run {older[0]['run_id']}: {len(fixed)} element(s) fixed, {len(now)} remain"
+                      + (f", {len(added)} new" if added else "") + "."]
+            lines += [f"- fixed: {e}" for e in fixed[:10]] + [f"- remains: {e}" for e in now[:10]]
+            lines += [f"- new: {e}" for e in added[:10]]
     if history:  # the same id in other runs: each its own step and screenshot, so never mixed into this one
         lines += ["", f"Also seen in {len(history)} other run(s), newest first (get_issue with run_id for one):"]
         for other in history:
@@ -1122,6 +1177,7 @@ async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", 
         core.db.set_knowledge(project["id"], "told:no_model", "1")
         lines.append("AI: no model is configured in LeanQA, so the few decisions it cannot make alone come to you. "
                      + NO_MODEL_TIP)
+    lines.append(_project_file_line(project))
     wordpress = analysis.get("wordpress")
     if wordpress:
         from ..analyzer.wordpress_live import rest_routes
@@ -1140,6 +1196,38 @@ async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", 
     lines.append(f"NEXT: test_website(url='{target}', goal='everything') or run_project('{project['id']}'); "
                  "for one part: test_website(url, paths=[...], checks=[...]).")
     return "\n".join(lines)
+
+
+def _file_overlay(project: dict[str, Any], blocks: dict[str, Any]) -> dict[str, Any]:
+    """The project's stored leanqa.yml blocks with ``blocks`` merged in (null removes a block), checked as a project
+    file: no secrets, valid keys and values (ProjectFileError, a ValueError, says what is wrong)."""
+    overlay = dict((project.get("settings") or {}).get("project_file") or {})
+    for key, value in blocks.items():
+        if value is None:
+            overlay.pop(key, None)
+        else:
+            overlay = projectfile._merge(overlay, {key: value})
+    projectfile.parse(overlay, "settings: ")
+    return overlay
+
+
+def _project_file_line(project: dict[str, Any]) -> str:
+    """Which leanqa.yml every run of this project reads, and the parts of it that change a verdict."""
+    if not project.get("path"):
+        return ("Project file: none (this project has no folder, so no leanqa.yml is read; give project_path to "
+                "connect, or pass its keys as settings)")
+    try:
+        spec = projectfile.resolve(project["path"], (project.get("settings") or {}).get("project_file") or None)
+    except projectfile.ProjectFileError as exc:
+        return f"Project file: invalid, so runs will stop: {exc}"
+    if spec is None:
+        return f"Project file: none in {project['path']} (runs use only the settings they are given)"
+    public = spec.audits.api_access_spec().public
+    parts = [f"forms.submit: {spec.forms.submit if spec.forms.submit is not None else 'not set'}",
+             f"sign-in roles: {', '.join(spec.signin.roles) or 'none'}",
+             f"scope.scripts: {len(spec.scope.scripts)}", f"audits.api_access.public: {len(public)} routes"]
+    log.info("connect: project file %s (%s)", spec.source, "; ".join(parts))
+    return f"Project file: {spec.source}, read at the start of every run ({'; '.join(parts)})"
 
 
 def cli_line(project_id: str) -> str:
@@ -1805,8 +1893,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         """A finished run as JSON: status, verdicts (scenarios / audit), failed scenarios with their errors, and new
         findings split into those on the pages a change touched (changed_files) and the rest. Each failure has a
         cause: app (the app did not do what was checked), scenario (the scenario cannot run as written: a target
-        that is not on the page, a fill on something that is not a field, sign-in steps while already signed in)
-        or unclear; app_defects and scenario_problems list them apart, so a scenario mistake is not triaged as a
+        that is not on the page, a fill on something that is not a field, sign-in steps while already signed in),
+        tool (the browser shows what the check looked for but LeanQA's own lookup missed it: a LeanQA problem) or
+        unclear; app_defects, scenario_problems and leanqa_problems list them apart, so a scenario mistake is not triaged as a
         bug of the app. A failure carries the element's box and styles (element) when there is one."""
         try:
             return json.dumps(run_json(core, run_id), ensure_ascii=False)
@@ -1880,9 +1969,21 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         first, never decide for them."""
         from .. import project_settings
 
+        changes = dict(changes or {})
+        # leanqa.yml blocks (signin, forms, scope, audits as a mapping, ...) are kept with the project, on top of
+        # its file: the same keys a run's settings take.
+        file_keys = set(projectfile.ProjectFile.model_fields) - {"source"}
+        for_file = {k: changes.pop(k) for k in list(changes)
+                    if k in file_keys and not (k == "audits" and isinstance(changes[k], list | str))}
         try:
             project = core.project(project_id)
-            cleaned = project_settings.clean(changes or {})
+            unknown = [k for k in changes if k not in project_settings.PROJECT_KEYS]
+            if unknown:
+                return (f"unknown setting {', '.join(map(repr, unknown))}. Project settings: "
+                        f"{', '.join(sorted(project_settings.PROJECT_KEYS))}. Project file blocks (leanqa.yml keys, "
+                        f"kept with this project): {', '.join(sorted(file_keys))}")
+            cleaned = project_settings.clean(changes)
+            overlay = _file_overlay(project, for_file) if for_file else None
         except (NotFound, ValueError) as exc:
             return str(exc)
         risky = [k for k, v in cleaned.items() if k in project_settings.NEEDS_CONSENT and v]
@@ -1895,12 +1996,20 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                 current.pop(key, None)
             else:
                 current[key] = value
+        if overlay is not None:
+            if overlay:
+                current["project_file"] = overlay
+            else:
+                current.pop("project_file", None)
+            log.info("project %s: project file blocks saved: %s", project_id, ", ".join(for_file))
         try:
             core.update_project(project_id, {"settings": current})
         except ValueError as exc:
             return str(exc)
-        return ("Saved for this project: " + ", ".join(f"{k}={json.dumps(v)}" for k, v in cleaned.items())
-                + ". Runs already going keep their settings; the next run uses these.")
+        saved = [f"{k}={json.dumps(v)}" for k, v in {**cleaned, **for_file}.items()]
+        return ("Saved for this project: " + ", ".join(saved) + ". Runs already going keep their settings; the next "
+                "run uses these" + (" (project file blocks apply over its leanqa.yml; a run's own settings win)"
+                                    if for_file else "") + ".")
 
     @mcp.tool()
     def get_ai_status() -> str:

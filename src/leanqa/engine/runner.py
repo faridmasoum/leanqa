@@ -35,6 +35,10 @@ class StepFailed(Exception):
     pass
 
 
+class ToolMissed(StepFailed):
+    """A check failed although the browser shows what it looked for: LeanQA's own lookup is wrong (cause "tool")."""
+
+
 class StepSkipped(Exception):
     pass
 
@@ -116,6 +120,14 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
                 break
         if roles and not cancelled:
             await _finish_group(ctx, current_role)
+        if not cancelled and ctx.spec is not None and ctx.spec.also_hosts:
+            from .checks import hosts
+
+            ctx.progress.set_phase("other hosts")
+            try:
+                await hosts.compare(ctx, session)
+            except Exception as exc:
+                ctx.log(f"comparing the other hosts stopped: {str(exc).splitlines()[0][:160]}", "warning")
     finally:
         await ctx.bar(session.page, status="finished", step="cancelled" if cancelled else "done")
         ctx.session = None
@@ -140,6 +152,7 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
     if not cancelled and not roles:
         await _report_pages_behind_signin(ctx)
     _deep_links(ctx)
+    await _storage_hint(ctx)
     if ctx.api_checks is not None and not cancelled:
         try:
             await ctx.api_checks.finish()
@@ -218,6 +231,8 @@ async def sign_in_as(ctx: RunContext, session: BrowserSession, role: str) -> str
     ctx.forms_tested.clear()
     ctx.acted.clear()
     ctx.redirects.clear()
+    if spec.storage_state and await _signed_in_from_state(ctx, session, role, spec):
+        return ""
     state, problem = auth.role_state(ctx, role, spec)
     if state is None:
         ctx.auth = auth.AuthState(skipped=True, role=role)
@@ -277,6 +292,45 @@ async def sign_in_as(ctx: RunContext, session: BrowserSession, role: str) -> str
     return ""
 
 
+async def _signed_in_from_state(ctx: RunContext, session: BrowserSession, role: str, spec: Any) -> bool:
+    """Sign in as a role from its storage-state file (signin.roles.<role>.storage_state): its cookies go into the
+    browser, and check_url must then open without a sign-in screen. False (the form is used) when it does not."""
+    import json as _json
+    from pathlib import Path as _Path
+
+    path = _Path(spec.storage_state).expanduser()
+    if not path.is_absolute() and ctx.project.get("path"):
+        path = _Path(ctx.project["path"]) / path
+    if not spec.check_url:
+        ctx.log(f"signin.roles.{role}.storage_state needs check_url (a page only this role can open) to prove it "
+                "works; using the sign-in form", "warning")
+        return False
+    try:
+        cookies = _json.loads(path.read_text(encoding="utf-8")).get("cookies") or []
+        await session.context.add_cookies(cookies)
+    except Exception as exc:
+        ctx.log(f"the storage state {path} for {role} could not be used ({str(exc).splitlines()[0][:160]}); using "
+                "the sign-in form", "warning")
+        return False
+    page = await session.acquire_page()
+    try:
+        url = ctx.resolve(spec.check_url)
+        await page.goto(url, wait_until="domcontentloaded")
+        await settle(page, quiet_ms=1500)
+        screen = await auth.detect(page, ctx, redirected=url_key(page.url) != url_key(url))
+        if screen is not None or auth.SIGNIN_PATH.search(urlsplit(page.url).path):
+            ctx.log(f"the storage state {path.name} for {role} is no longer signed in ({page.url}); using the "
+                    "sign-in form", "warning")
+            return False
+        ctx.auth = auth.AuthState(role=role, signed_in_at=page.url)
+        ctx.signed_in = True
+        ctx.identities[role] = await auth.verify_identity(page, ctx, role, spec)
+    finally:
+        await session.release_page(page)
+    ctx.log(f"signed in as {role} from the storage state {path.name} (no sign-in form, no captcha)")
+    return True
+
+
 async def _log_out(ctx: RunContext, session: BrowserSession) -> None:
     """End the previous role's session in the app itself (signin.logout_url), not only in the browser."""
     url = ctx.resolve(ctx.spec.signin.logout_url)
@@ -311,8 +365,36 @@ def _writes_summary(ctx: RunContext) -> dict[str, Any]:
         group["signin"] = group["signin"] and bool(write.get("signin"))  # only signing in sent it
         if write.get("status") is not None and write["status"] not in group["statuses"]:
             group["statuses"].append(write["status"])
-    return {"total": len(ctx.writes), "signin": sum(1 for w in ctx.writes if w.get("signin")), "grouped": sorted(grouped.values(), key=lambda g: -g["count"])[:100],
+    for write in ctx.writes:
+        group = grouped[(write["method"], write["path"])]
+        group["public"] = group.get("public", True) and bool(write.get("public"))
+    return {"total": len(ctx.writes), "signin": sum(1 for w in ctx.writes if w.get("signin")),
+            "public": sum(1 for w in ctx.writes if w.get("public")), "grouped": sorted(grouped.values(), key=lambda g: -g["count"])[:100],
             "items": [{k: v for k, v in w.items() if k != "url"} for w in ctx.writes[:200]]}
+
+
+# Steps that make the app do something: a scenario must check what the last of them led to.
+INTERACTIONS = {"click", "dblclick", "hover", "fill", "select", "check", "uncheck", "upload", "press"}
+
+
+def _checks_of(sequence: list[Step], steps: list[dict[str, Any]]) -> tuple[list[str], dict[str, Any] | None]:
+    """The checks that ran and passed (their labels), and the last interaction no check followed (None when every
+    interaction was followed by a check, or the scenario had none)."""
+    # steps that check something: explicit checks, waits for a named state, multi-page audits
+    checking = ASSERTIONS | {"wait_until"} | WIDE_STEPS
+    checks: list[str] = []
+    unchecked: dict[str, Any] | None = None
+    for record in steps:
+        number = record.get("index") or 0
+        if not 0 < number <= len(sequence) or record.get("status") not in ("passed", "healed"):
+            continue
+        action = sequence[number - 1].action
+        if action in checking:
+            checks.append(record["label"])
+            unchecked = None
+        elif action in INTERACTIONS:
+            unchecked = record
+    return checks, unchecked
 
 
 def _not_reached(scenario: Scenario, done: int, why: str) -> list[dict[str, Any]]:
@@ -617,7 +699,10 @@ ASSERTIONS = {"wait_for", "expect_text", "expect_no_text", "expect_url", "expect
               "expect_hidden", "expect_value", "expect_count", "expect_status", "expect_request", "expect_response"}  # checks that can show a refused form was the expected answer
 APP_MOUNT_S = 10.0  # how long a blank start page may take to fill in (a client-side app mounting late)
 BLANK_JS = ("() => !document.body || ((document.body.innerText || '').trim().length === 0 "
-            "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0)")
+            "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0 "
+            # a page drawn by web components: their open shadow roots hold the content
+            "&& !(window.__leanqa && window.__leanqa.roots().some((r) => (r.textContent || '').trim() "
+            "|| r.querySelector('img,svg,canvas,video,iframe,input,button'))))")
 
 
 async def preflight(ctx: RunContext, session: BrowserSession) -> None:
@@ -766,7 +851,16 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
                      "audit": "failed" if blocking else "passed", "blocking": blocking,
                      **({"roles": "failed" if roles_failed else "passed"} if declared_roles(ctx) else {})},
         **({"roles_failed": roles_failed} if roles_failed else {}),
+        # A role whose sign-in was blocked (a captcha, a missing secret): none of its scenarios tested anything.
+        **({"roles_not_tested": untested_roles} if (untested_roles := {
+            role: {"why": why, "scenarios": [r["name"] for r in results
+                                             if r["status"] == "skipped" and f"role “{role}”" in (r.get("error") or "")]}
+            for role, why in roles_failed.items()
+            if (ctx.identities.get(role) or {}).get("status") != "mismatch"}) else {}),
         "writes": _writes_summary(ctx),
+        # Which leanqa.yml this run read (or none): a run bound to a project without the file shows it here.
+        "project_file": ctx.spec.source if ctx.spec is not None else "",
+        "project_folder": bool(ctx.project.get("path")),
         **({"build": ctx.build} if ctx.build else {}),
         **({"identities": ctx.identities} if ctx.identities else {}),
         **({"not_reached": {k: v[:20] for k, v in not_reached.items() if v}}
@@ -819,8 +913,10 @@ def _scenario_counts(ctx: RunContext, results: list[dict[str, Any]]) -> dict[str
     def counts(rows: list[dict[str, Any]]) -> dict[str, Any]:
         skipped = sum(r["status"] == "skipped" for r in rows)
         failed = sum(r["status"] == "failed" for r in rows)
+        incomplete = [r["name"] for r in rows if r["status"] == "incomplete"]
         return {"total": len(rows), "passed": sum(r["status"] == "passed" for r in rows), "failed": failed,
-                **({"skipped": skipped} if skipped else {})}
+                **({"skipped": skipped} if skipped else {}),
+                **({"incomplete": len(incomplete), "incomplete_names": incomplete[:10]} if incomplete else {})}
 
     added = set(ctx.options.get("added") or [])
     own = [r for r in results if r["name"] not in added]
@@ -1018,11 +1114,13 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 # does a scenario that cannot run as written (its target is not on the page, it signs in twice).
                 by_model = source == "ai"
                 cause = record.get("cause") or "unclear"
+                if cause == "tool":
+                    ctx.log(f"step {number} failed on LeanQA's own lookup: medium, listed as a LeanQA problem")
                 if cause == "scenario":
                     ctx.log(f"step {number} failed because of how the scenario is written ({record['error'][:120]}"
                             "): medium, listed under scenario problems")
                 await ctx.add_issue(
-                    "assertion", "medium" if by_model or cause == "scenario" else "high",
+                    "assertion", "medium" if by_model or cause in ("scenario", "tool") else "high",
                     f"Scenario “{scenario.name}” failed at step {number}",
                     f"Step: {label}\n\n{record['error']}"
                     + ("\n\nThis scenario was written by a model. Check that the expectation itself is right "
@@ -1081,6 +1179,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
         ctx.expected_requests = []
         ctx.current_step = ""
         monitor.detach()
+        ended_on = "" if page.is_closed() else page.url
         await _refresh_session(ctx, session, page)
         await session.release_page(page)
         if ctx.base_url:
@@ -1089,10 +1188,19 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
 
     steps += _not_reached(scenario, len(steps), "an earlier step failed" if status == "failed" else
                           "the scenario was cancelled" if status == "cancelled" else "the scenario stopped")
+    checks, unchecked = _checks_of(sequence, steps)
+    if status == "passed" and unchecked:
+        # It did what it said, but nothing confirmed the result of its last action: not a pass.
+        status = "incomplete"
+        error = (f"no check after step {unchecked['index']} ({unchecked['label']}): the scenario ran, but nothing "
+                 "confirmed what that step should lead to. Add an expect_* step (or wait_until) after it")
+        ctx.log(f"“{scenario.name}”: incomplete, {error}")
     steps += teardown
     result = ctx.redact({
         "id": new_id(), "run_id": ctx.run_id, "scenario_id": scenario_id, "name": scenario.name, "source": source,
         "status": status, "duration_ms": int((time.time() - started) * 1000), "steps": steps, "error": error,
+        "checks": checks,
+        "host": urlsplit(ended_on).netloc if ended_on.startswith("http") else "",
     })
     ctx.db.insert("results", result)
     ctx.progress.scenario_ended(index)
@@ -1161,6 +1269,31 @@ def _explain(exc: Exception) -> str:
 
 
 
+ROUTE_SETTLE_MS = 2000  # how long goto waits for an app's router to stop changing the address
+ROUTE_QUIET_MS = 400  # ... the address must stay the same this long
+
+
+async def route_settled(page: Page, timeout_ms: int) -> bool:
+    """Wait until the address stops changing (a client-side router that redirects after loading) and the page's own
+    requests and DOM are quiet. True when it settled in time."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    url, since = page.url, time.monotonic()
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+        if page.url != url:
+            url, since = page.url, time.monotonic()
+        elif (time.monotonic() - since) * 1000 >= ROUTE_QUIET_MS:
+            break
+    else:
+        return False
+    try:
+        left = max(100, int((deadline - time.monotonic()) * 1000))
+        await page.evaluate(js.DOM_QUIET, {"quiet": 250, "max": min(left, 1500)})
+    except Exception:
+        pass
+    return True
+
+
 async def _wait_until(check, timeout_ms: int) -> bool:
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
@@ -1180,21 +1313,25 @@ async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], d
     limit = int(value.get("timeout_ms") or default_ms)
     began = time.monotonic()
 
-    async def body() -> str:
-        return await page.evaluate("() => document.body ? document.body.innerText : ''")
-
+    # Text is looked for where a person reads it: in the page and in its open shadow roots (a chat widget), and
+    # only where it is drawn (not hidden, not for screen readers only), like expect_text.
     if value.get("text"):
         wanted = str(value["text"])
         what = f"the text “{wanted}” to show"
 
         async def check() -> bool:
-            return wanted.lower() in (await body()).lower()
+            return await _text_state(page, wanted) == "shown"
     elif value.get("no_text"):
         wanted = str(value["no_text"])
         what = f"the text “{wanted}” to go away"
 
         async def check() -> bool:
-            return wanted.lower() not in (await body()).lower()
+            return await _text_state(page, wanted) != "shown"
+    elif value.get("settled"):
+        what = "the app's route to settle (the address unchanged and the page quiet)"
+
+        async def check() -> bool:
+            return await route_settled(page, 1000)
     elif value.get("url"):
         wanted = str(value["url"])
         what = f"the address to contain “{wanted}”"
@@ -1219,8 +1356,14 @@ async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], d
         if await _wait_until(check, int(slice_ms)):
             return f"{what.split(' to ')[0]} after {time.monotonic() - began:.1f}s"
         if time.monotonic() >= deadline:
-            raise StepFailed(f"waited {limit / 1000:g}s for {what}, but it did not happen (wait_until timeout_ms "
-                             f"waits longer, up to 300000)" + await _before(ctx, page))
+            message = (f"waited {limit / 1000:g}s for {what}, but it did not happen (wait_until timeout_ms "
+                       f"waits longer, up to 300000)")
+            if value.get("text") and await _missed(page, str(value["text"])):
+                ctx.log(f"wait_until: “{str(value['text'])[:60]}” is visible to the browser but not to LeanQA's "
+                        "text lookup: reported as a LeanQA problem", "warning")
+                raise ToolMissed(message + ". The browser does show this text, so LeanQA's own text lookup missed "
+                                 "it: a LeanQA problem, not the app's" + await _before(ctx, page))
+            raise StepFailed(message + await _before(ctx, page))
         await ctx.checkpoint()
 
 
@@ -1255,6 +1398,8 @@ def failure_cause(exc: BaseException, step: Step, error: str) -> str:
 
     if isinstance(exc, MissingSecret):
         return "scenario"
+    if isinstance(exc, ToolMissed):
+        return "tool"  # LeanQA's own lookup missed what the browser shows: not the app, not the scenario
     if "the page crashed" in error or re.search(r"answered with HTTP 5\d\d", error):
         return "app"
     if step.action in ASSERTIONS:
@@ -1287,6 +1432,21 @@ async def _text_box(page: Page, text: str) -> dict[str, Any] | None:
         return await page.evaluate(js.TEXT_BOX, text)
     except Exception:
         return None
+
+
+async def _browser_sees(page: Page, text: str) -> bool:
+    """Does the browser itself (Playwright's text lookup, which enters open shadow roots) show the text? Used after
+    LeanQA's own lookup failed, to tell its own miss from the app's."""
+    try:
+        return await page.get_by_text(text).first.is_visible()
+    except Exception:
+        return False
+
+
+async def _missed(page: Page, text: str) -> bool:
+    """LeanQA's lookup does not find the text at all, yet the browser shows it: LeanQA's miss. (Text LeanQA finds
+    but calls hidden, such as cut off by a panel, stays the app's: the browser counts clipped text as visible.)"""
+    return await _text_state(page, text) == "absent" and await _browser_sees(page, text)
 
 
 async def _text_state(page: Page, text: str) -> str:
@@ -1401,6 +1561,14 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                                  + (". If that is the expected answer, write goto: {path: ..., expect_status: "
                                     f"{status}}}" if status < 500 else ""))
             note = await _signin_on_the_way(page, ctx, monitor, wanted) or note
+            await route_settled(page, ROUTE_SETTLE_MS)  # an SPA router that moves the address right after loading
+            asked_path = urlsplit(wanted).path.rstrip("/") or "/"
+            landed_path = urlsplit(page.url).path.rstrip("/") or "/"
+            if ctx.same_origin(page.url) and ctx.same_origin(wanted) and landed_path != asked_path:
+                ctx.moved[landed_path] = ctx.moved.get(asked_path, asked_path)
+                where = landed_path + (f"?{urlsplit(page.url).query}" if urlsplit(page.url).query else "")
+                ctx.log(f"goto {asked_path}: the app moved to {where}")
+                note = "; ".join(filter(None, [note, f"the app moved to {where}"]))
             moved = _signin_page_left(ctx, wanted, page.url)
             if moved:
                 ctx.signin_redirect = moved
@@ -1528,6 +1696,12 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 box = await _text_box(page, text) if target is None else None
                 if box:
                     ctx.failure_element = box
+                if target is None and await _missed(page, text):
+                    ctx.log(f"expect_text: “{text[:60]}” is visible to the browser but LeanQA's lookup did not find "
+                            "it: reported as a LeanQA problem", "warning")
+                    raise ToolMissed(f"expected to see the text “{text}”: the browser shows it, but LeanQA's own "
+                                     "text lookup did not find it, a LeanQA problem, not the app's"
+                                     + await _before(ctx, page))
                 hidden = ""
                 if target is None and await _text_state(page, text) == "hidden":
                     why = (box or {}).get("hidden_by") or ("faded out, cut off, off the page or for screen readers "
@@ -1661,7 +1835,11 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 landed = page.url
                 if ctx.signed_in and auth.SIGNIN_PATH.search(urlsplit(landed).path):
                     raise StepFailed(session_ended(ctx, where))
-                raise StepFailed(f"no page could be opened starting from {where} (the browser is on {landed})")
+                why = _start_left_out(ctx, where, stay)
+                if why:
+                    ctx.log(f"crawl: the start page {where} was left out: {why}")
+                raise StepFailed(f"no page could be opened starting from {where} (the browser is on {landed})"
+                                 + (f": the start page {why}" if why else ""))
         case "audit":
             names = [value] if isinstance(value, str) else (value or None)
             for marker in [m for m in ctx.audited if m[0] == url_key(page.url)]:
@@ -1720,10 +1898,83 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
 PAGE_GIST_JS = """() => {
   const q = window.__leanqa;  // the first heading a person can see, not a hidden "Loading..." one
   const h = [...document.querySelectorAll('h1, h2')].find(e => !q || q.shown(e));
-  const text = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim();
+  // Text a person can read (not "Skip to content" for screen readers), and each open shadow root's on its own:
+  // a widget's text is not in the page's.
+  const text = q && document.body ? q.shownText(document.body, 400)
+    : (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim();
+  const roots = q ? q.roots() : [];
+  const shadow = roots.map(r => ({host: q.name(r.host), text: q.shownText(r, 200)})).filter(r => r.text).slice(0, 3);
   return {title: (document.title || 'no title').slice(0, 80),
-          heading: h ? h.innerText.trim().slice(0, 80) : '', text: text.slice(0, 400)};
+          heading: h ? h.innerText.trim().slice(0, 80) : '', text: text.slice(0, 400), roots: roots.length, shadow};
 }"""
+
+
+# Where uploaded files are served from: when they all fail, the file storage is not linked or served, not each
+# image broken (Laravel's public/storage link, WordPress uploads).
+STORAGE_PATH = re.compile(r"^/(storage|uploads|media|wp-content/uploads)/", re.I)
+
+
+async def _storage_hint(ctx: RunContext) -> None:
+    """Broken images under one storage folder on every page, or several of them: one environment hint instead of a
+    defect per image (a missing `php artisan storage:link` in a fresh worktree)."""
+    by_folder: dict[str, list[dict[str, Any]]] = {}
+    for issue in ctx.issues.values():
+        details = issue.get("details") or {}
+        resource = str(details.get("resource") or details.get("src") or "")
+        match = STORAGE_PATH.match(urlsplit(resource).path) if resource else None
+        if issue["kind"] == "image" and match and details.get("status") in (None, 403, 404) and ctx.same_origin(
+                resource):
+            by_folder.setdefault(match.group(1).lower(), []).append(issue)
+    def path_of(url: str) -> str:
+        return urlsplit(url).path.rstrip("/") or "/"
+
+    pages = {path_of(e.get("url") or "") for e in ctx.sitemap.values() if e.get("url")} | ctx.opened
+    for folder, issues in by_folder.items():
+        assets = sorted({str(i["details"].get("resource") or i["details"].get("src")) for i in issues})
+        seen = {path_of(p) for i in issues for p in [i["url"], *(i["details"].get("pages") or [])] if p}
+        everywhere = len(pages) >= 2 and len(seen) >= len(pages)
+        if len(assets) < 2 and not everywhere:
+            continue
+        statuses = sorted({i["details"]["status"] for i in issues if i["details"].get("status")})
+        for issue in issues:
+            ctx.issues.pop(issue["fingerprint"], None)
+            ctx.db.delete("issues", issue["id"])
+        ctx.log(f"{len(assets)} files under /{folder}/ failed ({', '.join(map(str, statuses)) or 'not loaded'}) on "
+                f"{len(seen)} pages: one environment hint instead of {len(issues)} broken images")
+        hint = "php artisan storage:link" if folder == "storage" else "the web server's alias for that folder"
+        await ctx.add_issue(
+            "environment", "low", f"Files under /{folder}/ are not served"
+            + (f" ({', '.join(map(str, statuses))})" if statuses else "") + f": {folder} link missing?",
+            f"{len(assets)} file(s) under /{folder}/ failed to load on {len(seen)} page(s). That is how a missing "
+            f"storage link or upload folder looks (a fresh checkout or worktree without {hint}), not a broken image "
+            "on each page. Fix the environment and run again.\n\nFiles: " + ", ".join(assets[:10]),
+            url=ctx.resolve(f"/{folder}/"),
+            details={"folder": folder, "assets": assets[:50], "statuses": statuses, "pages": sorted(seen)[:100],
+                     "environment": True},
+            fingerprint=f"environment|storage|{folder}",
+        )
+
+
+def _start_left_out(ctx: RunContext, url: str, stay: str) -> str:
+    """Why a crawl did not open its start page ("" when no rule left it out), naming a redirect that took it there.
+    ``stay`` is the crawl's stay_under."""
+    from ..projectfile import url_matches
+    from .safety import unsafe_url
+
+    path = urlsplit(url).path.rstrip("/") or "/"
+    source = ctx.moved.get(path)
+    came = f" (the app redirected there from {source})" if source else ""
+    if not ctx.same_origin(url):
+        return f"is on another site{came}"
+    if why := unsafe_url(url):
+        return f"is not opened: {why}"
+    if ctx.excluded(url):
+        return "is excluded by routes.exclude"
+    if not ctx.in_scope(url):
+        return f"is outside the run's paths ({', '.join(ctx.scope.get('paths') or [])}){came}"
+    if stay and not url_matches(stay, url):
+        return f"is outside stay_under ({stay}){came}"
+    return ""
 
 
 async def _signed_in_by_scenario(page: Page, ctx: RunContext) -> None:
@@ -1798,10 +2049,18 @@ async def _page_gist(page: Page) -> str:
         return ""
     parts = [p for p in (gist.get("title"), gist.get("heading")) if p]
     text = gist.get("text") or ""
+    inside = "".join(f"; inside {r['host']} (an open shadow root): «{_cut(r['text'], 160)}»"
+                     for r in gist.get("shadow") or [])
+    roots = int(gist.get("roots") or 0)
+    searched = (f" ({roots} open shadow root{'s' if roots != 1 else ''} searched too)"
+                if roots and not inside else "")
     if not text:
-        return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + ", and shows no text"
-    shown = text if len(text) <= 160 else text[:159].rsplit(" ", 1)[0] + "…"
-    return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + f", showing «{shown}»"
+        return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + ", and shows no text" + inside + searched
+    return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + f", showing «{_cut(text, 160)}»" + inside + searched
+
+
+def _cut(text: str, size: int) -> str:
+    return text if len(text) <= size else text[:size - 1].rsplit(" ", 1)[0] + "…"
 
 
 async def _fill_step(page: Page, ctx: RunContext, locator: Any, step: Step, text: str, timeout: int) -> str:
@@ -1968,6 +2227,8 @@ MAIN_EMPTY_JS = r"""() => {
   const text = (main.innerText || '').trim();
   const things = main.querySelectorAll('img,svg,canvas,video,iframe,input,button,select,textarea,table').length;
   if (text.length > 0 || things > 0) return '';
+  // a web component's content is in its shadow root, not in main's own text
+  if ([...main.querySelectorAll('*')].some((el) => el.shadowRoot && (el.shadowRoot.textContent || '').trim())) return '';
   return main.id ? '#' + main.id : (main.getAttribute('role') ? '[role=' + main.getAttribute('role') + ']' : main.tagName.toLowerCase());
 }"""
 
@@ -1982,6 +2243,10 @@ async def _crashed(page: Page, ctx: RunContext, step: Step, monitor: PageMonitor
         return (f"the page crashed: the app's code threw an uncaught exception ({errors[0][:400]})"
                 + (f", and {len(errors) - 1} more" if len(errors) > 1 else "")
                 + ". The step's own check passed, but a person would see a broken page.")
+    if step.action in ("click", "dblclick", "press"):
+        empty = await _empty_panel(page, ctx)
+        if empty:
+            return empty
     if step.action in ("goto", "reload") and page.url.startswith("http") and ctx.same_origin(page.url):
         try:
             await page.wait_for_function(f"() => !({MAIN_EMPTY_JS})()", timeout=1500)
@@ -1994,6 +2259,37 @@ async def _crashed(page: Page, ctx: RunContext, step: Step, monitor: PageMonitor
                 return (f"the page's main area ({empty}) is empty after loading: the app rendered nothing where its "
                         "content belongs (usually a script that failed while starting)")
     return ""
+
+
+PANEL_BUDGET_MS = 1000  # how long an opened panel may show only its header before it counts as empty
+PANEL_LOADING_MS = 10000  # ... and how long when it says it is loading
+
+
+async def _empty_panel(page: Page, ctx: RunContext) -> str:
+    """Why a click that opened a panel or dialog counts as failed: the panel stays empty (only its header, no
+    content, no loading sign) past PANEL_BUDGET_MS. ``""`` when there is no such panel or it filled in."""
+    began = time.monotonic()
+    found: dict[str, Any] | None = None
+    while True:
+        try:
+            found = await page.evaluate(js.EMPTY_PANEL)
+        except Exception:
+            return ""
+        if not found:
+            return ""
+        waited = (time.monotonic() - began) * 1000
+        if waited >= (PANEL_LOADING_MS if found.get("loading") else PANEL_BUDGET_MS):
+            break
+        await asyncio.sleep(0.2)
+    if found.get("loading"):
+        ctx.log(f"a panel opened by this step still says it is loading after {PANEL_LOADING_MS / 1000:g}s: not "
+                "judged as empty")
+        return ""
+    heading = f" «{found['heading']}»" if found.get("heading") else ""
+    ctx.log(f"the panel {found['empty']}{heading} stayed empty for {PANEL_BUDGET_MS / 1000:g}s after this step")
+    return (f"the panel this step opened ({found['empty']}{heading}) stayed empty: after "
+            f"{PANEL_BUDGET_MS / 1000:g}s it shows only its header, with no content and no sign of loading. A person "
+            "would see a blank panel")
 
 
 async def _crash_cause(monitor: PageMonitor, since: int) -> str:

@@ -199,6 +199,25 @@ def _without_empty(item: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in item.items() if not (v is None or (isinstance(v, str | list | dict) and not v))}
 
 
+def _element_changes(issues: list[dict[str, Any]], known: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Issues seen before whose affected elements changed: which were fixed, which remain, which are new. Only for
+    issues that keep every element (accessibility issues since round 11)."""
+    out = []
+    for issue in issues:
+        before = known.get(issue["stable"] or issue["fingerprint"])
+        now_elements = (issue.get("details") or {}).get("all_elements")
+        then_elements = ((before or {}).get("details") or {}).get("all_elements")
+        if before is None or now_elements is None or then_elements is None:
+            continue
+        fixed = [e for e in then_elements if e not in now_elements]
+        added = [e for e in now_elements if e not in then_elements]
+        if fixed or added:
+            out.append({"ref": issue.get("ref") or "", "title": issue["title"], "url": issue["url"],
+                        "fixed_elements": fixed, "remaining": now_elements, "added": added,
+                        "since_run": before.get("run_id") or ""})
+    return out
+
+
 class LeanQA:
     def __init__(self, settings: Settings | None = None, db: Database | None = None):
         self.base_settings = settings or get_settings()
@@ -676,6 +695,11 @@ class LeanQA:
         for_file, for_run = projectfile.split_settings(options.pop("settings", None))
         if for_run:
             options["project_settings"] = for_run  # this run only, over the project's own values
+        stored = (project.get("settings") or {}).get("project_file") or {}
+        if stored:  # leanqa.yml blocks saved with update_project_settings: over the file, under the run's settings
+            serverlock.log(self.settings.home, f"run of {project_id}: project file blocks from the project's "
+                           f"settings: {', '.join(stored)}")
+            for_file = projectfile._merge(stored, for_file)
         spec = projectfile.resolve(project.get("path") or "", for_file or None)
         if spec is not None:
             options["spec"] = {**spec.model_dump(), "source": spec.source}
@@ -1061,7 +1085,9 @@ class LeanQA:
                 started_app = await self._ensure_app(ctx)
                 started_app = await self._ensure_assets(ctx, started_app) or started_app
                 if ctx.spec is not None and ctx.spec.network.block_external:
-                    ctx.guard = NetworkGuard(ctx.base_url, ctx.spec.network.allow)
+                    # the app's other hosts (also_hosts) are the app too
+                    ctx.guard = NetworkGuard(ctx.base_url, [*ctx.spec.network.allow,
+                                                            *(urlsplit(u).hostname or "" for u in ctx.spec.also_hosts)])
                 self._set_status(run_id, project_id, "running")
                 if options.get("kind") == "load":
                     from .load.run import execute_load
@@ -1972,7 +1998,13 @@ class LeanQA:
                     row["stable"] = row["stable"] or row["fingerprint"]
         visited = set(((run.get("summary") or {}).get("visited")) or [])
         current = {i["stable"] or i["fingerprint"] for i in issues}
-        new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline]
+        # Nothing accepted: an issue an earlier run of the project already found (a run of other paths too) is
+        # known, not new; its latest sighting is what its elements are compared with.
+        earlier = self._earlier_sightings(run, current)
+        accepted = bool(baseline) and previous is None  # a baseline someone accepted decides alone what is new
+        new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline
+               and (accepted or (i["stable"] or i["fingerprint"]) not in earlier)]
+        changed = _element_changes(issues, {**earlier, **baseline})
         # Other plugins', trackers' and CDNs' problems, and the site's own (scope): counted, never in the default
         # answer.
         third = [i for i in new if issue_origin(i) == "third_party"]
@@ -1985,7 +2017,20 @@ class LeanQA:
                 "previous": previous["id"] if previous is not None else None, "new": new, "shown": shown,
                 "below": len(own) - len(shown),
                 "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third),
-                "site": len(site)}
+                "site": len(site), "changed": changed}
+
+    def _earlier_sightings(self, run: dict[str, Any], stables: set[str]) -> dict[str, dict[str, Any]]:
+        """The latest row of each of ``stables`` in the project's earlier runs (whatever paths they tested)."""
+        if not stables:
+            return {}
+        marks = ", ".join("?" for _ in stables)
+        rows = self.db.query(
+            f"SELECT * FROM issues WHERE project_id = ? AND run_id != ? AND created_at < ? AND stable IN ({marks}) "
+            "ORDER BY created_at DESC", [run["project_id"], run["id"], run["created_at"], *stables])
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            out.setdefault(row["stable"], row)
+        return out
 
     def _previous_run(self, run: dict[str, Any]) -> dict[str, Any] | None:
         """The latest finished run of the same project before ``run`` that tested the same part of it (the same

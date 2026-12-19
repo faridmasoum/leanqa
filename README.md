@@ -146,7 +146,7 @@ All local, no AI. Details, severities and false-positive notes: [docs/checks.md]
 | Steps that wait | A disabled main button (read to the end, tick every item, add an entry, answer) is enabled the way a person would, then pressed, so the pages behind it are tested |
 | Behaviour | Unknown-address (404) handling, first render on a slow network, back / forward / reload, links that do nothing when clicked, app routes that fail when reloaded or shared |
 | API | The app's own API calls, seen from the pages: leaked stack traces, SQL errors and server paths, secrets in JSON answers (password hashes, keys, card numbers), invalid JSON, errors reported with HTTP 200, slow calls, the account's data served without sign-in; with your consent, a broken JSON body to each write endpoint (a crash instead of 400 is reported). Documented endpoints (OpenAPI / Swagger) that no page called are listed as untested |
-| Performance | Largest contentful paint, layout shift, time to first byte, page weight |
+| Performance | Largest contentful paint, layout shift, time to first byte, page weight (timings from a local development server such as `php -S` are reported as information only) |
 | Dialogs | Install prompts, cookie banners, newsletters, tours and error dialogs are named, reported once and closed so the page under them is tested; unknown ones go to a text model or are flagged |
 | Visual regression | Screenshots compared with accepted baselines, with a diff image |
 | Load and stress | Many simulated visitors at once: `smoke`, `load`, `stress` (step up until a threshold breaks: the breaking point), `spike` (and the recovery time), `soak` (slowing down over time) and `burst` (the same request at the same instant: races and double submissions). Percentiles per second, the rate at which HTTP 429 starts and which proxy sent it, optionally what a real browser page feels under that load |
@@ -170,7 +170,11 @@ wheel) and `click_links` (open pages through their link).
 Every report says what was **not** checked as clearly as what was. For each page: how it was opened
 (click or address), which checks ran, and which did not and why (a page limit, a denied permission, a
 client-side route with no load timings to measure). A report ends with `SCOPE COMPLETE` or
-`SCOPE INCOMPLETE`, and `get_coverage(run_id)` lists every gap. Silence never means “fine”.
+`SCOPE INCOMPLETE`, and `get_coverage(run_id)` lists every gap. Silence never means “fine”: a role whose
+sign-in was blocked (a captcha) is reported as **NOT TESTED** with its skipped scenarios. Findings in the
+header, navigation or footer every page shares are reported once for the site, a finding seen after a click
+names that click, and when some elements of an issue were fixed since the last run the report says how many
+remain.
 
 ## How AI is used (and how little)
 
@@ -318,7 +322,10 @@ companion extension, and export all of them as a plain pytest + Playwright file
 (`GET /api/projects/{id}/export.py`), so there is no lock-in. Beyond clicks, a scenario can expect a status
 (`goto: {path: /settings, expect_status: 403}`), send HTTP requests with the role's session and save values from
 the answer (`request`), fill fields inside iframes (`frame:`), and pay with Stripe test cards on test-mode pages
-(`stripe_test_pay`). Full format: [docs/scenarios.md](docs/scenarios.md).
+(`stripe_test_pay`). Widgets drawn in an open shadow root (a chat widget, a web component) are reached by every
+target and text check, and an SPA route that moves after loading is waited for (`wait_until: {settled: true}`).
+A journey whose last click or fill is not followed by a check is reported as **incomplete**, not passed.
+Full format: [docs/scenarios.md](docs/scenarios.md).
 
 ## Works with your stack
 

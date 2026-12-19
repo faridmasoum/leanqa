@@ -185,6 +185,13 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
             origin_host = (urlsplit(origin).hostname or "").lower()
             if not origin.startswith("chrome-extension://") and origin_host not in allowed_hosts and "*" not in allowed_hosts:
                 return JSONResponse({"detail": "cross-site requests are not accepted"}, status_code=403)
+        if request.url.path.rstrip("/") == "/mcp" and request.method == "GET":
+            # No server-to-client stream here (stateless, JSON answers): the MCP spec's answer is 405, which clients
+            # take as "POST only". The library's 406 for a JSON-only Accept made some clients give up.
+            serverlock.log(core.settings.home, f"GET /mcp (Accept: {request.headers.get('accept', '')[:60]}): "
+                           "answered 405, POST only")
+            return JSONResponse({"detail": "this MCP endpoint takes POST only (JSON answers, no event stream)"},
+                                status_code=405, headers={"Allow": "POST"})
         return await call_next(request)
 
     @app.exception_handler(NotFound)
