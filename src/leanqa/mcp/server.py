@@ -277,6 +277,8 @@ CAUSES = {"app": "app defects (the app did not do what the scenario checks)",
           "scenario": "scenario problems (the scenario cannot run as written: fix the scenario, not the app)",
           "tool": "LeanQA problems (the browser shows what the check looked for, but LeanQA missed it: not the "
                   "app's fault, please report it)",
+          "environment": "environment problems (the address did not answer fully twice: a gateway, tunnel or "
+                         "network, not the app's code; run again)",
           "unclear": "unclear (look at the step's error)"}
 
 
@@ -323,6 +325,7 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
         "scenario_problems": [f["name"] for f in failures if f["cause"] == "scenario"]
         + [i["title"] for i in new if i["kind"] == "locator"],
         "leanqa_problems": [f["name"] for f in failures if f["cause"] == "tool"],
+        "environment_problems": [f["name"] for f in failures if f["cause"] == "environment"],
         "findings": {"new_on_changed_pages": [item(i) for i in touched], "new_elsewhere": [item(i) for i in rest],
                      "known": compare["open"] if compare is not None else None,
                      "fixed": len(compare["fixed"]) if compare is not None else None,
@@ -590,7 +593,7 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     by_cause: dict[str, list[dict[str, Any]]] = {}
     for result in failed:
         by_cause.setdefault(failure_cause(result)[0], []).append(result)
-    for cause in ("app", "scenario", "tool", "unclear"):
+    for cause in ("app", "scenario", "tool", "environment", "unclear"):
         group = by_cause.get(cause) or []
         if not group:
             continue
@@ -911,7 +914,8 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
                         wait_seconds: int = 45, approve_side_effects: bool = False, panel_url: str = "",
                         settings: Any = None, unattended: bool = False, paths: Any = None, checks: Any = None,
                         selector: str = "", follow_links: bool = False, secrets: dict[str, str] | None = None,
-                        changed_files: Any = None, only_changed: bool = False, include_json: bool = False) -> str:
+                        changed_files: Any = None, only_changed: bool = False, include_json: bool = False,
+                        save_scenarios: bool = False) -> str:
     """Shared by the MCP tool and the REST endpoint for agents without MCP."""
     if not url or not url.startswith(("http://", "https://")):
         return "Give the URL where the app is running, including http:// (for example http://localhost:3000)."
@@ -1005,11 +1009,31 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         }, secrets=_secrets(secrets))
     except ValueError as exc:
         return str(exc)
+    kept = ""
+    if custom and save_scenarios:
+        saved = _save_given(core, project["id"], custom)
+        kept = f"Saved {saved} scenario{'s' if saved != 1 else ''} to the project (run_project runs them)."
+    elif custom:
+        kept = "Scenarios not saved (save_scenarios=true)."
     await _wait(core, run["id"], wait_seconds)
     report = run_report(core, run["id"], panel_url)
+    if kept:  # after the report: its first line carries the run id
+        report += "\n" + kept
     if include_json and core.run(run["id"])["status"] not in ACTIVE:
         report += "\nJSON: " + json.dumps(run_json(core, run["id"]), ensure_ascii=False)
     return "\n".join([*notes, report]) if notes else report
+
+
+def _save_given(core: LeanQA, project_id: str, scenarios: list[Any]) -> int:
+    """Keep the scenarios an agent passed in the project: one with the same name is replaced, not doubled."""
+    from .. import serverlock
+
+    known = {row["name"]: row for row in core.scenarios(project_id) if row["source"] == "agent"}
+    for scenario in scenarios:
+        row = known.get(scenario.name)
+        core.save_scenario(project_id, scenario.to_yaml(), source="agent", scenario_id=row["id"] if row else None)
+    serverlock.log(core.settings.home, f"test_website: saved {len(scenarios)} given scenario(s) to {project_id}")
+    return len(scenarios)
 
 
 def _when(ts: Any) -> str:
@@ -1404,7 +1428,8 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                            unattended: bool = False, paths: list[str] | None = None, checks: list[str] | None = None,
                            selector: str = "", follow_links: bool = False,
                            secrets: dict[str, str] | None = None, changed_files: list[str] | None = None,
-                           only_changed: bool = False, include_json: bool = False) -> str:
+                           only_changed: bool = False, include_json: bool = False,
+                           save_scenarios: bool = False) -> str:
         """Test a running web app in a real browser and get a short defect report.
 
         To test only part of the project (exactly that, nothing else is opened):
@@ -1435,13 +1460,15 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
               tested first, and new issues are split into those on those pages and the rest (shared layout).
               only_changed=true tests only those pages.
         include_json: also return the result as one JSON line (same as get_run_summary).
+        save_scenarios: also keep the scenarios given in the project (one of the same name is replaced), so
+              run_project and later runs include them. Default: they run once and are not saved.
         """
         return await delegate_test(core, url=url, goal=goal, scenarios=scenarios, project_path=project_path,
                                    wait_seconds=wait_seconds, approve_side_effects=approve_side_effects,
                                    panel_url=panel_url, settings=settings, unattended=unattended, paths=paths,
                                    checks=checks, selector=selector, follow_links=follow_links, secrets=secrets,
                                    changed_files=changed_files, only_changed=only_changed,
-                                   include_json=include_json)
+                                   include_json=include_json, save_scenarios=save_scenarios)
 
     @mcp.tool()
     async def connect(project_path: str = "", url: str = "", capabilities: list[str] | None = None,
@@ -2093,6 +2120,20 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             return "Scenario not found."
         core.db.delete("scenarios", scenario_id)
         return "Deleted."
+
+    @mcp.tool()
+    def delete_project(project_id: str) -> str:
+        """Delete a project with its runs, issues and scenarios (only when the user asks): for a project bound to
+        an old or wrong address. Its folder and files are not touched."""
+        from .. import serverlock
+
+        try:
+            project = core.project(project_id)
+        except NotFound:
+            return "Project not found."
+        core.delete_project(project_id)
+        serverlock.log(core.settings.home, f"delete_project: {project_id} ({project['name']}, {project['base_url']})")
+        return f"Deleted project {project_id} ({project['name']}, {project['base_url'] or 'no address'})."
 
     @mcp.tool()
     def clear_baseline(project_id: str) -> str:

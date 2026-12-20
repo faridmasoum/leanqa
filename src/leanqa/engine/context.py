@@ -169,12 +169,21 @@ class RunContext:
     expected_requests: list[dict[str, Any]] = field(default_factory=list)
     # The page's answers since the scenario started (method, path, status, time), for expect_request.
     responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
+    # Paths of the app the page itself called successfully while not signed in (a guest cart, a chat session):
+    # evidence that the route is meant to be public (api_access).
+    called_signed_out: set[str] = field(default_factory=set)
+    # The address a goto step is opening: a gateway status on that load is the runner's to judge (it tries once
+    # more, then names the environment), not an app issue.
+    opening: str = ""
     # (method, url) -> the first 2 KB a refused request answered, to show in a failed expect_response
     response_bodies: dict[tuple[Any, str], str] = field(default_factory=dict)
     answered_ok: set[tuple[str, str]] = field(default_factory=set)  # (method, path) answered < 400 in this run
     opened: set[str] = field(default_factory=set)  # paths the scenarios opened (also when not audited)
     concurrent: int = 0  # other runs that tested the same address while this one ran
     password_filled: bool = False  # a scenario step typed into a password field (it may be signing in itself)
+    # What this scenario's fill steps typed (not secrets): a text check that finds only the scenario's own
+    # message echoed on the page (a chat bubble) has not seen the app answer.
+    typed: list[str] = field(default_factory=list)
     scenario_signed_in: bool = False  # ... and the password field went away after: the scenario signed in
     current_step: str = ""  # 'step 3 (click Save)' while a scenario step runs: the page state a finding was taken in
     expected_error: bool = False  # the step expected an error page: no crash check, no audit of it
@@ -771,6 +780,9 @@ def issue_origin(issue: dict[str, Any]) -> str:
         return details["origin"]
     return "third_party" if details.get("third_party") else "own"
 
+
+# A proxy's or tunnel's error pages (Cloudflare answers 52x): they come and go, the app's code is not behind them.
+GATEWAY_STATUSES = {502, 503, 504, *range(520, 531)}
 
 SITE_KINDS = {"security", "seo", "perf"}  # about the site as a whole: its server, headers, cookies, speed
 ELEMENT_KINDS = {"a11y", "layout", "image", "link", "form", "interaction", "i18n", "visual"}

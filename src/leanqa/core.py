@@ -683,9 +683,17 @@ class LeanQA:
                 "screenshot_file": str(self.settings.artifacts_dir / row["screenshot"]) if row.get("screenshot")
                 else "",
                 "evidence": _without_empty(evidence),
+                # Other plugins', the theme's or trackers' issues keep their severity, but never count toward
+                # the run's result: said on each, so a high from a tracker is not read as the project's.
+                **({"counted": False, "not_counted_because": "third party (not this project's code)"
+                    if item_origin == "third_party" else "the site as a whole (server, headers)"}
+                   if item_origin != "own" else {}),
             }))
-        out.sort(key=lambda i: order.index(i["severity"]))
-        return {"run_id": run_id, "status": run["status"], "count": len(out), "issues": out}
+        rank = {"own": 0, "site": 1, "third_party": 2}
+        out.sort(key=lambda i: (rank.get(i.get("origin") or "own", 0), order.index(i["severity"])))
+        by_origin = {o: sum(1 for i in out if (i.get("origin") or "own") == o) for o in rank}
+        return {"run_id": run_id, "status": run["status"], "count": len(out),
+                "by_origin": {o: n for o, n in by_origin.items() if n}, "issues": out}
 
     def progress(self, run_id: str, run: dict[str, Any] | None = None) -> dict[str, Any]:
         """How far a run is and how long it will still take (see engine.progress)."""
@@ -1431,8 +1439,14 @@ class LeanQA:
         if not command or not project.get("path"):
             if await self._ask_ai_for_target(ctx, f"nothing answers at {url} and no start command is known"):
                 return await self._ensure_app(ctx)
+            source = (project.get("settings") or {}).get("base_url_source") or "auto"
+            where = ("you set it" if source == "user" else
+                     "it was read from the project's code (.env, compose), not given by anyone")
+            serverlock.log(self.settings.home, f"run of {project['id']}: nothing answers at {url} ({source} address)")
             raise RuntimeError(
-                f"nothing answers at {url}. Start the application, or set a start command for this project."
+                f"nothing answers at {url}, the address stored for project {project['id']} ({where}). Start the "
+                "application, or test the address it really runs at: pass it as url to test_website or connect, "
+                "or set it with set_project_context(base_url=...)."
             )
         if launcher.is_compose_command(command):
             return await self._start_compose(ctx, command)

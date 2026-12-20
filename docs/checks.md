@@ -340,7 +340,7 @@ only when no name is known does nothing start.
 
 | Finding | Kind | Severity |
 |---|---|---|
-| A step of a scenario failed (with a screenshot of the moment) | assertion | high; medium when the scenario cannot run as written (`details.cause: scenario`) |
+| A step of a scenario failed (with a screenshot of the moment) | assertion | high; medium when the scenario cannot run as written (`details.cause: scenario`) or the address did not answer twice behind a gateway or tunnel (`details.cause: environment`) |
 | A scenario could not run (for example its setup steps failed) | assertion | high |
 | A target was found only by healing ("Test target changed") | locator | low |
 | An `ask_vision` question was answered "no" | the step fails | (assertion, high) |

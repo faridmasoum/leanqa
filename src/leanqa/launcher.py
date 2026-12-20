@@ -74,7 +74,8 @@ async def probe(url: str, *, root_expected: bool = False, transport: httpx.Async
         result.reason = (f"{url} is Vite's asset server (it shows the “Laravel + Vite” placeholder), "
                          "not the application")
         return result
-    if response.status_code in (502, 503, 504):
+    if response.status_code in (502, 503, 504) or 520 <= response.status_code <= 530:
+        # 52x: a tunnel or CDN (Cloudflare) that could not reach the server behind it, as 502 for a proxy
         result.reason, result.retry = f"{url} answers {response.status_code}: the server behind it is not ready", True
         return result
     if response.status_code == 404 and root_expected:

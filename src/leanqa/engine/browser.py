@@ -68,6 +68,17 @@ _KEEP_STORAGE = """((stores, gen) => { try {
 } catch (e) {} })"""
 
 
+def _only_known(state: dict[str, Any], known: dict[str, Any]) -> dict[str, Any]:
+    """``state`` with only the storage keys ``known`` has (per origin; cookies are kept whole)."""
+    keys = {item["origin"]: {i["name"] for i in item.get("localStorage", [])} for item in known.get("origins", [])}
+    origins = [{**item, "localStorage": [i for i in item.get("localStorage", []) if i["name"] in keys[item["origin"]]]}
+               for item in state.get("origins", []) if item.get("origin") in keys]
+    session_keys = {o: set(items) for o, items in (known.get("session_storage") or {}).items()}
+    session = {o: {k: v for k, v in items.items() if k in session_keys.get(o, set())}
+               for o, items in (state.get("session_storage") or {}).items()}
+    return {**state, "origins": origins, "session_storage": {o: i for o, i in session.items() if i}}
+
+
 def watch_only(settings: Settings) -> bool:
     """Whether a run keeps its window watch-only: only a window a person can see and touch is locked."""
     return settings.lock_input and (bool(settings.cdp_url) or not settings.headless)
@@ -192,8 +203,10 @@ class BrowserSession:
         return True
 
     # --- session (signed-in state) ----------------------------------------
-    async def remember_state(self) -> None:
-        """Keep the signed-in session so every scenario starts signed in without signing in again."""
+    async def remember_state(self, *, known_only: bool = False) -> None:
+        """Keep the signed-in session so every scenario starts signed in without signing in again.
+        ``known_only`` (after a scenario): the newest values of the keys kept at sign-in (a rotated token), but no
+        key a scenario added (a chat widget's conversation), so the next scenario does not start inside it."""
         state: dict[str, Any] = await self.context.storage_state()  # type: ignore[assignment]
         session_store: dict[str, dict[str, str]] = {}
         if self.page is not None and not self.page.is_closed() and self.page.url.startswith("http"):
@@ -205,6 +218,8 @@ class BrowserSession:
             except Exception:
                 pass
         state["session_storage"] = session_store
+        if known_only and self.saved_state:
+            state = _only_known(state, self.saved_state)
         self.saved_state = state
         await self._keep_storage(state)
 
@@ -217,6 +232,20 @@ class BrowserSession:
             pass
         await self._keep_storage(state)
         self.saved_state = state
+
+    async def fresh_start(self, origin: str = "") -> None:
+        """A clean start for one scenario (fresh: true): a new tab (sessionStorage belongs to it) and no storage on
+        any origin the run stored something on. A signed-in run keeps its session: its cookies come back and the
+        keys kept at sign-in are filled in again."""
+        origins = {origin} if origin else set()
+        try:
+            state: dict[str, Any] = await self.context.storage_state()  # type: ignore[assignment]
+            origins |= {item["origin"] for item in state.get("origins", []) if item.get("origin", "").startswith("http")}
+        except Exception:
+            pass
+        await self._fresh_tab()
+        for each in sorted(origins):
+            await self.reset_state(each)
 
     async def _keep_storage(self, state: dict[str, Any]) -> None:
         stores: dict[str, dict[str, dict[str, str]]] = {}
@@ -284,6 +313,12 @@ class BrowserSession:
                 cdp = await self.context.new_cdp_session(page)
                 kinds = RESETTABLE_SIGNED_IN if self.saved_state else "all"
                 await cdp.send("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": kinds})
+                try:  # sessionStorage is the tab's: "all" above does not reach it
+                    await cdp.send("DOMStorage.enable")
+                    await cdp.send("DOMStorage.clear", {"storageId": {"securityOrigin": origin,
+                                                                      "isLocalStorage": False}})
+                except Exception:
+                    pass
                 await cdp.detach()
         except Exception:
             pass

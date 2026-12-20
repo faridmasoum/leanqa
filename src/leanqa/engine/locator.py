@@ -180,11 +180,71 @@ async def _first_match(locators: list[Locator], nth: int | None, want_visible: b
                     return candidate
             except Exception:
                 continue
+        if not skip_inert:  # a check: a host of no size whose widget is drawn is there for a person
+            for index in range(min(count, 8)):
+                candidate = locator.nth(index)
+                try:
+                    if await candidate.evaluate(js.DRAWN_HOST, timeout=1000):
+                        return candidate
+                except Exception:
+                    continue
     return None
+
+
+async def _hidden_reason(locators: list[Locator]) -> str:
+    """Why the first element that matches is not drawn ("has no size (0x0)", "display: none on ..."); "" when
+    nothing matches or it cannot be told."""
+    for locator in locators:
+        try:
+            if await locator.count():
+                return str(await locator.first.evaluate(js.HIDDEN_BY, timeout=1000) or "")
+        except Exception:
+            continue
+    return ""
+
+
+FIELD_MARK = "data-leanqa-field"
 
 
 async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: int | None = None,
                   want_visible: bool = True, heal: bool = True, acting: bool = False, kind: str = "") -> Resolved:
+    found = await _resolve(page, target, ctx, timeout_ms=timeout_ms, want_visible=want_visible, heal=heal,
+                           acting=acting, kind=kind)
+    if kind == "field" and not found.frame and not found.healed.startswith("the same field"):
+        # Marked, so the same field is found again in this run when the app changes its placeholder or label
+        # (a chat box that says "Type your message…", then "Search…").
+        try:
+            await found.locator.evaluate(f"(e, v) => e.setAttribute('{FIELD_MARK}', v)",
+                                         _field_key(target), timeout=1000)
+        except Exception:
+            pass
+    return found
+
+
+def _field_key(target: Target) -> str:
+    import hashlib
+
+    return hashlib.sha1(target.key().encode()).hexdigest()[:12]
+
+
+async def _same_field(page: Page, target: Target, ctx: RunContext) -> Resolved | None:
+    """The field this target found earlier in the run, still on the page and editable, though its placeholder or
+    label changed. Only that very element: never a guess at another field."""
+    locator = page.locator(f"[{FIELD_MARK}='{_field_key(target)}']")
+    try:
+        if not await locator.count() or not await locator.first.is_visible() or not await locator.first.is_editable():
+            return None
+        now = await locator.first.evaluate("e => e.getAttribute('placeholder') || e.getAttribute('aria-label') || "
+                                           "(e.labels && e.labels[0] ? e.labels[0].innerText : '') || ''")
+    except Exception:
+        return None
+    what = f"its placeholder or label is now “{now.strip()[:60]}”" if now.strip() else "it no longer has that name"
+    ctx.log(f"{target.describe()}: the same field as earlier in this run, though {what}")
+    return Resolved(locator.first, healed=f"the same field as earlier in this run; {what}")
+
+
+async def _resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: int | None = None,
+                   want_visible: bool = True, heal: bool = True, acting: bool = False, kind: str = "") -> Resolved:
     timeout_ms = timeout_ms if timeout_ms is not None else ctx.settings.step_timeout_ms
     deadline = time.monotonic() + timeout_ms / 1000
     testid_attr = testid_attribute(ctx)
@@ -259,6 +319,16 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             raise TargetNotFound(f"no such enabled control: {target.describe()} is inside an inert region ({region}), "
                                  "so nobody can click, focus or type into it until the app opens that region. "
                                  "Open it first (a step before this one), or target the control that is in use")
+    if not heal and want_visible and not target.frame:
+        hidden = await _hidden_reason(locators)
+        if hidden:  # it is there, only not drawn: say so instead of "not found"
+            ctx.log(f"{target.describe()} is in the page but not drawn: {hidden}")
+            raise TargetNotFound(f"could not find element: {target.describe()} as a visible element; it is in the "
+                                 f"page, but not drawn where a person sees it ({hidden})")
+    if kind == "field" and heal and not target.frame and modal is None:
+        same = await _same_field(page, target, ctx)
+        if same is not None:
+            return same
     if heal and target.words() and not target.frame:
         healed = await _heal(page, target, ctx, kind)
         if healed is not None:

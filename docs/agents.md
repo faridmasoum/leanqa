@@ -91,7 +91,7 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 |---|---|
 | `connect(project_path?, url?, capabilities?, context?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
 | `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. |
-| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
+| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?, save_scenarios?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
 | `validate_scenarios(scenarios)` | Check scenarios (YAML, step names, values) without opening a browser. |
 | `get_run_summary(run_id)` | A finished run as JSON: verdicts for scenarios and audit, failed scenarios, new findings on the changed pages and elsewhere. |
 | `wait_run(run_id, wait_seconds?)` | Wait for a run without spending tokens: returns when it finishes or needs input. |
@@ -108,6 +108,7 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 | `get_scenario_format()` | The scenario YAML format (call once, then write scenarios yourself). |
 | `analyze_project(path)` | Read a project folder (stack, start command, routes, tests) and register it. |
 | `list_projects()` | Projects known to LeanQA and their last result. |
+| `delete_project(project_id)` | Delete a project with its runs, issues and scenarios (only when the user asks), for a project left on an old or wrong address. Its folder is not touched. |
 | `list_scenarios(project_id)` | Scenarios of a project. |
 | `add_scenario(project_id, scenario_yaml)` | Save a journey so it runs on every future run. |
 | `run_project(project_id, scenario_ids?, wait_seconds?, approve_side_effects?, secrets?, settings?, unattended?, changed_files?, routes?, only_changed?, paths?, checks?, selector?, follow_links?)` | Run a project's saved scenarios, or only one part of it. With a `leanqa.yml` or `settings`, it starts the app, signs in per role and stops the app itself. |
@@ -145,6 +146,8 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
   needs the user's consent through `update_project_settings`.
 - `changed_files` (with `project_path`): the files your change touched. Their pages are tested first,
   and new issues are split into those on those pages and the rest (the shared layout).
+- `save_scenarios`: `true` stores the given scenarios in the project, so `run_project` and later runs have
+  them. By default they run once and are not kept; the report's last line says which.
 - `include_json`: also return the result as one `JSON:` line, the same as `get_run_summary`. It holds
   `resolved_plan` (the scenarios, which ones LeanQA added, the paths, checks and pages opened). "Scenarios:
   x/y" counts only your scenarios; any LeanQA added (a scope's crawl, changed pages) are counted apart.
@@ -224,9 +227,10 @@ earlier) does not bind to it: the folder gets a project of its own, and the answ
 report the build (commit and branch) of the folder you named.
 
 `get_run_summary` lists failed scenarios by cause: `app_defects` (the app did not do what the scenario
-checks) and `scenario_problems` (the scenario cannot run as written: a target that is not on the page,
-a fill on something that is not a field, sign-in steps while already signed in). Each failure has
-`cause` (`app | scenario | unclear`) and, when there is one, `element`: the element's box and its
+checks), `scenario_problems` (the scenario cannot run as written: a target that is not on the page,
+a fill on something that is not a field, sign-in steps while already signed in) and
+`environment_problems` (the address did not answer fully twice: a tunnel's or proxy's error page, a load
+that timed out; run again). Each failure has `cause` (`app | scenario | tool | environment | unclear`) and, when there is one, `element`: the element's box and its
 display, visibility and opacity, and what hides it. Scenario problems are reported at medium severity.
 
 ## Without MCP: plain HTTP

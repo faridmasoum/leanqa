@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import ConsoleMessage, Page, Request, Response
 
-from ..context import RunContext, url_key
+from ..context import GATEWAY_STATUSES, RunContext, url_key
 from ..netwatch import NetWatch
 
 # A post to a sign-in or sign-out address starts or ends a session: listed with the writes, not a data change.
@@ -244,6 +244,8 @@ class PageMonitor:
         if request.resource_type in ("document", "xhr", "fetch"):
             if status < 400:
                 self.ctx.answered_ok.add((request.method, urlsplit(response.url).path or "/"))
+                if (not self.ctx.signed_in or self.ctx.signed_out_scenario) and request.resource_type != "document":
+                    self.ctx.called_signed_out.add(urlsplit(response.url).path or "/")
             self.ctx.responses.append({"method": request.method, "url": response.url, "status": status,
                                        "path": urlsplit(response.url).path or "/", "t": time.time()})
         if status < 400 or any(noise in response.url for noise in NOISE):
@@ -256,6 +258,11 @@ class PageMonitor:
         if request.resource_type == "document" and request.frame == self.page.main_frame and \
                 status in self.ctx.expected_status.get(url_key(response.url), ()):
             return  # the scenario said this page must answer with this status (goto expect_status)
+        if self.ctx.opening and request.resource_type == "document" and request.frame == self.page.main_frame \
+                and status in GATEWAY_STATUSES:
+            self.ctx.log(f"HTTP {status} from a gateway on {_short(response.url)} while opening it: retried by the "
+                         "step, not an app issue")
+            return
         rtype = request.resource_type
         retry_after = None
         try:

@@ -535,6 +535,7 @@ class Scenario(BaseModel):
     viewport: str = "desktop"
     role: str = ""  # a role declared in the project file (signin.roles); "" = signed out, or the only account
     signed_in: bool = True  # False: starts signed out, and nothing signs in for it (it tests the sign-in itself)
+    fresh: bool = False  # True: no storage or tab of earlier scenarios (a chat widget's saved conversation)
     steps: list[Step]
     setup: list[Step] = Field(default_factory=list)  # run first, like steps
     teardown: list[Step] = Field(default_factory=list)  # run last, also when a step failed
@@ -596,6 +597,10 @@ class Scenario(BaseModel):
         if not isinstance(signed_in, bool):
             raise ScenarioError("signed_in is true or false (false: the scenario starts signed out and signs in "
                                 "itself, if it needs to)")
+        fresh = data.get("fresh", False)
+        if not isinstance(fresh, bool):
+            raise ScenarioError("fresh is true or false (true: the scenario starts with no storage left by earlier "
+                                "scenarios, in a new tab; a signed-in run stays signed in)")
         if not signed_in and str(data.get("role") or "").strip():
             raise ScenarioError("a scenario with a role is signed in as that role; signed_in: false cannot go with it")
         return cls(
@@ -610,6 +615,7 @@ class Scenario(BaseModel):
             variables={str(k): v for k, v in variables.items()},
             each=[{str(k): v for k, v in row.items()} for row in each],
             signed_in=signed_in,
+            fresh=fresh,
         )
 
     @classmethod
@@ -628,6 +634,8 @@ class Scenario(BaseModel):
             data["role"] = self.role
         if not self.signed_in:
             data["signed_in"] = False
+        if self.fresh:
+            data["fresh"] = True
         if self.variables:
             data["variables"] = self.variables
         if self.each:
@@ -643,7 +651,7 @@ class Scenario(BaseModel):
         return yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True, width=100)
 
 
-SCENARIO_KEYS = {"name", "description", "tags", "viewport", "role", "signed_in", "auto_signin", "steps", "setup",
+SCENARIO_KEYS = {"name", "description", "tags", "viewport", "role", "signed_in", "auto_signin", "fresh", "steps", "setup",
                  "teardown", "variables", "each", "id", "enabled", "source", "origin"}
 
 

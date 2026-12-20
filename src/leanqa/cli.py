@@ -450,6 +450,38 @@ baseline_app = typer.Typer(help="Issues accepted once are not reported as new ag
 app.add_typer(baseline_app, name="baseline")
 
 
+projects_app = typer.Typer(help="The projects LeanQA knows: list them, delete one bound to a wrong address.")
+app.add_typer(projects_app, name="projects")
+
+
+@projects_app.command("list")
+def projects_list() -> None:
+    """Every project: id, name, address and folder."""
+    from .core import LeanQA
+
+    core = LeanQA(get_settings())
+    for project in core.db.query("SELECT id, name, base_url, path FROM projects ORDER BY created_at"):
+        console.print(f"{project['id']}  {escape(project['name'])}  {project['base_url'] or '-'}  "
+                      f"{escape(project['path'] or '-')}")
+
+
+@projects_app.command("rm")
+def projects_rm(project_id: str = typer.Argument(..., help="The project's id (leanqa projects list).")) -> None:
+    """Delete a project with its runs, issues and scenarios. Its folder is not touched."""
+    from . import serverlock
+    from .core import LeanQA, NotFound
+
+    core = LeanQA(get_settings())
+    try:
+        project = core.project(project_id)
+    except NotFound:
+        console.print(f"[red]no project {project_id}[/]")
+        raise typer.Exit(2) from None
+    core.delete_project(project_id)
+    serverlock.log(core.settings.home, f"cli projects rm: {project_id} ({project['base_url']})")
+    console.print(f"deleted project {project_id} ({escape(project['name'])}, {project['base_url'] or 'no address'})")
+
+
 @baseline_app.command("accept")
 def baseline_accept(
     target: str = typer.Argument(..., help="Project folder or URL."),

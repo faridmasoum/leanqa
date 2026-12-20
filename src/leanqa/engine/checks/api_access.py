@@ -118,13 +118,28 @@ async def run(ctx: RunContext) -> dict[str, Any]:
     spec = settings(ctx)
     analysis = ctx.project.get("analysis") or {}
     routes, source = await asyncio.to_thread(wordpress_live.rest_routes, ctx.base_url, analysis)
-    routes = [r for r in routes if not public(spec.public, r["path"])][:MAX_ROUTES]
+    if "could not be read" in source or "lists none of the code's namespaces" in source:
+        ctx.notice("rest-index-unread", "The REST index was not used: only routes found in the code were checked",
+                   f"api_access looked in {source}.", url=ctx.resolve("/wp-json/"))
+    routes = [r for r in routes if not public(spec.public, r["path"])]
+    # Public by the code's own word (permission_callback __return_true) or because the page called it signed out
+    # (a guest cart, a chat session): not a leak, so not called as one. The project file's list still wins.
+    by_code = {r["path"] for r in analysis.get("routes") or [] if isinstance(r, dict) and r.get("public")}
+    by_visitor = {r["path"] for r in routes if any(path_matches(r["path"], p) for p in ctx.called_signed_out)}
+    public_found = {r["path"]: ("public (by code)" if r["path"] in by_code or r.get("public")
+                                else "public (called by the visitor page)")
+                    for r in routes if r["path"] in by_code or r.get("public") or r["path"] in by_visitor}
+    for path, why in public_found.items():
+        ctx.log(f"api_access: {path} is {why}: not checked as a leak")
+    routes = [r for r in routes if r["path"] not in public_found][:MAX_ROUTES]
     if spec.public:
         ctx.log(f"api_access: {len(spec.public)} public route patterns from {ctx.spec.source if ctx.spec else '?'}")
     if not routes:
-        ctx.log(f"api_access: no REST routes of the project found (looked in {source})")
-        ctx.mark_untested("/wp-json/", "api_access: no REST routes of the project were found")
-        return {"routes": 0, "source": source}
+        what = ("every REST route found is public" if public_found else
+                f"no REST routes of the project were found (looked in {source})")
+        ctx.log(f"api_access: {what}")
+        ctx.mark_untested("/wp-json/", f"api_access: {what}")
+        return {"routes": 0, "source": source, **({"public": public_found} if public_found else {})}
     jars = {role: _cookie_jar(cookies) for role, cookies in ctx.role_cookies.items()}
     roles = list(ctx.spec.signin.roles) if ctx.spec is not None else []
     owner = spec.owner or (roles[0] if roles else next(iter(jars), ""))
@@ -148,6 +163,10 @@ async def run(ctx: RunContext) -> dict[str, Any]:
                     "calls are checked", "warning")
         open_routes = 0
         for route in routes:
+            if not [m for m in methods if m in route["methods"]]:
+                ctx.mark_untested(route["path"], f"api_access: it takes {', '.join(route['methods'])} only, and "
+                                                 "audits.api_access.methods is read (methods: all also sends writes)")
+                continue
             matrix: list[dict[str, Any]] = []
             for method in [m for m in methods if m in route["methods"]]:
                 if owner_identity is not None and method in wordpress_live.READ_METHODS:
@@ -169,7 +188,7 @@ async def run(ctx: RunContext) -> dict[str, Any]:
     ctx.log(f"api_access: {len(routes)} REST routes × {len(identities)} identities from {source}; "
             f"{open_routes} answer an identity below the owner")
     return {"routes": len(routes), "open": open_routes, "identities": [i["name"] for i in identities],
-            "source": source}
+            "source": source, **({"public": public_found} if public_found else {})}
 
 
 def public(patterns: list[str], path: str) -> bool:
@@ -198,7 +217,8 @@ async def _report(ctx: RunContext, route: dict[str, Any], matrix: list[dict[str,
              for m in matrix]
     await ctx.add_issue(
         "api", severity, f"REST route answers callers below its owner: {route['path']}",
-        f"{route['path']} belongs to “{owner or 'the signed-in user'}”, yet it answered "
+        (f"{route['path']} belongs to “{owner}”, yet it answered " if owner else
+         f"{route['path']} is not listed as public, yet it answered ")
         + "; ".join(who[:6]) + ". Only 401 or 403 is expected. If the route is meant to be public, list it under "
         "audits.api_access.public."
         + (" Needs review: the public list (audits.api_access.public) was empty in this run, so LeanQA cannot tell "

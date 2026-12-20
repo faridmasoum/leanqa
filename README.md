@@ -259,7 +259,8 @@ pages a role may not open are a note, not an issue.
 
 **Only the project's own issues count.** `scope.scripts` (the project's scripts) and `scope.selectors` (what it
 draws) decide what is the project's: every issue carries `origin` (`own`, `third_party` or `site`) in every
-export, and only `own` issues decide pass/fail. Other plugins, the theme and trackers are grouped apart.
+export, and only `own` issues decide pass/fail. Other plugins, the theme and trackers are listed after
+the project's own, each marked `counted: false` with the reason, so a tracker's `high` is not read as the project's.
 
 **Testing one part, exactly.** When a user asks to test only a page, a feature or a component, the agent
 passes `paths`, `checks`, `selector` and `follow_links`:
@@ -330,6 +331,11 @@ A journey whose last click or fill is not followed by a check is reported as **i
 A check that something is gone can require it to stay so (`stable_ms`), for screens that blank while they load;
 when such a check passes while the page is still loading, the report says so. `get_run_summary` lists every
 screenshot of the run with its file path.
+Each run starts with clean browser storage, and `fresh: true` gives one scenario a new tab with nothing stored
+(a chat that remembers the last conversation). A text check whose only match is the message the scenario typed
+is reported as weak evidence. A gateway or tunnel error on `goto` is tried once more and, if it stays, is
+reported as an **environment** problem, not an app defect. Scenarios given to `test_website` run once unless
+`save_scenarios: true` keeps them in the project.
 Full format: [docs/scenarios.md](docs/scenarios.md).
 
 ## Works with your stack
@@ -360,6 +366,7 @@ leanqa analyze path/to/project
 | `leanqa run ... [--secret NAME=value] [--env-file .leanqa.env]` | Sign-in values for this run only, never stored. |
 | `leanqa load <folder-or-url> [--kind smoke\|load\|stress\|spike\|soak\|burst] [--users N] [--duration S] [--path /p] [--p95 MS] [--errors 0.01] [--profile NAME] [--yes]` | Run a load or stress test. Exit 1 when a threshold broke, 2 when it could not run. |
 | `leanqa analyze <folder> [--json]` | Describe a project: stack, start command, routes, tests. |
+| `leanqa projects list` / `leanqa projects rm <id>` | List the projects LeanQA knows, or delete one (with its runs and scenarios) that was left on a wrong address. |
 | `leanqa doctor` | Check the installation. |
 | `leanqa install-browser` | Download the Chromium LeanQA drives. |
 | `leanqa mcp` | Serve MCP over stdio. |

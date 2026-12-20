@@ -946,6 +946,43 @@ TEXT_SHOWN = r"""
 }
 """
 
+# A box of no size whose content is drawn (a chat widget's shadow host, a wrapper of fixed children): a person
+# sees the widget, so a check that waits for the host is satisfied. Playwright's is_visible says no.
+DRAWN_HOST = r"""
+(el) => {
+  const q = window.__leanqa;
+  const r = el.getBoundingClientRect();
+  if (r.width >= 1 && r.height >= 1) return false;
+  if (getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden') return false;
+  let seen = 0;
+  for (const root of [el.shadowRoot, el].filter(Boolean)) {
+    for (const child of root.querySelectorAll('*')) {
+      if (++seen > 400) return false;
+      const b = child.getBoundingClientRect();
+      if (b.width >= 1 && b.height >= 1 && (!q || q.shown(child))) return true;
+    }
+  }
+  return false;
+}
+"""
+# Why an element that is in the page is not visible ("" when it is), for a check that waited for it.
+HIDDEN_BY = r"""(el) => { const q = window.__leanqa; return q ? q.hiddenBy(el) : ''; }"""
+
+# Whether a shown text is anything more than what the scenario typed, echoed back (a chat bubble with the
+# visitor's own message). "app": a shown place whose text is not one of the typed values; "echo": shown only in
+# places whose text is a typed value (give or take a short label); "none": not shown at all.
+TEXT_BEYOND_TYPED = r"""
+([needle, typed]) => {
+  const q = window.__leanqa;
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const leaves = (q.textLeaves(needle) || []).filter(q.shown);
+  if (!leaves.length) return 'none';
+  const mine = typed.map(norm).filter(Boolean);
+  const echo = (el) => { const t = norm(el.innerText || el.textContent); return mine.some((m) => t.includes(m) && t.length <= m.length + 24); };
+  return leaves.some((el) => !echo(el)) ? 'app' : 'echo';
+}
+"""
+
 # Where a text stands, for a failed check: the box and styles of the first place it stands, and why it is hidden.
 TEXT_BOX = r"""
 (needle) => {

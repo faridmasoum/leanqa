@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import html
 import shutil
 from pathlib import Path
 from typing import Any
@@ -105,6 +106,7 @@ class AgentTest(BaseModel):
     secrets: dict[str, str] | None = None
     changed_files: Any = None
     only_changed: bool = False
+    save_scenarios: bool = False
 
 
 class RunSetup(BaseModel):
@@ -136,6 +138,14 @@ class AgentAnswer(BaseModel):
 
 
 SHUTDOWN_S = 20.0  # how long stopping runs, apps and the browser may take when the server stops
+
+
+# What an agent that reached this server, but has no LeanQA tools, needs to know: where MCP is, how to add it,
+# and the plain HTTP calls that work without it.
+AGENT_HELP = ("MCP (streamable HTTP, POST): /mcp on this server; add it to your agent's MCP configuration as a server "
+              "named leanqa (or run `leanqa mcp` for stdio), then restart the agent so the tools appear. Without MCP: "
+              "POST /api/agent/connect {project_path, url}, POST /api/agent/test {url, scenarios, checks, ...}, GET "
+              "/api/agent/runs/{id}. Full guide: GET /llms.txt.")
 
 
 def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> FastAPI:
@@ -190,8 +200,8 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
             # take as "POST only". The library's 406 for a JSON-only Accept made some clients give up.
             serverlock.log(core.settings.home, f"GET /mcp (Accept: {request.headers.get('accept', '')[:60]}): "
                            "answered 405, POST only")
-            return JSONResponse({"detail": "this MCP endpoint takes POST only (JSON answers, no event stream)"},
-                                status_code=405, headers={"Allow": "POST"})
+            return JSONResponse({"detail": "this MCP endpoint takes POST only (JSON answers, no event stream)",
+                                 "connect": AGENT_HELP}, status_code=405, headers={"Allow": "POST"})
         return await call_next(request)
 
     @app.exception_handler(NotFound)
@@ -745,6 +755,7 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
         return HTMLResponse(
             "<h1>LeanQA is running</h1><p>The web panel has not been built. Run <code>npm install && npm run build"
             "</code> in <code>web/</code>, or use the API at <a href='/api/docs'>/api/docs</a>.</p>"
+            f"<h2>Coding agents</h2><p>{html.escape(AGENT_HELP)}</p>"
         )
 
     return app

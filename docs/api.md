@@ -66,7 +66,7 @@ that found it.
 **RunIssue** (`GET /api/runs/{id}/issues`, also `list_issues(run_id, format='json')`): `{id, row_id, severity,
 rule, kind, title, url, selector, selectors, role, roles, origin, status, scenario, evidence}`. `id` is `#ref`
 (stable across runs; `get_issue` takes it), `row_id` the database row; `selector` is the first affected element
-(`selectors` all of them); `role` the first role that found it (`""` signed out); `evidence` holds `description`,
+(`selectors` all of them); an issue whose `origin` is not `own` has `counted: false` and `not_counted_because` (it keeps its severity but never decides the run's result); `role` the first role that found it (`""` signed out); `evidence` holds `description`,
 `screenshot` (an `/artifacts/...` URL) and the detail keys that prove the finding (`html`, `resource`, `status`,
 `payload`, `covered_by`...). Sorted worst first.
 
@@ -115,7 +115,7 @@ rule, kind, title, url, selector, selectors, role, roles, origin, status, scenar
 | POST | `/api/runs/{id}/hide-bar` | `{by?}` | `{ok}`: the person hid the test bar; turns `show_bar` off and is reported to the agent |
 | DELETE | `/api/runs/{id}` | | `{ok}` |
 | GET | `/api/runs/{id}/report.html` \| `.xml` \| `.json` | | file |
-| GET | `/api/runs/{id}/issues` | `?min_severity=&role=&origin=` | `{run_id, status, count, issues: [RunIssue]}` (404 for an unknown run) |
+| GET | `/api/runs/{id}/issues` | `?min_severity=&role=&origin=` | `{run_id, status, count, by_origin, issues: [RunIssue]}`: the project's own issues first, then the site's, then third parties' (404 for an unknown run) |
 | POST | `/api/runs/{id}/baseline` | `{issue_ids?}` | `{accepted}` (later runs report only new issues) |
 | POST | `/api/runs/{id}/setup` | `{start_app?, submit_forms?, signin?}` | answers the run's `run_setup` permission |
 | GET | `/api/issues?project_id=&run_id=&severity=&kind=&status=` | | Issue[] (without `run_id`: each project's latest finished run) |

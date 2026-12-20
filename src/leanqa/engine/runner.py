@@ -15,7 +15,7 @@ from playwright.async_api import Page
 from ..ai.router import parse_json
 from ..db import new_id
 from ..scenarios import scope as scoping
-from ..scenarios.model import SCOPED_TEXT, VIEWPORTS, Scenario, Step, statuses
+from ..scenarios.model import SCOPED_TEXT, SECRET_FIELD, VIEWPORTS, Scenario, Step, statuses
 from . import auth, fields, human, js, overlays, steps
 from .auth import session_ended
 from .browser import BrowserManager, BrowserSession
@@ -23,7 +23,7 @@ from .checks import flows
 from .checks.forms import forms_allowed, fuzz_forms
 from .checks.monitor import PageMonitor
 from .checks.page import audit_page
-from .context import RunCancelled, RunContext, issue_origin, route_key, url_key
+from .context import GATEWAY_STATUSES, RunCancelled, RunContext, issue_origin, route_key, url_key
 from .crawler import BrowserGone, _body_excerpt, crawl, is_closed_error, settle
 from .locator import KINDS, TargetNotFound, build_locators, resolve, testid_attribute
 
@@ -37,6 +37,12 @@ class StepFailed(Exception):
 
 class ToolMissed(StepFailed):
     """A check failed although the browser shows what it looked for: LeanQA's own lookup is wrong (cause "tool")."""
+
+
+class EnvironmentProblem(StepFailed):
+    """The address did not answer fully twice (a gateway or tunnel error, a load that never finished): neither the
+    app's code nor the scenario (cause "environment")."""
+
 
 
 class StepSkipped(Exception):
@@ -74,6 +80,10 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
         else:
             await signin(ctx, session)
         ctx.progress.set_phase("scenarios")
+        if ctx.base_url:  # what the start page and signing in stored is not the first scenario's starting state
+            parts = urlsplit(ctx.base_url)
+            await session.reset_state(f"{parts.scheme}://{parts.netloc}")
+            ctx.log(f"storage of {parts.netloc} cleared before the first scenario (the sign-in, if any, is kept)")
         current_role = ""
         failed_roles = ctx.failed_roles
         for index, (scenario_id, source, scenario) in enumerate(scenarios, 1):
@@ -107,6 +117,11 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
                     result = _skipped(ctx, scenario_id, source, scenario, index, len(scenarios),
                                       f"role “{scenario.role}” could not sign in: {failed_roles[scenario.role]}")
                     break
+                if scenario.fresh and scenario.signed_in:
+                    origin = f"{urlsplit(ctx.base_url).scheme}://{urlsplit(ctx.base_url).netloc}" if ctx.base_url \
+                        else ""
+                    await session.fresh_start(origin)
+                    ctx.log(f"“{scenario.name}” starts fresh: a new tab, no storage of earlier scenarios")
                 run_one = _run_signed_out if not scenario.signed_in else _run_scenario
                 result = await run_one(ctx, session, scenario_id, source, scenario, index, len(scenarios))
                 if result["status"] == "cancelled" or attempt or await session.alive():
@@ -1026,6 +1041,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.viewport = scenario.viewport
     ctx.page_actions, ctx.variables, ctx.last_status = [], dict(scenario.variables), None
     ctx.idle_click, ctx.scenario_moved, ctx.signin_redirect = "", False, ""
+    ctx.typed = []
     sequence = scenario.run_steps  # setup, then steps; the teardown runs after them, whatever happened
     if "ai" in scenario.tags:
         source = "ai"
@@ -1160,7 +1176,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                     ctx.log(f"step {number} failed because of how the scenario is written ({record['error'][:120]}"
                             "): medium, listed under scenario problems")
                 await ctx.add_issue(
-                    "assertion", "medium" if by_model or cause in ("scenario", "tool") else "high",
+                    "assertion", "medium" if by_model or cause in ("scenario", "tool", "environment") else "high",
                     f"Scenario “{scenario.name}” failed at step {number}",
                     f"Step: {label}\n\n{record['error']}"
                     + ("\n\nThis scenario was written by a model. Check that the expectation itself is right "
@@ -1285,7 +1301,7 @@ async def _refresh_session(ctx: RunContext, session: BrowserSession, page: Page)
     if SIGNIN_PATH.search(urlsplit(page.url).path):
         return
     try:
-        await session.remember_state()
+        await session.remember_state(known_only=True)
     except Exception:
         pass
 
@@ -1394,8 +1410,16 @@ async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], d
         subject = f"the text “{wanted}”"
         what = f"{subject} to show"
 
+        echoed = {"seen": False}
+
         async def check() -> bool:
-            return await _text_state(page, wanted) == "shown"
+            if await _text_state(page, wanted) != "shown":
+                return False
+            if not _typed_holding(ctx, wanted):
+                return True
+            where = await _beyond_typed(page, ctx, wanted)  # the scenario typed it: its echo does not count
+            echoed["seen"] = where == "echo"
+            return where == "app"
     elif value.get("no_text"):
         wanted = str(value["no_text"])
         subject = f"the text “{wanted}”"
@@ -1441,6 +1465,8 @@ async def _wait_until_step(page: Page, ctx: RunContext, value: dict[str, Any], d
             if value.get("no_text"):
                 note += await _passed_while_busy(page, ctx, f"wait_until no_text “{value['no_text']}”", stable)
             return note
+        if time.monotonic() >= deadline and value.get("text") and echoed["seen"]:
+            return f"{subject} after {time.monotonic() - began:.1f}s; " + _echo_note(ctx, page, wanted, "wait_until")
         if time.monotonic() >= deadline:
             message = (f"waited {limit / 1000:g}s for {what}{held}, but it did not happen (wait_until timeout_ms "
                        f"waits longer, up to 300000)")
@@ -1486,6 +1512,8 @@ def failure_cause(exc: BaseException, step: Step, error: str) -> str:
         return "scenario"
     if isinstance(exc, ToolMissed):
         return "tool"  # LeanQA's own lookup missed what the browser shows: not the app, not the scenario
+    if isinstance(exc, EnvironmentProblem):
+        return "environment"  # the address did not answer fully, twice: a gateway, tunnel or network
     if "the page crashed" in error or re.search(r"answered with HTTP 5\d\d", error):
         return "app"
     if step.action in ASSERTIONS:
@@ -1535,6 +1563,35 @@ async def _missed(page: Page, text: str) -> bool:
     return await _text_state(page, text) == "absent" and await _browser_sees(page, text)
 
 
+def _typed_holding(ctx: RunContext, text: str) -> list[str]:
+    """The values this scenario typed that contain ``text``: a check for it may be matched by the echo alone."""
+    needle = " ".join(text.lower().split())
+    return [t for t in ctx.typed if needle and needle in " ".join(t.lower().split())]
+
+
+async def _beyond_typed(page: Page, ctx: RunContext, text: str) -> str:
+    """"app" when the text is shown somewhere other than the scenario's own echoed input, "echo" when only there,
+    "none" when not shown. Without a typed value that holds it, any shown place counts ("app")."""
+    typed = _typed_holding(ctx, text)
+    if not typed:
+        return "app"
+    try:
+        return str(await page.evaluate(js.TEXT_BEYOND_TYPED, [text, typed]))
+    except Exception:
+        return "app"
+
+
+def _echo_note(ctx: RunContext, page: Page, text: str, step: str) -> str:
+    """A text check passed only on what the scenario itself typed: said in the note and as a notice."""
+    note = (f"weak evidence: the only “{text[:60]}” on the page is the text this scenario typed ({step}), echoed "
+            "back; nothing the app wrote contains it. Check for a text only the app writes, or use "
+            "{text: ..., within: TARGET, last: 1} on the app's replies")
+    ctx.log(f"{step}: “{text[:60]}” matched only the scenario's own typed text", "warning")
+    ctx.notice("matched-own-input", "A text check passed only on the scenario's own typed message",
+               f"In “{ctx.scenario}”, {note}.", url=page.url)
+    return note
+
+
 async def _text_state(page: Page, text: str) -> str:
     """Where a text stands on the page: "shown", "hidden" (in the page, but not drawn where a person can read
     it) or "absent"."""
@@ -1560,7 +1617,7 @@ async def _scope_shows(page: Page, target: Any, ctx: RunContext) -> str:
     if target is None:
         return ""
     shown = " ".join((await _scoped_text(page, target, ctx) or "").split())
-    return f". It shows «{shown[:159] + '…' if len(shown) > 160 else shown}»" if shown else ". It shows no text"
+    return f". It shows «{_ends(shown, 60, 240)}»" if shown else ". It shows no text"
 
 
 def _matches(actual: str, expected: str) -> bool:
@@ -1621,7 +1678,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 response = await page.goto(wanted, wait_until="domcontentloaded")
                 ctx.nav_kind[url_key(page.url)] = "address"
             else:
-                response, _how = await human.open_page(page, ctx, wanted)
+                response = await _open_with_retry(page, ctx, wanted)
             status = response.status if response is not None else None
             ctx.last_status = status
             if expected is not None:
@@ -1685,8 +1742,20 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
         case "click":
             watch = await _watch_click(page, locator, monitor)
             flicker = await _flicker_start(page, ctx)
-            await _blocked_says_by_what(page, locator, lambda: _unblocked(
-                page, ctx, lambda: human.click(page, locator, ctx, timeout=timeout)))  # type: ignore[arg-type]
+            nav = _NavWatch(page)
+            try:
+                # The click does not wait for the navigation it starts (a sign-in POST can take longer than the
+                # step timeout): that wait is the navigation timeout's, below.
+                await _blocked_says_by_what(page, locator, lambda: _unblocked(
+                    page, ctx, lambda: human.click(page, locator, ctx, timeout=timeout,  # type: ignore[arg-type]
+                                                   no_wait_after=True)))
+            except Exception as exc:
+                if not nav.started and page.url == nav.url:
+                    nav.stop()
+                    raise
+                ctx.log(f"click: “{str(exc).splitlines()[0][:120]}” after the page had started to navigate: the "
+                        "click worked", "warning")
+            note = "; ".join(filter(None, [note, await nav.finish(ctx)]))
             if await _click_did_nothing(page, ctx, monitor, watch):
                 ctx.idle_click = ctx.current_step or "the click before"
                 note = "; ".join(filter(None, [note, "nothing happened after this click (no request, no navigation, "
@@ -1703,6 +1772,8 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 page, locator, ctx, timeout=timeout))  # type: ignore[arg-type]
         case "fill":
             note = await _fill_step(page, ctx, locator, step, "" if value is None else str(value), timeout) or note
+            if value not in (None, "") and not SECRET_FIELD.search(step.target.describe()):  # type: ignore[union-attr]
+                ctx.typed.append(str(value)[:300])
             try:
                 if (await locator.get_attribute("type") or "").lower() == "password":  # type: ignore[union-attr]
                     ctx.password_filled = True  # the scenario is signing in by itself: see _signed_in_by_scenario
@@ -1769,17 +1840,26 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 record["screenshot"] = shot
         case "expect_text":
             text = str(value)
+            echoed = {"seen": False}
             async def has_text() -> bool:
                 if target is not None:
                     return text.lower() in (await _scoped_text(page, target, ctx) or "").lower()
                 state = await _text_state(page, text)
+                if state == "shown" and _typed_holding(ctx, text):
+                    # the scenario typed it: only a place other than its own echoed message proves the app
+                    where = await _beyond_typed(page, ctx, text)
+                    echoed["seen"] = where == "echo"
+                    return where == "app"
                 if state != "absent":
                     return state == "shown"
                 try:  # not in the page's own text: inside a web component, which the text lookup reaches
                     return await page.get_by_text(text).first.is_visible()
                 except Exception:
                     return False
-            if not await _wait_until(has_text, timeout):
+            found = await _wait_until(has_text, timeout)
+            if not found and echoed["seen"]:  # shown, but only in the scenario's own message: a weak pass
+                note = _echo_note(ctx, page, text, "expect_text")
+            elif not found:
                 if target is not None and await _scoped_text(page, target, ctx) is None:
                     raise StepFailed(f"expected to see the text “{text}”, but {_no_region(target)}"
                                      + await _before(ctx, page))
@@ -2002,12 +2082,14 @@ PAGE_GIST_JS = """() => {
   const h = [...document.querySelectorAll('h1, h2')].find(e => !q || q.shown(e));
   // Text a person can read (not "Skip to content" for screen readers), and each open shadow root's on its own:
   // a widget's text is not in the page's.
-  const text = q && document.body ? q.shownText(document.body, 400)
+  // The start and the end: in a chat or a log the newest lines are at the end, and they are what a failure is about.
+  const ends = (t) => t.length <= 400 ? t : t.slice(0, 120) + ' \u2026 ' + t.slice(-600);
+  const text = q && document.body ? q.shownText(document.body, 20000)
     : (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim();
   const roots = q ? q.roots() : [];
-  const shadow = roots.map(r => ({host: q.name(r.host), text: q.shownText(r, 200)})).filter(r => r.text).slice(0, 3);
+  const shadow = roots.map(r => ({host: q.name(r.host), text: ends(q.shownText(r, 20000))})).filter(r => r.text).slice(0, 3);
   return {title: (document.title || 'no title').slice(0, 80),
-          heading: h ? h.innerText.trim().slice(0, 80) : '', text: text.slice(0, 400), roots: roots.length, shadow};
+          heading: h ? h.innerText.trim().slice(0, 80) : '', text: ends(text), roots: roots.length, shadow};
 }"""
 
 
@@ -2151,18 +2233,34 @@ async def _page_gist(page: Page) -> str:
         return ""
     parts = [p for p in (gist.get("title"), gist.get("heading")) if p]
     text = gist.get("text") or ""
-    inside = "".join(f"; inside {r['host']} (an open shadow root): «{_cut(r['text'], 160)}»"
+    inside = "".join(f"; inside {r['host']} (an open shadow root): «{_ends(r['text'], 60, 240)}»"
                      for r in gist.get("shadow") or [])
     roots = int(gist.get("roots") or 0)
     searched = (f" ({roots} open shadow root{'s' if roots != 1 else ''} searched too)"
                 if roots and not inside else "")
     if not text:
         return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + ", and shows no text" + inside + searched
-    return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + f", showing «{_cut(text, 160)}»" + inside + searched
+    return (f" ({' / '.join(dict.fromkeys(parts))})" if parts else "") + f", showing «{_ends(text, 60, 240)}»" \
+        + inside + searched
 
 
 def _cut(text: str, size: int) -> str:
     return text if len(text) <= size else text[:size - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _ends(text: str, head: int, tail: int) -> str:
+    """A long text as its start and its end: a chat's or a log's newest lines are last, and a failure is about
+    them. Short text is kept whole."""
+    text = " ".join(text.split())
+    if len(text) <= head + tail + 20:
+        return text
+    if "\u2026" in text:  # already cut in the page: keep its start and the end
+        first, _, last = text.partition(" \u2026 ")
+    else:
+        first, last = text, text
+    end = last[-tail:]
+    end = end.split(" ", 1)[1] if " " in end[:40] else end
+    return f"{_cut(first, head).removesuffix('…')} … {end}"
 
 
 async def _fill_step(page: Page, ctx: RunContext, locator: Any, step: Step, text: str, timeout: int) -> str:
@@ -2275,6 +2373,112 @@ async def _watch_click(page: Page, locator: Any, monitor: PageMonitor) -> dict[s
     except Exception:
         pass
     return watch
+
+
+async def _open_with_retry(page: Page, ctx: RunContext, wanted: str) -> Any:
+    """Open an address the way a person does. A load that times out, or a gateway's error page (a tunnel such as
+    Cloudflare's answering 52x, a proxy's 502), is tried once more after 2 s: those come and go. A second failure
+    is an environment problem, not the app's."""
+    ctx.opening = wanted
+    try:
+        return await _open_twice(page, ctx, wanted)
+    finally:
+        ctx.opening = ""
+
+
+async def _open_twice(page: Page, ctx: RunContext, wanted: str) -> Any:
+    first = ""
+    try:
+        response, _how = await human.open_page(page, ctx, wanted)
+        status = response.status if response is not None else None
+        if status not in GATEWAY_STATUSES:
+            return response
+        first = f"answered HTTP {status} (a gateway or tunnel in front of the app)"
+    except Exception as exc:
+        if "Timeout" not in type(exc).__name__ and "timeout" not in str(exc).lower():
+            raise
+        first = f"did not finish loading in {ctx.settings.nav_timeout_ms / 1000:g}s"
+    ctx.log(f"goto {wanted}: {first}; trying once more in 2 s", "warning")
+    await page.wait_for_timeout(2000)
+    try:
+        response = await page.goto(wanted, wait_until="domcontentloaded")
+    except Exception as exc:
+        if "Timeout" not in type(exc).__name__ and "timeout" not in str(exc).lower():
+            raise
+        raise EnvironmentProblem(f"the address did not answer fully, twice: it {first}, then did not finish loading "
+                                 f"in {ctx.settings.nav_timeout_ms / 1000:g}s. A gateway, tunnel or network problem, "
+                                 "not the app's code: run again when the address answers") from exc
+    ctx.nav_kind[url_key(page.url)] = "address"
+    status = response.status if response is not None else None
+    if status in GATEWAY_STATUSES:
+        raise EnvironmentProblem(f"the address did not answer fully, twice: it {first}, then answered HTTP {status}. "
+                                 "A gateway, tunnel or proxy in front of the app, not the app's code: run again when "
+                                 "the address answers")
+    ctx.log(f"goto {wanted}: the second try answered" + (f" HTTP {status}" if status else ""))
+    return response
+
+
+class _NavWatch:
+    """Did a click start a navigation of the main frame? Then wait for the new page up to the navigation timeout,
+    not the step timeout, and say how long it took."""
+
+    def __init__(self, page: Page):
+        self.page, self.url, self.started, self.began = page, page.url, "", time.monotonic()
+        self.arrived = False  # the main frame committed the new document (until then the old page is "loaded")
+        self._on, self._on_nav = self._request, self._navigated
+        page.on("request", self._on)
+        page.on("framenavigated", self._on_nav)
+
+    def _navigated(self, frame: Any) -> None:
+        try:
+            if frame == self.page.main_frame:
+                self.arrived = True
+        except Exception:
+            pass
+
+    def _request(self, request: Any) -> None:
+        try:
+            if request.is_navigation_request() and request.frame == self.page.main_frame and not self.started:
+                self.started = request.url
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        try:
+            self.page.remove_listener("request", self._on)
+            self.page.remove_listener("framenavigated", self._on_nav)
+        except Exception:
+            pass
+
+    async def finish(self, ctx: RunContext) -> str:
+        try:
+            # A navigation's request comes within a few ms of the click, or not at all. Kept short: every click waits
+            # this long, and a request the click started must still be in flight for the steps after it.
+            deadline = time.monotonic() + 0.15
+            while not self.started and self.page.url == self.url and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            if not self.started and self.page.url == self.url:
+                return ""
+            # The request went out; the old page stays "loaded" until the answer comes (a slow sign-in POST), so
+            # first wait for the new document, then for it to load.
+            until = self.began + ctx.settings.nav_timeout_ms / 1000
+            while not self.arrived and time.monotonic() < until and not self.page.is_closed():
+                await asyncio.sleep(0.05)
+            if not self.arrived:
+                ctx.log(f"click: the navigation it started ({self.started[:120]}) did not arrive in "
+                        f"{ctx.settings.nav_timeout_ms / 1000:.0f}s", "warning")
+            try:
+                await self.page.wait_for_load_state("domcontentloaded", timeout=ctx.settings.nav_timeout_ms)
+            except Exception as exc:
+                ctx.log(f"click: the page it opened did not finish loading: {str(exc).splitlines()[0][:120]}",
+                        "warning")
+            took = time.monotonic() - self.began
+            if took > ctx.settings.step_timeout_ms / 1000:
+                ctx.log(f"click: the navigation it started took {took:.1f}s, longer than the step timeout")
+                return f"the page it opened took {took:.1f}s to load (longer than the step timeout; waited for it)"
+            return ""
+        finally:
+            self.stop()
 
 
 FLICKER_MIN_MS = 100  # blank for less than this is a repaint, not something a person sees

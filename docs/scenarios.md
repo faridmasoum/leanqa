@@ -42,8 +42,13 @@ returns the parsed steps or a readable error such as `step 1: unknown action 'ju
 | `teardown` | no | Steps run after `steps`, also when a step failed: put back what `setup` changed. |
 | `variables` | no | `${name}` values from the start: `variables: {mode: dark}`. |
 | `each` | no | A table: the scenario runs once per row, named `Name [key=value]`, with the row's values as `${name}`. |
+| `fresh` | no | `true`: start in a new tab with the storage of every site the run opened cleared (cookies, localStorage, sessionStorage). A signed-in run keeps only its sign-in. For a chat or wizard that remembers where the visitor left off. |
 
 A misspelt key (`setps`, `teardwon`) is refused with a suggestion; other extra keys are ignored.
+
+Every run starts clean: before the first scenario LeanQA clears the site's storage, and between scenarios it
+clears sessionStorage. A signed-in run puts back only the keys it had right after signing in, not the ones a
+scenario wrote. Use `fresh: true` when even that is too much state.
 
 A step can also carry a `note:` key (free text), and can be written in a long form:
 `{action: click, target: {text: Save}}`.
@@ -81,7 +86,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 
 | Step | Meaning |
 |---|---|
-| `goto: /path` | Open a page. Fails if the page answers with HTTP 400 or higher. A full URL also works. The query string and `#hash` are kept exactly. |
+| `goto: /path` | Open a page. Fails if the page answers with HTTP 400 or higher. A full URL also works. The query string and `#hash` are kept exactly. A load that times out, or a gateway's error page (502, 503, 504, Cloudflare's 520-530), is tried once more after 2 s; a second failure is reported with the cause **environment** (a tunnel or proxy), not as an app defect. |
 | `goto: {path: /admin/settings, expect_status: 403}` | Open a page that must refuse: it passes only on that status (or one of a list, `[401, 403]`). The expected 4xx is not reported as an error and the page is not audited. |
 | `back` / `forward` / `reload` | Browser history buttons. |
 | `viewport: mobile` | Switch to `desktop`, `tablet` or `mobile` in the middle of a journey (the page is audited again at the new size). |
@@ -90,7 +95,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 
 | Step | Meaning |
 |---|---|
-| `click: TARGET` | Click. |
+| `click: TARGET` | Click. When the click opens another page, LeanQA waits for it up to the navigation timeout (30 s), not the step timeout, so a slow sign-in POST does not fail the step; the note says how long it took. |
 | `dblclick: TARGET` | Double-click. |
 | `hover: TARGET` | Move the mouse over it. |
 | `check: TARGET` / `uncheck: TARGET` | Tick or untick a checkbox or radio. |
@@ -107,11 +112,11 @@ Paths are relative to the project URL. Every action below comes from the scenari
 
 | Step | Passes when |
 |---|---|
-| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). |
+| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). When the only match is a message the scenario itself typed (a chat that echoes the visitor's line), the step waits for the app to write it too; if it never does, the step passes as **weak evidence**, said in its note and as a run notice. Check for a text only the app writes, or use `within` and `last`. |
 | `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. `{text: "words", stable_ms: 500}` requires it to stay gone for 500 ms (`expect_hidden` takes `stable_ms` too). |
 | `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. |
 | `expect_title: "words"` | The page title contains the words (`re:` works here too). |
-| `expect_visible: TARGET` | The element is visible. |
+| `expect_visible: TARGET` | The element is visible. A widget host of no size (`#chat-root` with a fixed launcher inside its shadow root) counts as visible when its content is shown. When an element exists but is not drawn, the failure says so and why. |
 | `expect_hidden: TARGET` | The element is hidden or absent. |
 | `expect_value: {target: TARGET, value: "x"}` | The field contains exactly `x`. |
 | `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
@@ -277,6 +282,10 @@ h2 “Change this order”, 86%") so you can see what was there instead.
 
 When an action's target is not found as written (after waiting for the step timeout), LeanQA tries, in order:
 
+0. **The same field as earlier in this run.** A field a `fill` step found is remembered for the run. When a
+   later `fill` with the same target misses because the app changed the field's placeholder or label
+   ("Type your message…", then "Search…"), the very same element is used if it is still shown and editable.
+   The step is shown as healed with the new placeholder. Another field is never guessed.
 1. **A heal remembered from an earlier run** of this project.
 2. **Fuzzy matching, locally.** The words of the target (name, label, text, placeholder, alt, title,
    test id) are compared with the visible interactive elements of the page (their text, ARIA label,

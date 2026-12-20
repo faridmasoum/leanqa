@@ -28,6 +28,15 @@ change below only adds to it.
   come back.
 - A `console` check name: opens the pages in scope and runs nothing else (console errors and failed requests are
   watched on every page anyway).
+- `fresh: true` on a scenario: a new tab with the storage of every opened site cleared; a signed-in run keeps
+  only its sign-in.
+- `save_scenarios` on `test_website`: keeps the given scenarios in the project. Without it the report says they
+  were not saved.
+- A failure cause `environment` (`environment_problems`): the address did not answer fully twice (a tunnel's or
+  proxy's error page, a load that timed out).
+- `delete_project` (MCP) and `leanqa projects list` / `leanqa projects rm <id>`.
+- `GET /mcp` and the server's root page name the MCP address, the plain HTTP calls and `/llms.txt`, for an agent
+  that reached the server without its tools.
 - `get_run_summary` lists every screenshot of the run (name and full path) and the run's artifacts folder; the
   text report lists the steps' screenshots, the JSON and HTML reports list them too.
 
@@ -60,6 +69,26 @@ change below only adds to it.
 - The build line reads git from the checkout that serves the address (found from the process on a local port);
   a run bound only by its address whose server cannot be traced shows no commit instead of another checkout's.
 - Each run's report names the `leanqa.yml` it read; `connect` shows it and its key settings.
+- A text check whose only match is the message the scenario typed waits for the app to write it, and passes
+  as weak evidence (step note and run notice) if it never does.
+- A failure shows the start and the end of a long page or region, so the newest chat messages are in it.
+- Each run starts with the site's storage cleared, and sessionStorage is cleared between scenarios; a signed-in
+  run puts back only the keys it had right after signing in.
+- A `fill` whose field changed its placeholder or label since an earlier step uses that same field (healed).
+- A widget host of no size whose shadow content is shown counts as visible; an element that exists but is not
+  drawn is reported as such, not as missing.
+- A click waits for the page it opens up to the navigation timeout, not the step timeout.
+- A `goto` that times out or gets a gateway's error page (502-504, 520-530) is tried once more after 2 s.
+- The WordPress REST index is tried three times and the reason it was not used is reported. The code analysis
+  reads routes built from local variables, concatenation, loops over literal lists, `WP_REST_Server`
+  constants and `array('POST')`, and counts the calls it could not read.
+- A REST route that is public in its code (`__return_true`) or that the signed-out page itself called raises
+  no "needs review" issue; POST-only routes skipped by `methods: read` are marked untested.
+- An unknown dialog open when a page loads is one info issue and one notice per run.
+- An `APP_URL` on the default port keeps its form (`http://localhost`, not `http://localhost:80`); a run that
+  finds nothing at a stored address says where the address came from and how to change it.
+- Issues of other origins are listed after the project's own, marked `counted: false` with the reason;
+  `run_issues` adds `by_origin`.
 
 ### Fixed
 - `wait_until` with `text` did not see text inside an open shadow root, and `expect_no_text` passed on it.
@@ -69,6 +98,8 @@ change below only adds to it.
 - `GET /mcp` answered 406; it now answers 405 (POST only), as the MCP specification says.
 - `wait_until` cut its note at the first " to " of the waited text.
 - `leanqa run <url with a path>` did not find the project stored at that address's origin.
+- A click waited up to half a second after every click for a navigation that never came.
+- A click whose navigation had started but not arrived did not wait for the new page.
 
 ## [0.2.0] - 2026-12-18
 
