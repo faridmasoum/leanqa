@@ -1051,6 +1051,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.progressed(force=True)
     started = time.time()
     page = await session.acquire_page(scenario.viewport)
+    ctx.start_keys = await _left_keys(ctx, session) if index > 1 else []
     # Answers the scenario declares (expect_request) are expected from its first step on, not only from that step.
     ctx.expected_requests = [s.value for s in sequence if s.action in RESPONSE_CHECKS]
     ctx.responses.clear()
@@ -1079,6 +1080,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             tracing = True
         except Exception:
             pass
+    checked = False  # has a check of this scenario passed yet? (a first failed check may be the old state's)
     try:
         setup = _setup_steps(ctx)
         for step in setup:
@@ -1130,6 +1132,8 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 cause = await _crash_cause(monitor, page_errors_from)
                 if cause and "the page crashed" not in record["error"]:
                     record["error"] += f"\nProbably because the page crashed: {cause}"
+                if not checked and ctx.start_keys and step.action in ASSERTIONS | {"wait_until"}:
+                    record["error"] += _left_keys_note(ctx)
                 if (ctx.signed_in and not isinstance(exc, StepFailed) and step.action != "goto"
                         and auth.SIGNIN_PATH.search(urlsplit(page.url).path)):
                     record["error"] = session_ended(ctx) + f"\n\n(The step itself said: {record['error'][:300]})"
@@ -1156,6 +1160,8 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             if ctx.password_filled and step.action != "fill" and record["status"] != "failed":
                 await _signed_in_by_scenario(page, ctx)
             failed = record["status"] == "failed"
+            if not failed and step.action in ASSERTIONS | {"wait_until"}:
+                checked = True
             await monitor.flush(hold_validation=not failed)
             if monitor.held:
                 checked = step.action in AFTER_SUBMIT and not failed
@@ -2159,6 +2165,36 @@ def _start_left_out(ctx: RunContext, url: str, stay: str) -> str:
     if stay and not url_matches(stay, url):
         return f"is outside stay_under ({stay}){came}"
     return ""
+
+
+async def _left_keys(ctx: RunContext, session: BrowserSession) -> list[str]:
+    """localStorage keys at the start of a scenario that earlier scenarios left. The site's own origin is cleared
+    after every scenario, so these are on other origins the run opened (a widget's host, the app's other address);
+    the sign-in's keys are not counted."""
+    base = "{0.scheme}://{0.netloc}".format(urlsplit(ctx.base_url)) if ctx.base_url else ""
+    try:
+        state: dict[str, Any] = await session.context.storage_state()  # type: ignore[assignment]
+    except Exception:
+        return []
+    kept = {(item.get("origin"), i["name"]) for item in ((session.saved_state or {}).get("origins") or [])
+            for i in item.get("localStorage", [])}
+    names = [i["name"] if item.get("origin") == base else f"{i['name']} on {urlsplit(item['origin']).netloc}"
+             for item in state.get("origins", []) if str(item.get("origin", "")).startswith("http")
+             for i in item.get("localStorage", [])
+             if (item.get("origin"), i["name"]) not in kept and not i["name"].startswith("__leanqa")]
+    if names:
+        ctx.log(f"“{ctx.scenario}” starts with {len(names)} stored key(s) from earlier scenarios: "
+                + ", ".join(names[:5]))
+    return names
+
+
+def _left_keys_note(ctx: RunContext) -> str:
+    """Said on a scenario's first failed check when earlier scenarios left keys in the site's storage."""
+    names = ", ".join(ctx.start_keys[:5]) + (" …" if len(ctx.start_keys) > 5 else "")
+    ctx.log(f"first check of “{ctx.scenario}” failed with {len(ctx.start_keys)} key(s) from earlier scenarios stored")
+    return (f"\nNote: the page started with {len(ctx.start_keys)} stored key{'s' if len(ctx.start_keys) != 1 else ''} "
+            f"from earlier in this run ({names}): the app may have resumed where an earlier scenario left off. "
+            "fresh: true on this scenario starts it clean")
 
 
 async def _signed_in_by_scenario(page: Page, ctx: RunContext) -> None:

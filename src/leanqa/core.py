@@ -24,7 +24,7 @@ import httpx
 
 from . import launcher, notify, project_settings, projectfile, serverlock
 from .ai.router import AiRouter
-from .analyzer import analyze_project
+from .analyzer import analyze_project, code_changed_at
 from .analyzer.ai_resolve import resolve_with_ai
 from .analyzer.data_hints import find_data
 from .analyzer.detect import walk
@@ -464,6 +464,24 @@ class LeanQA:
         self.db.update("projects", project_id, {"analysis": analysis, **values})
         self.reset_scenarios(project_id, keep_custom=True)
         return self.project(project_id)
+
+    async def _reanalyze_if_changed(self, ctx: RunContext, project: dict[str, Any]) -> dict[str, Any]:
+        """Read the folder again when a source file changed after the stored analysis (a REST route or a page
+        added since): routes, tests and the API checks come from it. The address the person set is kept."""
+        analysis = project.get("analysis") or {}
+        stored = float(analysis.get("code_changed_at") or 0)
+        try:
+            now = await asyncio.to_thread(code_changed_at, project["path"])
+        except Exception as exc:  # an unreadable folder: run with what is stored
+            ctx.log(f"could not tell whether the code changed since the analysis ({exc})", "warning")
+            return project
+        if not now or now <= stored:
+            return project
+        ctx.log("the code changed since the project was analysed" + (
+            f" ({time.strftime('%Y-%m-%d %H:%M', time.localtime(stored))})" if stored else "")
+            + ": reading its folder again")
+        keep_outline = bool((analysis.get("outline") or {}).get("available"))
+        return await self.reanalyze(project["id"], with_outline=keep_outline)
 
     def update_project(self, project_id: str, values: dict[str, Any]) -> dict[str, Any]:
         project = self.project(project_id)
@@ -1133,6 +1151,9 @@ class LeanQA:
                     ctx.project = project = await self.reanalyze(project_id, with_outline=False)
                     ctx.log(f"the app is expected at {project['base_url']}"
                             + (f" (`{project['start_command']}`)" if project["start_command"] else ""))
+                elif project.get("path"):
+                    project = await self._reanalyze_if_changed(ctx, project)
+                    ctx.project = project
                 ctx.project = project = await self._refresh_data_hints(ctx, project)
                 if options.get("kind") != "load":  # a load test submits no form and signs in only as `role`
                     await self._decide_upfront(ctx)

@@ -1,7 +1,8 @@
 """A small app for the round-13 tests, after a WordPress chat plugin behind a tunnel: a chat that echoes the
 visitor's message and keeps its step in sessionStorage, whose message field's placeholder changes; a long
 transcript; a widget host of no size; a sign-in whose POST is slower than the step timeout; an address that
-answers 530 once (or always); a REST index that answers with an HTML page once; a page with a dialog open on load.
+answers 530 once (or always); a REST index that answers with an HTML page once; a page with a dialog open on load; a wizard that keeps its step
+in localStorage.
 Standard library only."""
 
 from __future__ import annotations
@@ -66,6 +67,14 @@ LOGIN = page("Log In", """<main><h1>Log In</h1><form method="post" action="/logi
 <label>Username <input name="log"></label> <label>Password <input name="pwd" type="password"></label>
 <button type="submit">Log In</button></form></main>""")
 
+WIZARD = page("Wizard", """<main><h1 id="step"></h1><button id="next">Next</button></main>
+<script>
+const show = () => { document.getElementById('step').textContent =
+  localStorage.getItem('wizard_step') === '2' ? 'Step 2 of 3' : 'Step 1 of 3'; };
+document.getElementById('next').onclick = () => { localStorage.setItem('wizard_step', '2'); show(); };
+show();
+</script>""")
+
 DIALOG = page("Home", """<main><h1>Home</h1><p>Welcome to the shop.</p></main>
 <div role="dialog" aria-modal="true" aria-label="Cart" style="position:fixed;inset:20% 20%;background:#fff;
 border:1px solid #333;padding:24px"><p>Your cart is empty</p><a href="/">Return to shop</a></div>""")
@@ -111,6 +120,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(page("Flaky", "<main><h1>Flaky</h1><p>Here now.</p></main>"))
         elif path == "/down":
             self.send("<html><body>error code: 530</body></html>", 530)
+        elif path == "/wizard":
+            self.send(WIZARD)
         elif path == "/cart-dialog":
             self.send(DIALOG)
         elif path == "/wp-json/":

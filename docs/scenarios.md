@@ -46,9 +46,11 @@ returns the parsed steps or a readable error such as `step 1: unknown action 'ju
 
 A misspelt key (`setps`, `teardwon`) is refused with a suggestion; other extra keys are ignored.
 
-Every run starts clean: before the first scenario LeanQA clears the site's storage, and between scenarios it
-clears sessionStorage. A signed-in run puts back only the keys it had right after signing in, not the ones a
-scenario wrote. Use `fresh: true` when even that is too much state.
+Every run starts clean: before the first scenario and after each one, LeanQA clears the site's cookies and
+storage, sessionStorage included. A signed-in run puts back only the keys it had right after signing in, not
+the ones a scenario wrote. Other origins the run opened (a widget's host, the app's other address) are not
+cleared between scenarios: when a scenario's first check fails and such keys were there when it started, the
+failure names them. `fresh: true` clears every origin for that scenario.
 
 A step can also carry a `note:` key (free text), and can be written in a long form:
 `{action: click, target: {text: Save}}`.

@@ -14,12 +14,12 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from leanqa.analyzer import wordpress
+from leanqa.analyzer import analyze_project, wordpress
 from leanqa.analyzer.runtime import rank_targets
 from leanqa.analyzer.wordpress_live import read_index
 from leanqa.core import LeanQA, NotFound
 from leanqa.engine.runner import _ends
-from leanqa.mcp.server import delegate_test, parse_scenarios, run_report
+from leanqa.mcp.server import coverage_text, delegate_test, parse_scenarios, run_report
 from leanqa.scenarios.model import Scenario
 from leanqa.server.app import AGENT_HELP, create_app
 
@@ -299,3 +299,82 @@ def test_the_scenario_reference_documents_fresh():
 
     assert "fresh:" in DSL_REFERENCE
     assert parse_scenarios("name: A\nfresh: true\nsteps:\n  - goto: /\n")[0].fresh
+
+
+# --- T3 (rest). a first failed check names the keys earlier scenarios left ------------------------------------------
+# The site's own origin is cleared after every scenario; another origin the run opened (here the same app as
+# localhost, while the run's address is 127.0.0.1) keeps what a scenario stored there.
+NEXT = "name: Go on\nsteps:\n  - goto: {other}/wizard\n  - click: {{role: button, name: Next}}\n  - expect_text: Step 2\n"
+START = "name: Start{fresh}\nsteps:\n  - goto: {other}/wizard\n  - expect_text: Step 1\n"
+
+
+def other(site: str) -> str:
+    return site.replace("127.0.0.1", "localhost")
+
+
+async def test_a_first_failed_check_names_the_keys_left_by_earlier_scenarios(core, site):
+    detail = await run(core, site, NEXT.format(other=other(site)), START.format(other=other(site), fresh=""))
+    second = detail["results"][1]
+    assert second["status"] == "failed"
+    assert "stored key from earlier in this run (wizard_step on localhost:" in second["error"], second["error"]
+    assert "fresh: true" in second["error"]
+    clean = await run(core, site, NEXT.format(other=other(site)),
+                      START.format(other=other(site), fresh="\nfresh: true"))
+    assert clean["status"] == "passed", [r["error"] for r in clean["results"]]
+
+
+async def test_the_sites_own_storage_is_clean_for_the_next_scenario(core, site):
+    detail = await run(core, site, NEXT.format(other=""), START.format(other="", fresh=""))
+    assert detail["status"] == "passed", [r["error"] for r in detail["results"]]
+
+
+async def test_a_later_failed_check_has_no_stored_keys_note(core, site):
+    later = (f"name: Later\nsteps:\n  - goto: {other(site)}/wizard\n  - expect_text: Step\n"
+             "  - expect_text: Step 1\n")
+    detail = await run(core, site, NEXT.format(other=other(site)), later)
+    assert detail["results"][1]["status"] == "failed"
+    assert "stored key" not in detail["results"][1]["error"]
+
+
+# --- T8 (rest). code newer than the analysis is read again; unread routes are listed ---------------------------------
+PLUGIN_HEAD = "<?php\n/*\nPlugin Name: Chat\n*/\n"
+
+
+class _Ctx:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def log(self, message: str, level: str = "info") -> None:
+        self.lines.append(message)
+
+
+async def test_a_project_whose_code_changed_is_analysed_again(core, tmp_path, site):
+    import os
+    import time
+
+    (tmp_path / "chat.php").write_text(PLUGIN_HEAD + "register_rest_route('chat/v1', '/session', ['methods' => "
+                                       "'POST', 'permission_callback' => '__return_true']);\n")
+    project = await core.create_project(path=str(tmp_path), base_url=site, with_outline=False)
+    assert project["analysis"]["code_changed_at"] > 0
+    ctx = _Ctx()
+    assert (await core._reanalyze_if_changed(ctx, project))["id"] == project["id"]  # noqa: SLF001
+    assert not ctx.lines  # nothing changed: not read again
+    added = tmp_path / "cart.php"
+    added.write_text("<?php\nregister_rest_route('chat/v1', '/cart', ['methods' => 'GET']);\n")
+    later = time.time() + 60
+    os.utime(added, (later, later))
+    again = await core._reanalyze_if_changed(ctx, project)  # noqa: SLF001
+    assert any("code changed" in line for line in ctx.lines), ctx.lines
+    assert "/wp-json/chat/v1/cart" in {r["path"] for r in again["analysis"]["routes"]}
+    assert again["base_url"] == site  # the address given is kept
+
+
+def test_unread_rest_calls_are_kept_and_listed(tmp_path):
+    (tmp_path / "chat.php").write_text(PLUGIN_HEAD + "register_rest_route($this->ns(), '/hidden', []);\n")
+    analysis = analyze_project(tmp_path, with_outline=False)
+    unread = analysis["wordpress"]["unread_rest_routes"]
+    assert unread and "ns()" in unread[0], analysis.get("wordpress")
+    text = coverage_text({"coverage": {"pages": []}, "api_access": {"routes": 0, "unread": unread,
+                                                                    "public": {"/wp-json/chat/v1/cart": "public (by code)"}}})
+    assert "could not read (1), not checked" in text and "ns()" in text, text
+    assert "/wp-json/chat/v1/cart: public (by code)" in text

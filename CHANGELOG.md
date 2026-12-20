@@ -73,7 +73,9 @@ change below only adds to it.
   as weak evidence (step note and run notice) if it never does.
 - A failure shows the start and the end of a long page or region, so the newest chat messages are in it.
 - Each run starts with the site's storage cleared, and sessionStorage is cleared between scenarios; a signed-in
-  run puts back only the keys it had right after signing in.
+  run puts back only the keys it had right after signing in. A scenario whose first check fails names the keys
+  earlier scenarios left on other origins (`fresh: true` clears them).
+- A run reads the project's folder again when a source file changed after the stored analysis.
 - A `fill` whose field changed its placeholder or label since an earlier step uses that same field (healed).
 - A widget host of no size whose shadow content is shown counts as visible; an element that exists but is not
   drawn is reported as such, not as missing.
@@ -81,7 +83,8 @@ change below only adds to it.
 - A `goto` that times out or gets a gateway's error page (502-504, 520-530) is tried once more after 2 s.
 - The WordPress REST index is tried three times and the reason it was not used is reported. The code analysis
   reads routes built from local variables, concatenation, loops over literal lists, `WP_REST_Server`
-  constants and `array('POST')`, and counts the calls it could not read.
+  constants and `array('POST')`. The calls it could not read are a run notice and are listed by `get_coverage`,
+  with the routes left out as public.
 - A REST route that is public in its code (`__return_true`) or that the signed-out page itself called raises
   no "needs review" issue; POST-only routes skipped by `methods: read` are marked untested.
 - An unknown dialog open when a page loads is one info issue and one notice per run.

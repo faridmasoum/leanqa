@@ -175,6 +175,8 @@ class RunContext:
     # The address a goto step is opening: a gateway status on that load is the runner's to judge (it tries once
     # more, then names the environment), not an app issue.
     opening: str = ""
+    # localStorage keys of the site that earlier scenarios left when this one started (not the sign-in's)
+    start_keys: list[str] = field(default_factory=list)
     # (method, url) -> the first 2 KB a refused request answered, to show in a failed expect_response
     response_bodies: dict[tuple[Any, str], str] = field(default_factory=dict)
     answered_ok: set[tuple[str, str]] = field(default_factory=set)  # (method, path) answered < 400 in this run

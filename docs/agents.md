@@ -121,7 +121,7 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 | `accept_baseline(run_id, issue_ids?)` | Accept a run's issues as known: later reports show only new ones. |
 | `list_untested(run_id)` | Routes that were not tested, each with its reason. |
 | `get_capabilities()` | Every kind of check, how to test one part, the settings, and what LeanQA does not test. |
-| `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. |
+| `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. For WordPress: REST routes left out as public (by code, or called by the visitor page) and `register_rest_route` calls LeanQA could not read. |
 | `get_user_actions(run_id)` | Everything a person did during the run, with where the run was and the effect. |
 | `get_settings(project_id)` | Every project setting with its value and where it comes from (project, global, default). |
 | `update_project_settings(project_id, changes, user_confirmed?)` | Change settings of one project only. `allow_destructive` needs `user_confirmed=true`. |

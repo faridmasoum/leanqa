@@ -121,6 +121,17 @@ async def run(ctx: RunContext) -> dict[str, Any]:
     if "could not be read" in source or "lists none of the code's namespaces" in source:
         ctx.notice("rest-index-unread", "The REST index was not used: only routes found in the code were checked",
                    f"api_access looked in {source}.", url=ctx.resolve("/wp-json/"))
+    unread = list(((analysis.get("wordpress") or {}).get("unread_rest_routes")) or [])
+    if unread and "live REST index" not in source:
+        # Routes the code builds from a method call or a value LeanQA does not follow: not checked, and said so,
+        # so "no open route" is not read as "every route is closed".
+        ctx.log(f"api_access: {len(unread)} register_rest_route call(s) not read from the code: {unread[0]}",
+                "warning")
+        ctx.notice("rest-routes-unread", "Some REST routes in the code were not read, so they were not checked",
+                   f"{len(unread)} register_rest_route call(s) build their namespace or route at run time "
+                   f"({'; '.join(unread[:3])}). With the REST index readable they are found there; otherwise list "
+                   "them in audits.api_access or test them with request steps.", url=ctx.resolve("/wp-json/"))
+    extra = {"unread": unread} if unread and "live REST index" not in source else {}
     routes = [r for r in routes if not public(spec.public, r["path"])]
     # Public by the code's own word (permission_callback __return_true) or because the page called it signed out
     # (a guest cart, a chat session): not a leak, so not called as one. The project file's list still wins.
@@ -139,7 +150,7 @@ async def run(ctx: RunContext) -> dict[str, Any]:
                 f"no REST routes of the project were found (looked in {source})")
         ctx.log(f"api_access: {what}")
         ctx.mark_untested("/wp-json/", f"api_access: {what}")
-        return {"routes": 0, "source": source, **({"public": public_found} if public_found else {})}
+        return {"routes": 0, "source": source, **({"public": public_found} if public_found else {}), **extra}
     jars = {role: _cookie_jar(cookies) for role, cookies in ctx.role_cookies.items()}
     roles = list(ctx.spec.signin.roles) if ctx.spec is not None else []
     owner = spec.owner or (roles[0] if roles else next(iter(jars), ""))
@@ -188,7 +199,7 @@ async def run(ctx: RunContext) -> dict[str, Any]:
     ctx.log(f"api_access: {len(routes)} REST routes × {len(identities)} identities from {source}; "
             f"{open_routes} answer an identity below the owner")
     return {"routes": len(routes), "open": open_routes, "identities": [i["name"] for i in identities],
-            "source": source, **({"public": public_found} if public_found else {})}
+            "source": source, **({"public": public_found} if public_found else {}), **extra}
 
 
 def public(patterns: list[str], path: str) -> bool:

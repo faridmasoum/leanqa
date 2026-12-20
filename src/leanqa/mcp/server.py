@@ -2220,7 +2220,7 @@ def capabilities_text() -> str:
 def coverage_text(summary: dict[str, Any], only_gaps: bool = False) -> str:
     coverage = summary.get("coverage") or {}
     pages = coverage.get("pages") or []
-    if not pages and not (summary.get("api") or {}):
+    if not pages and not (summary.get("api") or {}) and not (summary.get("api_access") or {}):
         return "No coverage recorded for this run (it ran before coverage was recorded, or opened no page)."
     lines = []
     never = coverage.get("never_ran") or {}
@@ -2246,6 +2246,12 @@ def coverage_text(summary: dict[str, Any], only_gaps: bool = False) -> str:
         lines.append(f"API endpoints in the app's description that no page called ({len(api['untested'])}), "
                      "not tested:")
         lines += [f"    {e}" for e in api["untested"][:80]]
+    access = summary.get("api_access") or {}
+    if access.get("public") and not only_gaps:
+        lines += [f"REST {path}: {why}, not checked as a leak" for path, why in list(access["public"].items())[:40]]
+    if access.get("unread"):
+        lines.append(f"REST routes in the code that LeanQA could not read ({len(access['unread'])}), not checked:")
+        lines += [f"    {call}" for call in access["unread"][:20]]
     for link in (coverage.get("inert_links") or [])[:20]:
         lines.append(f"Link “{link.get('text') or link['to']}” on {_path(link['from'])} did nothing when clicked")
     untested = (summary.get("untested") or {}).get("items") or []
