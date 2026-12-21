@@ -102,6 +102,9 @@ Each role names environment variables, never values. A file that contains a valu
 | `extra_env` | Other fields: `{field label or name: VARIABLE}`. |
 | `login_url` | Sign-in page, for example `/login` or `/wp-login.php`. |
 | `check_url` | A page only this role can open; used to confirm the sign-in worked. |
+| `cookie_command` | A command printing the role's session cookies: signs in without a password. `{user}` is `cookie_user`. |
+| `via` | `wp-cli`: the built-in WordPress cookie recipe for `cookie_user` (through `commands.wp`). |
+| `cookie_user` | The account's login name (not a secret) a cookie command signs in as. |
 
 Where the values come from, first match wins:
 
@@ -126,6 +129,42 @@ How a run uses roles:
   Nobody is asked.
 - Passwords, codes and cookies are never written to the database, the events, the logs or the report:
   every value read from a variable is masked as `***`.
+
+### Signing in without a password
+
+`cookie_command` (any stack) or `via: wp-cli` with `cookie_user` (WordPress) gives a role its session cookies
+without a password; see [scenarios.md](scenarios.md#without-a-password). `commands.wp` says how wp-cli runs for
+this site (`wp`, `ssh host wp --path=...`, `docker exec -i box wp`); the PHP reaches it on stdin.
+
+## One site, several testers: `shared`
+
+```yaml
+commands: {allow: true}
+shared:
+  lock: wp-option           # off | local | wp-option | command (with acquire / release)
+  wait_s: 600
+  snapshot: true
+  options: [chatomatic_*]
+  tables: [chat_messages]
+  restore: rows             # report | options | rows
+```
+
+- `lock: local`: runs of this LeanQA server against the same address take turns. `wp-option`: also across
+  machines, through an option `leanqa_lock` in the site's database (taken with wp-cli; refreshed while held;
+  stale after `ttl_s`). `command`: your `acquire` and `release` commands (exit 0 = done; `LEANQA_RUN_ID` and
+  `LEANQA_HOLDER` are set). A run that waited `wait_s` without the lock ends `incomplete` with "Shared site: NOT
+  STARTED": nothing was tested, and it is not an app defect.
+- `snapshot: true`: before the first scenario and after the last, the options matching `options` and, per table
+  (all, or `tables`), the row count and the largest primary key. The report's "Site state" line and
+  `summary.site_state` list the options the run changed and the rows it added, also in third-party plugin tables
+  that no browser request shows. Without wp-cli, `snapshot_command` prints `{"options": {...}, "tables": {name:
+  {rows, key, max_id}}}`.
+- `restore: options` puts changed options back; `restore: rows` also deletes the rows added to the tables listed
+  in `tables`. Only after a run that held a `wp-option` or `command` lock the whole time, so another tester's
+  rows are never touched. The record is kept in the run's folder (`site-state.json`); `leanqa restore RUN`
+  finishes a restore a stopped run did not.
+
+All of these commands run under `commands.allow` (asked once otherwise; an unattended run does not run them).
 
 ## Starting the app
 

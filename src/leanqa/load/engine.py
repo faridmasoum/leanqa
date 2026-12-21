@@ -89,6 +89,9 @@ class LoadTest:
         self.weights = [t.weight for t in targets]
         self.cookies = cookies or []
         self.verify = verify
+        self.client_header = ""  # network.client_address: each visitor's own address in this header
+        self.client_pool: Any = None
+        self.visitors = 0
         self.max_users = max_users
         self.is_paused = is_paused
         self.cancelled = cancelled or asyncio.Event()
@@ -161,9 +164,13 @@ class LoadTest:
                         path=cookie.get("path") or "/")
             except Exception:
                 continue
-        return httpx.AsyncClient(cookies=jar, verify=self.verify, follow_redirects=False,
-                                 timeout=self.spec.timeout_s, headers={"User-Agent": self.user_agent},
-                                 limits=httpx.Limits(max_connections=2, max_keepalive_connections=1))
+        client = httpx.AsyncClient(cookies=jar, verify=self.verify, follow_redirects=False,
+                                   timeout=self.spec.timeout_s, headers={"User-Agent": self.user_agent},
+                                   limits=httpx.Limits(max_connections=2, max_keepalive_connections=1))
+        if self.client_pool is not None:
+            client.leanqa_address = self.client_pool.at(self.visitors)  # type: ignore[attr-defined]
+        self.visitors += 1
+        return client
 
     def _pick(self) -> Target:
         return self.rng.choices(self.targets, weights=self.weights, k=1)[0]
@@ -176,7 +183,11 @@ class LoadTest:
         began = time.perf_counter()
         status, error, headers = 0, "", None
         try:
-            response = await client.request(target.method, url, headers=target.headers or None, **body)
+            headers = dict(target.headers)
+            address = getattr(client, "leanqa_address", "")
+            if address and url.startswith(self.base_url.rstrip("/")):
+                headers.setdefault(self.client_header, address)
+            response = await client.request(target.method, url, headers=headers or None, **body)
             await response.aread()
             status, headers = response.status_code, response.headers
         except httpx.TimeoutException:

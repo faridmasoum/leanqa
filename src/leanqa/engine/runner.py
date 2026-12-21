@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from pathlib import Path
@@ -253,6 +254,8 @@ async def sign_in_as(ctx: RunContext, session: BrowserSession, role: str) -> str
     ctx.redirects.clear()
     if spec.storage_state and await _signed_in_from_state(ctx, session, role, spec):
         return ""
+    if (spec.cookie_command or spec.via) and await _signed_in_from_command(ctx, session, role, spec):
+        return ""
     state, problem = auth.role_state(ctx, role, spec)
     if state is None:
         ctx.auth = auth.AuthState(skipped=True, role=role)
@@ -332,6 +335,14 @@ async def _signed_in_from_state(ctx: RunContext, session: BrowserSession, role: 
         ctx.log(f"the storage state {path} for {role} could not be used ({str(exc).splitlines()[0][:160]}); using "
                 "the sign-in form", "warning")
         return False
+    if not await _check_url_opens(ctx, session, role, spec, f"the storage state {path.name}"):
+        return False
+    ctx.log(f"signed in as {role} from the storage state {path.name} (no sign-in form, no captcha)")
+    return True
+
+
+async def _check_url_opens(ctx: RunContext, session: BrowserSession, role: str, spec: Any, source: str) -> bool:
+    """After cookies were added: check_url must open without a sign-in screen. On success the role is signed in."""
     page = await session.acquire_page()
     try:
         url = ctx.resolve(spec.check_url)
@@ -339,15 +350,38 @@ async def _signed_in_from_state(ctx: RunContext, session: BrowserSession, role: 
         await settle(page, quiet_ms=1500)
         screen = await auth.detect(page, ctx, redirected=url_key(page.url) != url_key(url))
         if screen is not None or auth.SIGNIN_PATH.search(urlsplit(page.url).path):
-            ctx.log(f"the storage state {path.name} for {role} is no longer signed in ({page.url}); using the "
-                    "sign-in form", "warning")
+            ctx.log(f"{source} for {role} is no longer signed in ({page.url}); using the sign-in form", "warning")
             return False
         ctx.auth = auth.AuthState(role=role, signed_in_at=page.url)
         ctx.signed_in = True
         ctx.identities[role] = await auth.verify_identity(page, ctx, role, spec)
     finally:
         await session.release_page(page)
-    ctx.log(f"signed in as {role} from the storage state {path.name} (no sign-in form, no captcha)")
+    return True
+
+
+async def _signed_in_from_command(ctx: RunContext, session: BrowserSession, role: str, spec: Any) -> bool:
+    """Sign in as a role with the cookies its command prints (signin.roles.<role>.cookie_command, or via: wp-cli):
+    no password. False (the sign-in form is used) when the command fails or check_url does not open with them."""
+    from . import cookie_signin
+
+    if not spec.check_url:
+        ctx.log(f"signin.roles.{role}.cookie_command needs check_url (a page only this role can open) to prove it "
+                "works; using the sign-in form", "warning")
+        return False
+    try:
+        cookies = await cookie_signin.mint(ctx, role, spec)
+        await session.context.add_cookies(cookies)
+    except Exception as exc:
+        ctx.log(f"no cookies for {role} from its command ({ctx.redact(str(exc).splitlines()[0][:200])}); using the "
+                "sign-in form", "warning")
+        return False
+    source = "wp-cli" if spec.via == "wp-cli" and not spec.cookie_command else "its cookie command"
+    if not await _check_url_opens(ctx, session, role, spec, f"the cookies from {source}"):
+        await session.forget_state(_origin_of(ctx.base_url))
+        return False
+    ctx.log(f"signed in as {role} by {source} ({len(cookies)} cookies: "
+            f"{', '.join(sorted({c['name'] for c in cookies}))}; no password, no sign-in form)")
     return True
 
 
@@ -903,6 +937,11 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
     ) or {}
     # Journeys written by a model may hold a wrong guess; they are reported but do not fail the run.
     failed_for_sure = sum(r["status"] == "failed" and r["source"] != "ai" for r in results)
+    # A failure the harness caused (the scenario as written, LeanQA's lookup, the network or a rate limit) says
+    # nothing about the app: alone, such failures make the run incomplete, not failed.
+    harness = [r["name"] for r in results if r["status"] == "failed" and r["source"] != "ai"
+               and result_cause(r) in HARNESS_CAUSES]
+    failed_for_sure -= len(harness)
     blocking = by_severity.get("critical", 0) + by_severity.get("high", 0)
     # A role that could not sign in (or signed in as someone else) left its pages untested: the run cannot pass on
     # the strength of what it skipped. Nor can a run in which no scenario ran at all.
@@ -914,10 +953,13 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
                  and r["name"] not in added]
     status = "cancelled" if cancelled else (
         "failed" if failed_for_sure or blocking or roles_failed or nothing_ran else
-        "incomplete" if unchecked else "passed")
-    if status == "incomplete":
+        "incomplete" if unchecked or harness else "passed")
+    if status == "incomplete" and unchecked:
         ctx.log(f"run is incomplete, not passed: {len(unchecked)} scenario(s) end on an unchecked action: "
                 + ", ".join(unchecked[:5]))
+    if status == "incomplete" and harness:
+        ctx.log(f"run is incomplete, not failed: its {len(harness)} failure(s) are harness problems (the scenario, "
+                "LeanQA or the environment), not app defects: " + ", ".join(harness[:5]))
     not_reached = {r["name"]: [s["label"] for s in r.get("steps") or [] if s.get("status") == "not_reached"]
                    for r in results}
     return {
@@ -925,10 +967,11 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         # The verdicts behind the one status: the scenarios' own checks, what the audits found (critical/high), and
         # whether every declared role signed in as itself.
         "verdicts": {"scenarios": "failed" if failed_for_sure or nothing_ran else
-                     "incomplete" if unchecked else "passed",
+                     "incomplete" if unchecked or harness else "passed",
                      "audit": "failed" if blocking else "passed", "blocking": blocking,
                      **({"roles": "failed" if roles_failed else "passed"} if declared_roles(ctx) else {})},
         **({"roles_failed": roles_failed} if roles_failed else {}),
+        **({"harness_only": harness} if harness and not failed_for_sure else {}),
         # A role whose sign-in was blocked (a captcha, a missing secret): none of its scenarios tested anything.
         **({"roles_not_tested": untested_roles} if (untested_roles := {
             role: {"why": why, "scenarios": [r["name"] for r in results
@@ -1065,6 +1108,14 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.page_actions, ctx.variables, ctx.last_status = [], dict(scenario.variables), None
     ctx.idle_click, ctx.scenario_moved, ctx.signin_redirect = "", False, ""
     ctx.typed = []
+    from . import client_address
+
+    address = client_address.choose(ctx, scenario)
+    client_address.switch(ctx, address)
+    if address:
+        ctx.variables.setdefault("client_address", address)
+        await client_address.install(ctx, session.context)
+        ctx.log(f"“{scenario.name}” sends client address {address} ({client_address.header_name(ctx)})")
     sequence = scenario.run_steps  # setup, then steps; the teardown runs after them, whatever happened
     if "ai" in scenario.tags:
         source = "ai"
@@ -1535,6 +1586,21 @@ async def _scoped_text(page: Page, target: Any, ctx: RunContext) -> str | None:
 # target, an HTTP error, a crash), "scenario" (the scenario cannot run as written: its target is not on the page or
 # is not the kind of control the step needs, a secret is missing) or "unclear" (anything else: a timeout while
 # acting, a browser error).
+HARNESS_CAUSES = ("scenario", "tool", "environment")  # the harness was wrong, not the app
+
+
+def result_cause(result: dict[str, Any]) -> str:
+    """The cause of a failed result: its failed step's (app | scenario | tool | environment | unclear)."""
+    steps_ = result.get("steps") or []
+    if isinstance(steps_, str):
+        try:
+            steps_ = json.loads(steps_)
+        except ValueError:
+            steps_ = []
+    step = next((s for s in steps_ if isinstance(s, dict) and s.get("status") == "failed"), {})
+    return str(step.get("cause") or "unclear")
+
+
 SCENARIO_ERRORS = ("could not find element", "no such enabled control", "elements match", "is not on the page")
 
 
@@ -1768,6 +1834,9 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
         case "request":
             try:
                 note = await steps.request_step(page, ctx, value)
+            except (steps.RequestNotSent, steps.RequestThrottled) as exc:
+                ctx.log(f"request step: {str(exc)[:160]}: an environment problem, not the app's answer")
+                raise EnvironmentProblem(str(exc)) from None
             except steps.StepError as exc:
                 raise StepFailed(str(exc)) from None
         case "stripe_test_pay":

@@ -210,11 +210,15 @@ What is sent to a model, and what never is (your source code is never sent): [do
 
 LeanQA is an MCP server on the same port as the panel: `http://localhost:7878/mcp` (streamable HTTP),
 or `leanqa mcp` over stdio. Cursor, Windsurf, VS Code (Copilot agent mode), Codex CLI, Gemini CLI and
-any MCP-capable agent can use it. For example, Cursor's `.cursor/mcp.json`:
+any MCP-capable agent can use it. Register it in one line, in the folder your agent sessions start in:
 
-```json
-{"mcpServers": {"leanqa": {"url": "http://localhost:7878/mcp"}}}
+```sh
+leanqa install-mcp                     # Claude Code (.mcp.json); --scope user for every folder
+leanqa install-mcp --client cursor     # or windsurf, vscode, codex, gemini; --stdio to have the agent start it
 ```
+
+If the agent does not list LeanQA's tools, `leanqa doctor` says why (server not running, another program on
+the port, no config entry for that folder, a wrong port, a Claude Code approval still pending or declined).
 
 The agent's workflow:
 
@@ -371,7 +375,9 @@ leanqa analyze path/to/project
 | `leanqa load <folder-or-url> [--kind smoke\|load\|stress\|spike\|soak\|burst] [--users N] [--duration S] [--path /p] [--p95 MS] [--errors 0.01] [--profile NAME] [--yes]` | Run a load or stress test. Exit 1 when a threshold broke, 2 when it could not run. |
 | `leanqa analyze <folder> [--json]` | Describe a project: stack, start command, routes, tests. |
 | `leanqa projects list` / `leanqa projects rm <id>` | List the projects LeanQA knows, or delete one (with its runs and scenarios) that was left on a wrong address. |
-| `leanqa doctor` | Check the installation (also: where the command is, active runs, addresses with two projects). |
+| `leanqa doctor [--project PATH]` | Check the installation (also: where the command is, active runs, addresses with two projects) and why an agent does or does not see the MCP server. |
+| `leanqa install-mcp [--client claude-code\|cursor\|windsurf\|vscode\|codex\|gemini] [--scope project\|user] [--stdio] [--print]` | Register LeanQA's MCP server with a coding agent. |
+| `leanqa restore RUN` | Put a shared site back as it was before a run (`shared.restore` in `leanqa.yml`). |
 | `leanqa resume RUN` | Run on an interrupted run on the running server (a server stop's runs resume by themselves). |
 | `leanqa install-browser` | Download the Chromium LeanQA drives. |
 | `leanqa mcp` | Serve MCP over stdio. |

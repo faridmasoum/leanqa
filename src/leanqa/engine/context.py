@@ -109,6 +109,9 @@ class RunContext:
     throttle_url: str = ""
     extra_delay_ms: int = 0  # added after the app rate-limited the test
     calm_pages: int = 0  # pages in a row without being rate-limited: the extra delay is halved every few
+    client_address: str = ""  # the current conversation's address (network.client_address), "" = none
+    client_pool: Any = None  # engine.client_address.AddressPool, made on first use
+    client_throttle: dict[str, dict[str, Any]] = field(default_factory=dict)  # address -> its rate-limit back-off
     form_started: float = 0.0  # when the form under test started; throttled after that: stop testing it
     acted: set[str] = field(default_factory=set)  # controls already clicked in this run (see engine.interact)
     actions: dict[str, int] = field(default_factory=dict)  # what clicking did: clicked, dialogs, forms, skipped...

@@ -6,6 +6,7 @@ The web panel, the command line and the MCP server are thin layers over :class:`
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shlex
@@ -223,6 +224,7 @@ class LeanQA:
     def __init__(self, settings: Settings | None = None, db: Database | None = None):
         self.base_settings = settings or get_settings()
         self.db = db or get_db()
+        self._site_locks: dict[str, asyncio.Lock] = {}  # shared.lock: runs against one address take turns
         self.hub = Hub()
         self.db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.browser = BrowserManager(self.settings)
@@ -641,6 +643,61 @@ class LeanQA:
         if run is None:
             raise NotFound(f"run {run_id} does not exist")
         return run
+
+    def reclassify_failure(self, run_id: str, scenario: str, cause: str, note: str = "", step: int = 0
+                           ) -> dict[str, Any]:
+        """Move a finished run's failed scenario to another cause (set_failure_cause). Its step records the move,
+        its assertion issue takes the cause's severity, and the run's status is worked out again."""
+        from .engine.runner import HARNESS_CAUSES, result_cause
+
+        run = self.run(run_id)
+        if run["status"] in ACTIVE:
+            raise ValueError(f"run {run_id} is still {run['status']}; reclassify after it finished")
+        results = self.db.query("SELECT * FROM results WHERE run_id = ?", [run_id])
+        result = next((r for r in results if r["name"] == scenario and r["status"] == "failed"), None)
+        if result is None:
+            failed = [r["name"] for r in results if r["status"] == "failed"]
+            raise ValueError(f"no failed scenario named “{scenario}”" + (f"; failed: {', '.join(failed[:8])}"
+                                                                         if failed else "; nothing failed"))
+        steps = result.get("steps") or []
+        if isinstance(steps, str):
+            steps = json.loads(steps)
+        record = next((s for s in steps if (s.get("index") == step if step else s.get("status") == "failed")), None)
+        if record is None or record.get("status") != "failed":
+            raise ValueError(f"step {step} of “{scenario}” did not fail")
+        before = str(record.get("cause") or "unclear")
+        record["cause"] = cause
+        record["reclassified"] = {"from": before, "note": note[:500], "at": time.time()}
+        self.db.update("results", result["id"], {"steps": steps})
+        for issue in self.db.query("SELECT * FROM issues WHERE run_id = ? AND kind = 'assertion'", [run_id]):
+            if f"“{scenario}”" in issue["title"] and issue["severity"] in ("high", "medium") and \
+                    issue.get("details", {}).get("source") != "ai":
+                severity = "medium" if cause in HARNESS_CAUSES else "high"
+                self.db.update("issues", issue["id"], {"severity": severity,
+                                                        "details": {**(issue.get("details") or {}), "cause": cause}})
+        summary = dict(run.get("summary") or {})
+        status = run["status"]
+        if status in ("passed", "failed", "incomplete") and summary:
+            results = self.db.query("SELECT * FROM results WHERE run_id = ?", [run_id])
+            own = [r for r in results if r["status"] == "failed" and r.get("source") != "ai"]
+            app = [r for r in own if result_cause(r) not in HARNESS_CAUSES]
+            harness = [r["name"] for r in own if result_cause(r) in HARNESS_CAUSES]
+            verdicts = dict(summary.get("verdicts") or {})
+            blocking = self.db.one("SELECT COUNT(*) AS n FROM issues WHERE run_id = ? AND severity IN "
+                                   "('critical', 'high')", [run_id]) or {}
+            unchecked = verdicts.get("scenarios") == "incomplete" and not summary.get("harness_only")
+            status = ("failed" if app or summary.get("roles_failed") or int(blocking.get("n") or 0)
+                      and verdicts.get("audit") == "failed" else
+                      "incomplete" if harness or unchecked else "passed")
+            verdicts["scenarios"] = "failed" if app else "incomplete" if harness or unchecked else "passed"
+            summary.update(status=status, verdicts=verdicts)
+            summary.pop("harness_only", None)
+            if harness and not app:
+                summary["harness_only"] = harness
+            self.db.update("runs", run_id, {"status": status, "summary": summary})
+        serverlock.log(self.settings.home, f"reclassify {run_id} “{scenario}” step {record.get('index')}: "
+                                           f"{before} -> {cause}; run {status}")
+        return {"from": before, "step": record.get("index"), "status": status}
 
     def run_detail(self, run_id: str) -> dict[str, Any]:
         run = self.run(run_id)
@@ -1242,8 +1299,12 @@ class LeanQA:
 
                     summary = await execute_load(ctx, self.browser)
                 else:
+                    from .engine import shared
+
                     earlier = self._earlier_results(ctx) if options.get("resumed") else []
-                    summary = await execute_run(ctx, items, self.browser, earlier=earlier)
+                    summary = await shared.around_run(
+                        ctx, self._site_locks, lambda: execute_run(ctx, items, self.browser, earlier=earlier),
+                        _origin_of(ctx.base_url))
                 if self._stopping and summary["status"] == "cancelled":
                     self._interrupted(ctx, SERVER_STOPPED)
                 else:

@@ -38,7 +38,10 @@ def render_report(core: LeanQA, run_id: str, fmt: str) -> tuple[bytes, str]:
 
 
 def junit(run: dict[str, Any]) -> str:
-    """One <testcase> per scenario, plus one per blocking issue so CI surfaces them."""
+    """One <testcase> per scenario, plus one per blocking issue so CI surfaces them. A scenario that failed because
+    the harness was wrong (scenario, LeanQA, environment) is skipped with the reason, not a failure."""
+    from ..engine.runner import HARNESS_CAUSES, result_cause
+
     results, issues = run["results"], [i for i in run["issues"] if i.get("origin", "own") == "own"]
     blocking = [i for i in issues if i["severity"] in ("critical", "high") and i["kind"] != "assertion"]
     failures = sum(r["status"] == "failed" for r in results) + len(blocking)
@@ -58,7 +61,10 @@ def junit(run: dict[str, Any]) -> str:
         out.append(f"  <properties>{''.join(props)}</properties>")
     for result in results:
         out.append(f'  <testcase classname="scenario" name={quoteattr(result["name"])} time="{result["duration_ms"] / 1000:.2f}">')
-        if result["status"] == "failed":
+        if result["status"] == "failed" and result_cause(result) in HARNESS_CAUSES:
+            # the harness was wrong (scenario, LeanQA, environment): not a failure of the app under test
+            out.append(f"    <skipped message={quoteattr('harness problem (' + result_cause(result) + '): ' + result['error'][:160])}/>")
+        elif result["status"] == "failed":
             out.append(f"    <failure message={quoteattr(result['error'][:200])}>{escape(result['error'])}</failure>")
         elif result["status"] == "cancelled":
             out.append("    <skipped/>")
@@ -120,6 +126,14 @@ def _facts_block(summary: dict[str, Any]) -> str:
         parts.append(f"<details><summary>Writes this run made: {writes['total']} requests that may have changed the "
                      "app's data</summary><table><tr><th>Method</th><th>Path</th><th>Status</th><th>Role</th>"
                      f"<th>Scenario</th><th>Sent by</th></tr>{rows}</table>{more}</details>")
+    site = summary.get("site_state") or {}
+    change = site.get("change") or {}
+    if change.get("options") or change.get("rows"):
+        rows = "".join(f"<tr><td>option</td><td>{e(name)}</td><td>changed</td></tr>" for name in change["options"])
+        rows += "".join(f"<tr><td>table</td><td>{e(table)}</td><td>{item.get('added', 0):+d} rows</td></tr>"
+                        for table, item in change["rows"].items())
+        parts.append(f"<details open><summary>Site state this run changed: {e(site.get('summary', ''))}</summary>"
+                     f"<table><tr><th>Kind</th><th>Name</th><th>Change</th></tr>{rows}</table></details>")
     return "\n".join(parts)
 
 

@@ -120,7 +120,13 @@ roles, the owner with no or a wrong nonce): an answer other than 401/403 is an i
 (audits.api_access in leanqa.yml: methods read|all, owner, public). LeanQA does not start WordPress: run one (`npx
 @wordpress/env start`, or Docker) and give its URL. leanqa.yml `signin.preset: wordpress` signs in at
 /wp-login.php; get_project_file_format(project_path, base_url) suggests the whole file. A captcha on the sign-in
-screen is reported as "sign-in blocked by a captcha" and that role's scenarios are skipped.
+screen is reported as "sign-in blocked by a captcha" and that role's scenarios are skipped. Without a password: a
+role with `via: wp-cli, cookie_user: NAME` signs in with cookies wp-cli prints (commands.wp: how wp-cli runs, e.g.
+over ssh). A site several testers share: leanqa.yml `shared:` (lock, snapshot of options and plugin-table rows,
+restore). A per-IP rate limit: network.client_address gives each conversation its own X-Forwarded-For.
+Failures are split into app defects and harness problems (scenario, tool, environment); after checking one, move it
+with set_failure_cause. Not seeing LeanQA's tools in a session: `leanqa doctor` says why; `leanqa install-mcp`
+registers it.
 Scenario steps beyond clicks (get_scenario_format): goto {{path, expect_status: 403}} and expect_status for pages
 that must refuse; request (an HTTP call with the session or anonymous, expect_status, expect_json, save values as
 ${{name}}; the WordPress nonce is added on /wp-json/); frame: on a target for fields inside iframes; and
@@ -309,6 +315,24 @@ def failure_cause(result: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return str(step.get("cause") or "unclear"), step
 
 
+HARNESS_CAUSES = ("scenario", "tool", "environment")
+
+
+def failure_split(failures: list[dict[str, Any]]) -> dict[str, int]:
+    """How many failures the app caused, how many the harness did (and of what kind), how many are unclear."""
+    counts = {cause: sum(1 for f in failures if f["cause"] == cause)
+              for cause in ("app", "scenario", "tool", "environment", "unclear")}
+    return {"app": counts["app"], "harness": sum(counts[c] for c in HARNESS_CAUSES), **{
+        c: counts[c] for c in (*HARNESS_CAUSES, "unclear")}}
+
+
+def split_line(split: dict[str, int]) -> str:
+    """App defects N · Harness problems M (scenario a, tool b, environment c) · Unclear k"""
+    kinds = ", ".join(f"{c} {split[c]}" for c in HARNESS_CAUSES if split[c])
+    return (f"App defects {split['app']} · Harness problems {split['harness']}" + (f" ({kinds})" if kinds else "")
+            + (f" · Unclear {split['unclear']}" if split["unclear"] else ""))
+
+
 def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
     """The run for a program: verdicts, failed scenarios, and new findings split into those on pages the change
     touches and the rest, so a caller never parses the text report."""
@@ -334,6 +358,7 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
             continue
         cause, step = failure_cause(result)
         failures.append({"name": result["name"], "error": result["error"], "cause": cause,
+                         **({"reclassified": step["reclassified"]} if step.get("reclassified") else {}),
                          **({"host": result["host"]} if result.get("host") else {}),
                          **({"step": step["index"]} if step.get("index") else {}),
                          **({"element": step["element"]} if step.get("element") else {})})
@@ -347,6 +372,10 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
         + [i["title"] for i in new if i["kind"] == "locator"],
         "leanqa_problems": [f["name"] for f in failures if f["cause"] == "tool"],
         "environment_problems": [f["name"] for f in failures if f["cause"] == "environment"],
+        # the harness was wrong (scenario, LeanQA, environment), apart from the app being wrong (app_defects)
+        "harness_problems": [f["name"] for f in failures if f["cause"] in HARNESS_CAUSES],
+        "unclear": [f["name"] for f in failures if f["cause"] == "unclear"],
+        "failure_split": failure_split(failures),
         "findings": {"new_on_changed_pages": [item(i) for i in touched], "new_elsewhere": [item(i) for i in rest],
                      "new_groups": len({i.get("rule") or i["fingerprint"] for i in new}), "new_findings": len(new),
                      "known": compare["open"] if compare is not None else None,
@@ -403,6 +432,12 @@ def _resolved_plan(run: dict[str, Any], summary: dict[str, Any]) -> dict[str, An
             "pages_opened": summary.get("visited") or []}
 
 
+def _reclassified(result: dict[str, Any]) -> str:
+    step = failure_cause(result)[1]
+    moved = step.get("reclassified") or {}
+    return (f" [reclassified from {moved.get('from')}: {clip(moved.get('note') or '', 120)}]" if moved else "")
+
+
 def _run_facts(summary: dict[str, Any]) -> list[str]:
     """What the run was tested against and what it did: the build, who each role really was, the steps it never
     reached, and every write it sent to the app."""
@@ -447,6 +482,17 @@ def _run_facts(summary: dict[str, Any]) -> list[str]:
     elif beacons:
         lines.append(f"Writes: none that change data; {beacons} analytics beacon{'s' if beacons != 1 else ''} "
                      "(summary.writes).")
+    if summary.get("not_started"):
+        lines.append(f"Shared site: NOT STARTED, {summary['not_started']}; nothing was tested (not an app defect).")
+    site = summary.get("site_state") or {}
+    if site.get("summary"):
+        restored = site.get("restored")
+        lines.append(f"Site state: this run changed {site['summary']}"
+                     + (f"; restored: {restored if isinstance(restored, str) else json.dumps(restored)}"
+                        if restored is not None else "; not restored (shared.restore: report)")
+                     + " (summary.site_state).")
+    elif site.get("error"):
+        lines.append(f"Site state: not recorded after the run ({clip(site['error'], 160)}).")
     return lines
 
 
@@ -623,13 +669,18 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     by_cause: dict[str, list[dict[str, Any]]] = {}
     for result in failed:
         by_cause.setdefault(failure_cause(result)[0], []).append(result)
+    if failed and set(by_cause) != {"app"}:  # the harness's mistakes apart from the app's, before any detail
+        split = failure_split([{"cause": cause} for cause, group in by_cause.items() for _ in group])
+        lines.append("FAILURES: " + split_line(split) + (
+            ": the harness was wrong, not the app (status incomplete, not failed)"
+            if summary.get("harness_only") else ""))
     for cause in ("app", "scenario", "tool", "environment", "unclear"):
         group = by_cause.get(cause) or []
         if not group:
             continue
         lines.append(f"Failed scenarios, {CAUSES[cause]}:" if len(by_cause) > 1 or cause != "app"
                      else "Failed scenarios:")
-        lines += [f"- {r['name']}: {clip(r['error'] or '', 400)}" for r in group[:5]]
+        lines += [f"- {r['name']}: {clip(r['error'] or '', 400)}" + _reclassified(r) for r in group[:5]]
     lines.append(f"Panel: {panel_url}/runs/{run_id}")
     lines.append(f"STATE: {state}")
     shown = compare["shown"] if compare is not None else run["issues"]
@@ -2162,6 +2213,39 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         if not text:
             lines.append(NO_MODEL_TIP)
         return "\n".join(lines)
+
+    @mcp.tool()
+    def set_failure_cause(run_id: str, scenario: str, cause: str, note: str = "", step: int = 0) -> str:
+        """Move a failed scenario to the right cause after you checked it: app (the app is wrong) or scenario | tool
+        | environment (the harness was wrong: your scenario's assumption, LeanQA, the network). `scenario` is its
+        name as the report shows it; `step` the failed step's number (default: the failed one); say why in `note`.
+        The report then counts it there, marked "reclassified", and the run's status follows."""
+        from .. import serverlock
+
+        if cause not in CAUSES:
+            return f"Nothing changed: cause is one of {', '.join(CAUSES)}."
+        try:
+            moved = core.reclassify_failure(run_id, scenario, cause, note, step)
+        except (NotFound, ValueError) as exc:
+            return f"Nothing changed: {exc}"
+        serverlock.log(core.settings.home, f"set_failure_cause {run_id} “{scenario}”: {moved['from']} -> {cause}")
+        split = failure_split(run_json(core, run_id)["scenarios"]["failures"])
+        return (f"“{scenario}” step {moved['step']}: {moved['from']} -> {cause}. Run {run_id} is now "
+                f"{moved['status']}. {split_line(split)}.")
+
+    @mcp.tool()
+    async def doctor(project_path: str = "") -> str:
+        """Why an agent does or does not see LeanQA: is the server on its port LeanQA, does /mcp answer, which agent
+        configs (Claude Code .mcp.json / ~/.claude.json, Cursor, VS Code, Windsurf, Codex, Gemini) name it for
+        sessions started in project_path, on which port, and whether Claude Code approved it. Each fault has a fix."""
+        from .. import serverlock
+        from ..doctor import agent_checks, render
+
+        folder = Path(project_path).expanduser() if project_path else Path.cwd()
+        checks = await asyncio.to_thread(agent_checks, core.settings.host, core.settings.port, folder)
+        faults = sum(1 for good, _, _ in checks if good is False)
+        serverlock.log(core.settings.home, f"doctor tool: {faults} fault(s) for sessions in {folder}")
+        return render(checks)
 
     @mcp.tool()
     def export_report(run_id: str, format: str = "json") -> str:

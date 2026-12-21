@@ -30,6 +30,48 @@ In stdio mode LeanQA runs inside the agent's process (headless), using the same 
 MCP configuration formats change between agent versions. The snippets below follow each vendor's
 documentation at the time of writing; if one does not work, check your agent's MCP documentation.
 
+### One line: `leanqa install-mcp`
+
+Run it in the folder your agent sessions start in:
+
+```sh
+leanqa install-mcp                                  # Claude Code, this folder (.mcp.json)
+leanqa install-mcp --scope user                     # Claude Code, every folder (runs `claude mcp add`)
+leanqa install-mcp --client cursor                  # or windsurf, vscode, codex, gemini
+leanqa install-mcp --stdio                          # the agent starts LeanQA itself
+leanqa install-mcp --print                          # show the entry, change nothing
+```
+
+It merges LeanQA's entry into the agent's config file (other servers are left as they are; the file is copied
+once to `<name>.leanqa-backup` first). Agents read MCP servers when a session starts: start a new session
+afterwards.
+
+### When the agent does not see LeanQA
+
+`leanqa doctor` ends with an "Agent connection" part, for the folder you run it in (or `--project PATH`):
+
+- whether LeanQA answers on its port, or another program holds the port;
+- whether `POST /mcp` answers `initialize`;
+- every agent config that names `leanqa` for sessions in that folder (Claude Code's `.mcp.json` and
+  `~/.claude.json`, Cursor, VS Code, Windsurf, Codex, Gemini), the port it points at, and a stdio command that
+  is not on `PATH`;
+- for Claude Code, whether the project's `.mcp.json` entry was approved, declined
+  (`claude mcp reset-project-choices`) or not yet asked.
+
+Each fault comes with the line that fixes it. The MCP tool `doctor(project_path?)` and `GET /api/doctor` give
+the same checks.
+
+### Claude Code
+
+`.mcp.json` in your project (`leanqa install-mcp` writes it), or for every folder
+`claude mcp add --transport http --scope user leanqa http://127.0.0.1:7878/mcp`:
+
+```json
+{"mcpServers": {"leanqa": {"type": "http", "url": "http://127.0.0.1:7878/mcp"}}}
+```
+
+`claude mcp list` shows what a session in that folder sees.
+
 ### Cursor
 
 `.cursor/mcp.json` in your project (or `~/.cursor/mcp.json` for all projects):
@@ -132,6 +174,8 @@ installed only in a project's virtual environment, run it through that environme
 | `get_settings(project_id)` | Every project setting with its value and where it comes from (project, global, default). |
 | `update_project_settings(project_id, changes, user_confirmed?)` | Change settings of one project only. `allow_destructive` needs `user_confirmed=true`. |
 | `get_ai_status()` | Models configured (cheapest first), and what having none means for the agent's tokens. |
+| `set_failure_cause(run_id, scenario, cause, note?, step?)` | Move a failed scenario to `app`, `scenario`, `tool` or `environment` after checking it; the run's status follows. |
+| `doctor(project_path?)` | Why an agent does or does not see LeanQA: the server on the port, `/mcp`, every agent config naming it, Claude Code approval; each fault with its fix. |
 | `find_app_url(project_id)` | Ask the configured model where the app runs and store the answer. |
 | `suggest_scenarios(project_id, goal?)` | Ask the configured model for journey scenarios and save them. |
 | `update_scenario(scenario_id, scenario_yaml?, enabled?)` / `delete_scenario(scenario_id)` | Change, turn off or delete a saved scenario. |
@@ -238,6 +282,15 @@ a fill on something that is not a field, sign-in steps while already signed in) 
 `environment_problems` (the address did not answer fully twice: a tunnel's or proxy's error page, a load
 that timed out; run again). Each failure has `cause` (`app | scenario | tool | environment | unclear`) and, when there is one, `element`: the element's box and its
 display, visibility and opacity, and what hides it. Scenario problems are reported at medium severity.
+
+The harness's mistakes are kept apart from the app's: `harness_problems` lists the failures whose cause is
+`scenario`, `tool` or `environment`, `failure_split` counts them, and the text report starts its failures with
+`FAILURES: App defects N · Harness problems M (scenario a, tool b, environment c)`. A request that could not be
+sent, or that the app rate-limited (429) where the scenario did not expect it, is an environment problem. A run
+whose only failures are the harness's is `incomplete`, not `failed` (`summary.harness_only`; `leanqa run` exits
+2), and JUnit marks those scenarios skipped with the reason. When you find that a failure was your scenario's
+assumption (or that a "scenario problem" is a real defect), move it with `set_failure_cause(run_id, scenario,
+cause, note)`: the report counts it there, marked "reclassified", and the run's status follows.
 
 ## Without MCP: plain HTTP
 

@@ -102,7 +102,8 @@ def run(
     follow_links: bool = typer.Option(False, "--follow-links", help="With --path: also open the pages they link to."),
 ) -> None:
     """Test a project or URL once, in the terminal. Exit code 1 when problems are found (with --fail-on: only new
-    issues at that severity or worse), 2 when the run could not start."""
+    issues at that severity or worse), 2 when the run could not start or every failure was the harness's (the
+    scenario as written, LeanQA, the environment), not the app's."""
     if not target and not project_id:
         console.print("[red]Give a project folder, a URL, or --project <id>.[/]")
         raise typer.Exit(2)
@@ -294,6 +295,8 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
 
         own = [i for i in compare["new"] if issue_origin(i) == "own"]
         return fail_exit(detail["status"], own, threshold)
+    if detail["status"] == "incomplete" and (detail.get("summary") or {}).get("harness_only"):
+        return 2  # every failure was the harness's (scenario, LeanQA, environment): not an app defect
     return 0 if detail["status"] in ("passed", "incomplete") else 1  # incomplete: said, not a failure
 
 
@@ -426,6 +429,8 @@ async def _load(target: str, project_id: str | None, spec: dict[str, Any], profi
             console.print(f"[red]{escape(detail['error'])}[/]")
     if detail["status"] in ("interrupted", "cancelled"):
         return 2
+    if detail["status"] == "incomplete" and (detail.get("summary") or {}).get("harness_only"):
+        return 2  # every failure was the harness's (scenario, LeanQA, environment): not an app defect
     return 0 if detail["status"] in ("passed", "incomplete") else 1  # incomplete: said, not a failure
 
 
@@ -562,8 +567,11 @@ def analyze(
 
 
 @app.command()
-def doctor() -> None:
-    """Check that everything LeanQA needs is installed and reachable."""
+def doctor(
+    project: Path = typer.Option(Path("."), help="The folder agent sessions start in (for the MCP checks)."),
+) -> None:
+    """Check that everything LeanQA needs is installed and reachable, and why an agent does or does not see its
+    MCP server."""
     settings = get_settings()
     ok = True
 
@@ -621,7 +629,109 @@ def doctor() -> None:
     _check_text_model(settings, line)
     for tool in ("node", "docker", "git"):
         line(bool(shutil.which(tool)) or None, f"{tool} {'found' if shutil.which(tool) else 'not found (only needed for projects that use it)'}")
+    from .doctor import agent_checks
+    from .serverlock import log as server_log
+
+    console.print(f"\n[bold]Agent connection[/] (sessions started in {project.resolve()})")
+    checks = agent_checks(settings.host, settings.port, project)
+    for good, text, fix in checks:
+        line(good, escape(text), escape(fix))
+    faults = [text for good, text, _ in checks if good is False]
+    server_log(settings.home, "doctor: agent connection " + ("ok" if not faults else "faults: " + "; ".join(faults)))
     raise typer.Exit(0 if ok else 1)
+
+
+@app.command()
+def restore(run_id: str = typer.Argument(..., help="The run whose site changes to undo (shared.snapshot).")) -> None:
+    """Put a shared site back as it was before a run: its options, and with shared.restore: rows its added rows
+    (leanqa.yml shared:, from the state record the run saved). For a restore a stopped run did not finish."""
+    from . import projectfile
+    from .db import get_db
+    from .engine import shared
+    from .serverlock import log as server_log
+
+    settings = get_settings()
+    db = get_db()
+    run = db.get("runs", run_id)
+    record_path = settings.artifacts_dir / run_id / shared.STATE_FILE
+    if not run or not record_path.exists():
+        console.print(f"[red]No state record for run {escape(run_id)} ({record_path}); only runs with "
+                      "shared: {snapshot: true} have one.[/]")
+        raise typer.Exit(1)
+    project = db.get("projects", run["project_id"]) or {}
+    options = run.get("options") or {}
+    spec = projectfile.from_options(options if isinstance(options, dict) else {}) \
+        or projectfile.resolve(project.get("path") or "")  # the declaration the run itself used
+    if spec is None or not spec.shared.snapshot or spec.shared.restore == "report":
+        console.print("[red]leanqa.yml sets no shared.restore (options or rows): nothing is restored.[/]")
+        raise typer.Exit(1)
+    record = json.loads(record_path.read_text())
+    site = shared.Site(spec.shared, spec.commands.wp, project.get("path"), project.get("base_url") or "")
+
+    def say(message: str, level: str = "info") -> None:
+        console.print(("[yellow]" if level == "warning" else "") + escape(message) + ("[/]" if level == "warning"
+                                                                                     else ""))
+
+    console.print(f"Restoring the site of run {run_id}: {escape(shared.describe(record['change']))}")
+    try:
+        done = asyncio.run(site.restore(record["before"], record["after"], say))
+    except shared.SharedError as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1) from None
+    server_log(settings.home, f"restore {run_id}: {json.dumps(done)}")
+    console.print(f"[green]✓[/] restored: {json.dumps(done)}")
+
+
+@app.command("install-mcp")
+def install_mcp(
+    client: str = typer.Option("claude-code", help="claude-code, cursor, windsurf, vscode, codex or gemini."),
+    scope: str = typer.Option("project", help="project (a file in the project folder) or user (every folder)."),
+    project: Path = typer.Option(Path("."), help="The folder agent sessions start in."),
+    stdio: bool = typer.Option(False, "--stdio", help="Have the agent start LeanQA itself instead of connecting "
+                                                      "to the running server."),
+    print_only: bool = typer.Option(False, "--print", help="Show the entry and where it goes; change nothing."),
+) -> None:
+    """Register LeanQA's MCP server with a coding agent in one line, e.g. `leanqa install-mcp` for Claude Code."""
+    from . import agents
+    from .serverlock import log as server_log
+
+    settings = get_settings()
+    url = agents.mcp_url(settings.host, settings.port)
+    known = agents.BY_ID.get(client)
+    if known is None:
+        console.print(f"[red]Unknown client {escape(client)}. One of: {', '.join(agents.BY_ID)}.[/]")
+        raise typer.Exit(2)
+    if scope not in ("project", "user"):
+        console.print("[red]--scope is project or user.[/]")
+        raise typer.Exit(2)
+    if print_only:
+        value = agents.entry(known, url, stdio)
+        if known.id == "claude-code" and scope == "user":
+            print(" ".join(agents.claude_add_command(url, scope, stdio)))
+        else:
+            try:
+                where = agents.config_path(known, scope, project.resolve(), Path.home())
+            except ValueError as exc:
+                console.print(f"[red]{escape(str(exc))}[/]")
+                raise typer.Exit(2) from None
+            print(f"# {where}")
+            print(json.dumps({known.servers_key or "mcp_servers": {agents.NAME: value}}, indent=2))
+        return
+    try:
+        done = agents.install(client, scope, project.resolve(), Path.home(), url, stdio)
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1) from None
+    target = done.get("path") or " ".join(done.get("command") or [])
+    server_log(settings.home, f"install-mcp: {done['client']} {scope} {done['action']}: {target}")
+    if done["action"] == "run this command":
+        console.print(f"`claude` is not on PATH. Run this where it is:\n  {escape(target)}")
+    else:
+        console.print(f"[green]✓[/] {done['client']} ({scope}): {done['action']} {escape(target)}")
+    console.print(f"[dim]{escape(done['note'])}[/]")
+    if not stdio:
+        console.print(f"[dim]The agent connects to {url}: keep `leanqa up` running.[/]")
+    console.print("[dim]Check what the agent will see: leanqa doctor[/]")
 
 
 def _server_active_runs(settings: Any) -> int | None:

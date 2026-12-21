@@ -2,13 +2,16 @@
 
 DSL_REFERENCE = """\
 A scenario is YAML: {name, steps: [...], viewport?: desktop|tablet|mobile, tags?: [...], role?: ROLE,
-setup?: [...], teardown?: [...], variables?: {name: value}, each?: [{name: value}, ...], fresh?: true}.
+setup?: [...], teardown?: [...], variables?: {name: value}, each?: [{name: value}, ...], fresh?: true,
+client_address?: 10.77.0.5 | false}.
 setup steps run first; teardown steps run last, also after a failed step (put back what setup changed).
 variables are ${name} values from the start. each runs the scenario once per row, named "Name [k=v]", with the
 row's values as ${name}: e.g. each: [{mode: dark}, {mode: light}] with command: "wp option update x ${mode}".
 fresh: true starts the scenario in a new tab with every opened site's storage cleared (a chat that remembers the
 last conversation); a signed-in run keeps only its sign-in. Each run already starts clean, and sessionStorage is
 cleared between scenarios.
+client_address: the address this scenario sends to the app (X-Forwarded-For, or network.client_address.header),
+over the pool network.client_address gives each conversation; false sends none. ${client_address} holds it.
 role names an account declared in the project file (signin.roles, see get_project_file_format): the scenario runs
 signed in as that role. Without a role it runs signed out (and crawls run once more for every declared role).
 When LeanQA signed in before the scenarios (the start page asked for it), every scenario starts with that session:

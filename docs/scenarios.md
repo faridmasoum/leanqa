@@ -337,6 +337,41 @@ Where the details come from, first match wins:
    kept in memory for this run only unless *Remember* is ticked. *Continue without signing in* goes on
    and reports the pages that could not be tested. When nobody is watching the run, it does not wait.
 
+### Without a password
+
+A role declared in `leanqa.yml` can sign in with session cookies a command prints, instead of a password. For
+WordPress, `via: wp-cli` uses wp-cli's own `wp_generate_auth_cookie` for the account `cookie_user`:
+
+```yaml
+commands: {allow: true, wp: "ssh qa@site wp --path=/srv/www"}
+signin:
+  preset: wordpress
+  roles:
+    editor: {via: wp-cli, cookie_user: qa-editor}
+```
+
+Any other stack: `cookie_command` prints the cookies (JSON `[{name, value, path}]`, a Playwright storage state,
+or `Set-Cookie` lines); `{user}` in it is `cookie_user`. The cookies must open the role's `check_url`, else the
+sign-in form is used with the role's `*_env` values. The command runs under `commands.allow`, like a `command`
+step; its output is never logged, and the cookie values are masked everywhere.
+
+### One conversation, one address
+
+A chat widget that limits messages per IP throttles a whole test run when every conversation comes from the same
+gateway. `network.client_address` in `leanqa.yml` gives each scenario (`per: scenario`), each `each:` row
+(`per: row`) or the run (`per: run`) its own address from a pool, sent as `X-Forwarded-For` (or `header`) to the
+app's own origin only:
+
+```yaml
+network:
+  client_address: {pool: 10.77.0.0/16, per: row}
+```
+
+A scenario can set its own (`client_address: 10.77.0.5`) or none (`client_address: false`); `${client_address}`
+holds it. The rate-limit back-off is kept per address. It only works where the app trusts that header from your
+gateway, so it is for your own site. A request step the app answers with 429 (when the scenario did not expect
+429) is an environment problem, not an app defect.
+
 To protect real accounts, a refused sign-in is tried twice at most, sign-in forms are left out of form
 testing, and the values are never shown in steps, errors or logs. A sign-in page reached through a
 plain link (no redirect) is only used when the details are already known, so a "Log in" link on a

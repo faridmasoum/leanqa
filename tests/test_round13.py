@@ -183,7 +183,8 @@ async def test_a_gateway_error_is_retried_once(core, site):
 
 async def test_a_gateway_that_stays_down_is_the_environment(core, site):
     detail = await run(core, site, "name: Down\nsteps:\n  - goto: /down\n")
-    assert detail["status"] == "failed"
+    # R15-5: a run whose only failures are the environment's is incomplete, not failed (it says nothing of the app)
+    assert detail["status"] == "incomplete" and detail["summary"]["harness_only"] == ["Down"]
     result = detail["results"][0]
     assert result.get("cause") == "environment" or "environment" in str(result), result
 

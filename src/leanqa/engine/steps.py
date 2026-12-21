@@ -48,6 +48,14 @@ class StepError(Exception):
     """The step ran and its check did not hold (the runner turns it into a failed step)."""
 
 
+class RequestNotSent(StepError):
+    """The request never reached the app (DNS, refused connection, TLS, timeout): an environment problem."""
+
+
+class RequestThrottled(StepError):
+    """The app answered 429 where the scenario did not expect it: the limit hid the answer (environment)."""
+
+
 # --- ${name} values ----------------------------------------------------------------------------------------------
 def expand(ctx: RunContext, value: Any) -> Any:
     """``value`` with ``${name}`` filled in: first values the scenario saved (request ``save:``), then secrets.
@@ -166,6 +174,12 @@ async def request_step(page: Page, ctx: RunContext, spec: dict[str, Any]) -> str
         raise StepError(f"{host} was not requested: "
                         f"{why_blocked(ctx.spec.source if ctx.spec is not None else '')}; {how_to_allow([host])}")
     headers = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
+    if ctx.client_address:  # this conversation's address (network.client_address), to the app's origin only
+        from .client_address import header_name, same_origin
+
+        name = header_name(ctx)
+        if same_origin(url, ctx.base_url) and not any(k.lower() == name.lower() for k in headers):
+            headers[name] = ctx.client_address
     anonymous = str(spec.get("as") or "session") == "anonymous"
     nonce_used = ""
     if not anonymous and spec.get("nonce", True) is not False and ("/wp-json/" in url or "rest_route=" in url) \
@@ -214,14 +228,18 @@ async def _send_and_check(page: Page, ctx: RunContext, spec: dict[str, Any], met
             api_response = await page.context.request.fetch(url, **options)
             status, text = api_response.status, await api_response.text()
     except httpx.HTTPError as exc:
-        raise StepError(f"{method} {url} could not be sent: {exc}") from None
+        raise RequestNotSent(f"{method} {url} could not be sent: {exc}") from None
     except Exception as exc:
-        raise StepError(f"{method} {url} could not be sent: {str(exc).splitlines()[0][:200]}") from None
+        raise RequestNotSent(f"{method} {url} could not be sent: {str(exc).splitlines()[0][:200]}") from None
     ctx.last_status = status
     who = "signed out" if anonymous else (f"as {ctx.role}" if ctx.role else ("signed in" if ctx.signed_in
                                                                               else "with the page's cookies"))
     excerpt = " ".join(text.split())[:200]
     wanted = statuses(spec["expect_status"]) if "expect_status" in spec else None
+    if status == 429 and (wanted is None or 429 not in wanted):
+        raise RequestThrottled(f"{method} {url} ({who}) was rate-limited (HTTP 429), so the app's answer was not "
+                               "checked" + (f": {excerpt}" if excerpt else "") + ". Run again later, or give each "
+                               "conversation its own address (network.client_address)")
     if wanted is not None and status not in wanted:
         raise StepError(f"{method} {url} ({who}) answered HTTP {status}, expected "
                         f"{' or '.join(map(str, wanted))}" + (f": {excerpt}" if excerpt else ""))

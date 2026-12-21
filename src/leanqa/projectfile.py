@@ -82,6 +82,12 @@ class RoleSpec(_Strict):
     # sign-in form when check_url opens with it, e.g. when the login page has a captcha. It holds a session: keep it
     # out of version control.
     storage_state: str = ""
+    # Sign in without a password: a command that prints this role's session cookies (JSON [{name, value, path}],
+    # a storage state, or Set-Cookie lines); {user} is cookie_user, {wp} is commands.wp. Runs under
+    # commands.allow; check_url must open with the cookies, else the sign-in form is used.
+    cookie_command: str = ""
+    via: Literal["", "wp-cli"] = ""  # wp-cli: the built-in WordPress cookie recipe for cookie_user
+    cookie_user: str = ""  # the account's login name (not a secret) the cookie command signs in as
     identity_url: str = ""  # answers with the signed-in user (e.g. /api/user): must name this role's account
     identity: str = ""  # text that proves who is signed in (default: the identifier's value)
 
@@ -158,12 +164,59 @@ class CommandsSpec(_Strict):
     # May a scenario's `command:` steps run shell commands on this machine (wp-cli, artisan, a seed script)?
     # None: ask (an unattended run takes "no"); approve_side_effects on the call also allows them.
     allow: bool | None = None
+    # How wp-cli is run for this site ({wp} in commands, `via: wp-cli` roles, `shared:`): "wp", or
+    # "ssh host wp --path=/srv/site", or "docker exec -i box wp" (stdin must reach it: -i for docker).
+    wp: str = "wp"
+
+
+class SharedSpec(_Strict):
+    """One site, several testers (engine/shared.py): take turns, and record what a run changed on the site."""
+    lock: Literal["off", "local", "wp-option", "command"] = "off"
+    acquire: str = ""  # lock: command - exits 0 when this run got the lock ($LEANQA_RUN_ID, $LEANQA_HOLDER are set)
+    release: str = ""
+    wait_s: int = Field(default=600, ge=0, le=86400)  # then the run ends incomplete (environment), not failed
+    ttl_s: int = Field(default=1800, ge=60, le=86400)  # a wp-option lock older than this is stale (refreshed while held)
+    poll_s: float = Field(default=10, ge=0.1, le=600)
+    snapshot: bool = False  # record options and table rows before and after the run
+    snapshot_command: str = ""  # prints {"options": {...}, "tables": {name: {rows, key, max_id}}} (no wp-cli)
+    options: list[str] = Field(default_factory=list)  # option names to record, * as a wildcard: [chatomatic_*]
+    tables: list[str] = Field(default_factory=list)  # only these tables (with or without the prefix); empty: all
+    restore: Literal["report", "options", "rows"] = "report"
+
+    @model_validator(mode="after")
+    def _complete(self) -> SharedSpec:
+        if self.lock == "command" and not (self.acquire and self.release):
+            raise ValueError("lock: command needs acquire and release commands")
+        if self.restore == "rows" and not self.tables:
+            raise ValueError("restore: rows deletes rows only in tables you list: set shared.tables")
+        if self.restore != "report" and not self.snapshot:
+            raise ValueError("restore needs snapshot: true (it puts back what the snapshot recorded)")
+        return self
+
+
+class ClientAddressSpec(_Strict):
+    """A client address per conversation, in a header the tester's gateway forwards (engine/client_address.py)."""
+    header: str = "X-Forwarded-For"
+    pool: str | list[str]  # a CIDR (10.77.0.0/16) or a list of addresses
+    per: Literal["scenario", "row", "run"] = "scenario"
+
+    @field_validator("pool")
+    @classmethod
+    def _addresses(cls, value: Any) -> Any:
+        from .engine.client_address import AddressPool
+
+        try:
+            AddressPool(value)
+        except ValueError as exc:
+            raise ValueError(f"not an address range or a list of addresses: {exc}") from None
+        return value
 
 
 class NetworkSpec(_Strict):
     block_external: bool = True  # the browser sends nothing to hosts outside ``allow`` and the app's own host
     allow: list[str] = Field(default_factory=list)  # extra hosts; "*.example.com" matches subdomains
     expected: list[ExpectedAnswer] = Field(default_factory=list)  # answers that are not failures
+    client_address: ClientAddressSpec | None = None  # per-conversation address, for per-IP rate limits
 
 
 class RoutesSpec(_Strict):
@@ -194,6 +247,7 @@ class ProjectFile(_Strict):
     audits: AuditsSpec = Field(default_factory=AuditsSpec)
     scope: ScopeSpec = Field(default_factory=ScopeSpec)
     commands: CommandsSpec = Field(default_factory=CommandsSpec)
+    shared: SharedSpec = Field(default_factory=SharedSpec)
     load: LoadSection = Field(default_factory=LoadSection)
     # Other addresses of the same app (a public tunnel next to localhost): the pages a run opened signed out are
     # opened there too, and buttons or links shown on one host only are reported (a license tied to one host).
@@ -504,11 +558,32 @@ signin:
                             # identifier; finding another role's account there fails the role too.
     superadmin: {identifier_env: QA_SUPER_USER, password_env: QA_SUPER_PASSWORD, totp_env: QA_SUPER_TOTP}
                             # totp_env: an authenticator secret (base32 or otpauth://): a fresh code at each sign-in
+    editor: {via: wp-cli, cookie_user: qa-editor}   # no password: wp-cli prints the account's session cookies
+    support: {cookie_command: "./bin/session-cookie {user}", cookie_user: support, check_url: /support}
+                            # any command printing cookies (JSON [{name, value, path}], a storage state, or
+                            # Set-Cookie lines). Runs under commands.allow; the output is never logged. When
+                            # check_url does not open with them, the sign-in form (*_env) is used.
   # *_env names are looked up in: run_project/test_website `secrets` (this run only), then env_file, then
   # LeanQA's environment. Scenarios may type them as ${NAME}, and an authenticator code as ${totp:NAME}.
+commands:
+  allow: true               # command steps, cookie commands and shared: may run shell commands on this machine
+  wp: "ssh qa@site wp --path=/srv/www"   # how wp-cli runs (default wp; docker: "docker exec -i box wp")
+shared:                     # one site, several testers
+  lock: wp-option           # off | local (runs of this server take turns) | wp-option (an option in the site's
+                            # database, across machines) | command (acquire / release commands, exit 0 = done)
+  wait_s: 600               # then the run ends incomplete ("another tester is using the shared site"), not failed
+  snapshot: true            # record options and table rows before and after: the report lists what the run
+  options: [chatomatic_*]   # changed, also rows in third-party plugin tables no browser request shows
+  tables: [chat_messages]   # only these tables (with or without the prefix); empty: every table
+  restore: rows             # report | options (put changed options back) | rows (also delete the rows added to
+                            # the listed tables). Only after a run that held a site lock; `leanqa restore RUN`
 network:
   block_external: true      # the browser sends nothing outside the app's host and `allow`; blocked hosts are listed
   allow: ["*.example-cdn.com"]
+  client_address: {pool: 10.77.0.0/16, per: row, header: X-Forwarded-For}
+                            # each conversation (scenario | each: row | run) sends its own address to the app's
+                            # origin only, so a per-IP rate limit counts per conversation. Works only where the
+                            # app trusts that header from your gateway: for your own site.
   expected:                 # answers the app gives on purpose: never reported as failed requests
     - {path: /api/cart, status: 404}   # "no cart yet": the app answers 404 until something is added
     - {path: /api/orders/*/status, method: PATCH, status: 409}      # * matches any part of the path

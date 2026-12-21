@@ -249,6 +249,16 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
         # active_runs: what a restart would interrupt (they run on after it, see resume_after_restart_s).
         return {"ok": True, "version": __version__, "active_runs": len(core.active_runs())}
 
+    @app.get("/api/doctor")
+    async def doctor(project_path: str = "") -> dict[str, Any]:
+        """The agent-connection checks of `leanqa doctor`, for the panel."""
+        from ..doctor import agent_checks
+
+        folder = Path(project_path).expanduser() if project_path else Path.cwd()
+        checks = await asyncio.to_thread(agent_checks, core.settings.host, core.settings.port, folder)
+        serverlock.log(core.settings.home, f"GET /api/doctor: {sum(1 for c in checks if c[0] is False)} fault(s)")
+        return {"checks": [{"good": good, "text": text, "fix": fix} for good, text, fix in checks]}
+
     @app.get("/api/meta")
     async def meta() -> dict[str, Any]:
         router = core.router()

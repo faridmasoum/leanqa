@@ -586,6 +586,8 @@ class Scenario(BaseModel):
     teardown: list[Step] = Field(default_factory=list)  # run last, also when a step failed
     variables: dict[str, Any] = Field(default_factory=dict)  # ${name} values from the start
     each: list[dict[str, Any]] = Field(default_factory=list)  # one run of the scenario per row (expand_rows)
+    # this scenario's client address (network.client_address): an address, or false for none; unset: the pool's
+    client_address: str | bool | None = None
 
     @property
     def run_steps(self) -> list[Step]:
@@ -646,6 +648,14 @@ class Scenario(BaseModel):
         if not isinstance(fresh, bool):
             raise ScenarioError("fresh is true or false (true: the scenario starts with no storage left by earlier "
                                 "scenarios, in a new tab; a signed-in run stays signed in)")
+        client_address = data.get("client_address")
+        if client_address is not None and client_address is not False:
+            import ipaddress
+
+            try:
+                client_address = str(ipaddress.ip_address(str(client_address).strip()))
+            except ValueError:
+                raise ScenarioError("client_address is an IP address (10.77.0.5), or false to send none") from None
         if not signed_in and str(data.get("role") or "").strip():
             raise ScenarioError("a scenario with a role is signed in as that role; signed_in: false cannot go with it")
         return cls(
@@ -661,6 +671,7 @@ class Scenario(BaseModel):
             each=[{str(k): v for k, v in row.items()} for row in each],
             signed_in=signed_in,
             fresh=fresh,
+            client_address=client_address,
         )
 
     @classmethod
@@ -681,6 +692,8 @@ class Scenario(BaseModel):
             data["signed_in"] = False
         if self.fresh:
             data["fresh"] = True
+        if self.client_address is not None:
+            data["client_address"] = self.client_address
         if self.variables:
             data["variables"] = self.variables
         if self.each:
@@ -697,7 +710,7 @@ class Scenario(BaseModel):
 
 
 SCENARIO_KEYS = {"name", "description", "tags", "viewport", "role", "signed_in", "auto_signin", "fresh", "steps", "setup",
-                 "teardown", "variables", "each", "id", "enabled", "source", "origin"}
+                 "teardown", "variables", "each", "client_address", "id", "enabled", "source", "origin"}
 
 
 def _steps(raw: Any, where: str) -> list[Step]:

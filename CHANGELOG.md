@@ -10,6 +10,24 @@ change below only adds to it.
 ## [Unreleased]
 
 ### Added
+- `leanqa install-mcp` registers LeanQA's MCP server with a coding agent in one line: Claude Code (`.mcp.json` in
+  the folder, or `--scope user` through `claude mcp add`), Cursor, Windsurf, VS Code, Codex and Gemini; `--stdio`
+  and `--print`. Other servers in the file are kept, and the file is backed up once.
+- `leanqa doctor` ends with "Agent connection": whether LeanQA or another program answers on the port, whether
+  `/mcp` answers `initialize`, every agent config naming `leanqa` for sessions in the folder (and its port), a
+  stdio command not on `PATH`, and a Claude Code project entry still to approve or declined, each with its fix.
+  The same checks: MCP tool `doctor` and `GET /api/doctor`.
+- Sign-in without a password: a role's `cookie_command` (any stack) or `via: wp-cli` with `cookie_user`
+  (WordPress) prints the session cookies; `commands.wp` says how wp-cli runs (`ssh ...`, `docker exec -i ...`).
+- `shared:` for one site and several testers: `lock` (`local`, `wp-option` across machines, or `command`), a
+  `snapshot` of options and table rows before and after the run (rows added to third-party plugin tables
+  included), and `restore: options | rows`; `leanqa restore RUN`. A run that never got the lock ends
+  `incomplete` with "Shared site: NOT STARTED".
+- `network.client_address`: each conversation (scenario, `each:` row or run) sends its own `X-Forwarded-For` from
+  a pool to the app's origin only, so per-IP rate limits count per conversation; the rate-limit back-off is kept
+  per address. Scenario key `client_address`; load-test visitors get one each.
+- Harness problems apart from app defects: `harness_problems`, `failure_split` and a `FAILURES: App defects N ·
+  Harness problems M (...)` line; MCP tool `set_failure_cause` moves a failure to its right cause.
 - `reload_keeps: [TARGET, ...]`: reload the page and check each region shows what it showed before. A region that
   went back to its defaults fails the step and is reported as a high `state` issue (input kept only in memory).
 - `wait_for: {url: /part}` waits for the address, the same as `wait_until: {url: /part}`.
@@ -56,6 +74,11 @@ change below only adds to it.
   text report lists the steps' screenshots, the JSON and HTML reports list them too.
 
 ### Changed
+- A run whose only failures are harness problems (the scenario as written, LeanQA, the environment) is
+  `incomplete`, not `failed` (`summary.harness_only`); `leanqa run` exits 2 for it, and JUnit marks those
+  scenarios skipped with the reason.
+- A request step that could not be sent, or that the app answered with an unexpected 429, is an environment
+  problem rather than an app defect.
 - A goal that names nothing known audits the start page only; the whole site is audited for an empty goal. A goal
   that describes a journey ("a dish can be opened and added to the cart, and the cart shows it") is planned as one,
   or, with no text model, stops with a scenario stub written from it. A crawl a goal asked for stays under the
