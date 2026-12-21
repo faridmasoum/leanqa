@@ -47,6 +47,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "back": (False, False),
     "forward": (False, False),
     "reload": (False, False),
+    "reload_keeps": (False, True),  # reload, then the named regions show what they showed before
     "viewport": (False, True),
     "screenshot": (False, True),
     "expect_text": (False, True),
@@ -60,6 +61,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "expect_value": (True, True),
     "expect_count": (True, True),
     "expect_status": (False, True),
+    "expect_no_failures": (False, True),  # no failed answer (400+, or none) from these addresses so far
     # HTTP and payments
     "request": (False, True),
     "stripe_test_pay": (False, True),
@@ -158,9 +160,11 @@ class Target(BaseModel):
             raw["css"] = raw.pop("selector")
         unknown = [key for key in raw if key not in TARGET_KEYS + TARGET_OPTIONS]
         if unknown:
+            url_hint = ("; to check the address use expect_url: /part, to wait for it wait_until: {url: /part}"
+                        if "url" in unknown else "")
             raise ValueError(f"target key {unknown[0]!r} is not known{did_you_mean(unknown[0], TARGET_KEYS + TARGET_OPTIONS + ('selector',))}; "
                              f"a target takes one of: {', '.join(TARGET_KEYS)} (selector = css), "
-                             f"plus {', '.join(TARGET_OPTIONS)}")
+                             f"plus {', '.join(TARGET_OPTIONS)}{url_hint}")
         return raw
 
     @model_validator(mode="after")
@@ -253,9 +257,19 @@ class Step(BaseModel):
         target = value = None
         if takes_target and takes_value:
             if not isinstance(body, dict) or "target" not in body:
-                raise ValueError(f"{action} needs {{target: ..., value: ...}}")
+                loose = [k for k in body if k in TARGET_KEYS] if isinstance(body, dict) else []
+                hint = (f"; move {loose[0]} into target: {{target: {{{loose[0]}: {body[loose[0]]}}}, value: ...}}"
+                        if loose else "")
+                raise ValueError(f"{action} needs {{target: ..., value: ...}}{hint}")
             target, value = Target.parse(body["target"]), body.get("value")
         elif takes_target:
+            if action == "wait_for" and isinstance(body, dict) and "url" in body:
+                # wait_for: {url: /part} waits for the address, the same as wait_until: {url: /part}
+                extra = set(body) - {"url", "timeout_ms"}
+                if extra:
+                    raise ValueError(f"wait_for with url takes only url and timeout_ms, not {', '.join(sorted(extra))}")
+                return cls(action="wait_until", value=_check_value("wait_until", dict(body)),
+                           note=note or "wait_for: {url} is waited for as wait_until: {url}")
             if isinstance(body, dict) and "target" in body:
                 body = body["target"]
             target = Target.parse(body)
@@ -414,6 +428,37 @@ def _check_value(action: str, value: Any) -> Any:
         if "stable_ms" in value:
             value["stable_ms"] = _millis("wait_until", value["stable_ms"], MAX_STABLE_MS, "stable_ms ")
         return value
+    if action == "expect_no_failures":
+        # expect_no_failures: [/public/v1, /api/shop/*/live] or {paths: [...], since: scenario|step}
+        paths = value.get("paths") if isinstance(value, dict) else value
+        if isinstance(paths, str):
+            paths = [paths]
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+            raise ValueError("expect_no_failures needs the addresses to watch: expect_no_failures: [/public/v1, "
+                             "/api/shop/*/live] (a path is also a prefix; * matches one part)")
+        since = value.get("since", "scenario") if isinstance(value, dict) else "scenario"
+        if since not in ("scenario", "step"):
+            raise ValueError("expect_no_failures since takes scenario (default) or step")
+        return {"paths": [p.strip() for p in paths[:20]], "since": since}
+    if action == "reload_keeps":
+        # reload_keeps: [TARGET, ...] or {targets: [TARGET, ...], timeout_ms: N}
+        if isinstance(value, dict) and "targets" in value:
+            unknown = set(value) - {"targets", "timeout_ms"}
+            if unknown:
+                raise ValueError(f"reload_keeps takes targets and timeout_ms, not {', '.join(sorted(unknown))}")
+            targets, timeout = value["targets"], value.get("timeout_ms")
+        else:
+            targets, timeout = value, None
+        if isinstance(targets, (str, dict)):
+            targets = [targets]
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("reload_keeps needs the regions to compare: reload_keeps: [{css: '#summary'}, "
+                             "{testid: allergies}] (the page is reloaded and each must show what it showed before)")
+        out: dict[str, Any] = {"targets": [Target.parse(t).model_dump(exclude_none=True, exclude_defaults=True)
+                                           for t in targets[:10]]}
+        if timeout is not None:
+            out["timeout_ms"] = _millis("reload_keeps", timeout, MAX_WAIT_UNTIL_MS, "timeout_ms ")
+        return out
     if action == "command":
         if isinstance(value, str):
             value = {"run": value}

@@ -142,8 +142,12 @@ class PageMonitor:
                      "action": self.ctx.action or self.ctx.current_step or "",
                      "signin": bool(self.ctx.signing_in or signin_write(urlsplit(request.url).path)),
                      "at": round(time.time(), 3)}
+            # An analytics beacon (sendBeacon, a ping, a keepalive post to /trail or /collect) records a visit,
+            # it changes no data: listed apart (round 14: /trail beacons were counted as writes).
+            entry["beacon"] = request.resource_type == "ping" or bool(BEACON_PATH.search(entry["path"]))
             # Sent by a signed-out visitor (a chat started, a cart filled): public, nobody's account was used.
-            entry["public"] = not entry["signin"] and not self.ctx.signed_in and not self.ctx.role
+            entry["public"] = (not entry["signin"] and not entry["beacon"] and not self.ctx.signed_in
+                               and not self.ctx.role)
             self.ctx.writes.append(entry)
             self._writes[request] = entry
 
@@ -505,6 +509,9 @@ class PageMonitor:
         if any(noise in request.url for noise in NOISE) or request.url.startswith(("data:", "blob:", "chrome-extension:")):
             return
         rtype = request.resource_type
+        # Kept for expect_no_failures: a request that got no answer at all is a failure of its address.
+        self.ctx.failed_requests.append({"method": request.method, "url": request.url, "reason": reason[:120],
+                                         "at": time.time()})
         first = request
         while first.redirected_from is not None:
             first = first.redirected_from
@@ -692,6 +699,10 @@ def request_keys(request: Request) -> list[str]:
     if isinstance(data, list) and data and isinstance(data[0], dict):
         return [str(k) for k in data[0]][:40]
     return []
+
+
+BEACON_PATH = re.compile(r"(^|/)(trail|track(ing|er)?|collect|analytics|beacon|telemetry|pixel|stats?|"
+                         r"metrics|event-log|rum|vitals)(/|$|\.)", re.I)
 
 
 def request_matches(expected: dict[str, Any], method: str, url: str, status: int | None) -> bool:

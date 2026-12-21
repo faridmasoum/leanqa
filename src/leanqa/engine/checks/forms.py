@@ -237,7 +237,26 @@ async def _open(page: Page, url: str, index: int, ctx: RunContext,
     return next((form for form in forms if form["index"] == index), None)
 
 
-async def forms_allowed(ctx: RunContext) -> bool:
+# A goal that asks for any of these wants forms typed into; one that does not is read-only (round 14: "confirm the
+# menu loads and the cart shows it" was asked for permission to submit test data into forms).
+GOAL_WANTS_FORMS = re.compile(r"\bforms?\b|validation|xss|inject|sanitiz|input|submit|\bfill|\btype\b|\benter\b|"
+                              r"contact|sign ?up|register|message|chat|comment|review|subscribe|newsletter|book|"
+                              r"search|edit|create|post\b|upload|check ?out|pay", re.I)
+
+
+def read_only_goal(ctx: RunContext) -> bool:
+    """The run has a goal, and nothing in it or in its checks asks for forms to be filled."""
+    goal = str(ctx.options.get("goal") or "")
+    return bool(goal) and not GOAL_WANTS_FORMS.search(goal) and "forms" not in (ctx.scope.get("checks") or [])
+
+
+async def forms_allowed(ctx: RunContext, *, asked_for: bool = False) -> bool:
+    """May test data be typed into forms? Asked once per run. ``asked_for``: a fuzz_forms step the run was given;
+    otherwise (a form met while clicking) a read-only goal answers no without asking anyone."""
+    if ctx.forms_allowed is None and not asked_for and read_only_goal(ctx):
+        ctx.forms_allowed = False
+        ctx.log("forms are left alone: the goal does not ask for forms to be filled, so nobody is asked "
+                "for permission to submit test data")
     if ctx.forms_allowed is None:
         ctx.forms_allowed = await ctx.ask_permission(
             "submit_forms", f"Submit test data (empty, invalid and unusual values) into forms on {ctx.base_url}"
@@ -344,6 +363,7 @@ async def fuzz_forms(page: Page, ctx: RunContext, monitor: PageMonitor, urls: li
             tested += 1
             await _guarded(page, ctx, monitor, url, form, label, None)
             ctx.cover(url, f"form “{label[:50]}”")
+            ctx.cover(url, "forms")
             await monitor.flush()
     return tested
 
@@ -376,7 +396,10 @@ async def test_dialog_forms(page: Page, ctx: RunContext, monitor: PageMonitor, u
     if not ctx.wants("forms"):
         return 0
     if not await forms_allowed(ctx):
-        ctx.cover(url, "forms", "skipped", "permission to submit test data into forms was not given")
+        by = " → ".join(interact.describe(c) for c in opener)
+        ctx.log(f"the form in the dialog opened by {by} on {url} was left alone: submitting was not allowed")
+        ctx.cover(url, "forms", "skipped", f"a form in the dialog opened by {by} was left alone: permission to "
+                  "submit test data into forms was not given")
         return 0
     if not await interact.open_by(page, ctx, url, opener):
         return 0
@@ -398,6 +421,8 @@ async def test_dialog_forms(page: Page, ctx: RunContext, monitor: PageMonitor, u
         ctx.log(f"testing form “{label}” in the dialog opened by {where} on {url}")
         tested += 1
         await _guarded(page, ctx, monitor, url, form, label, opener)
+        ctx.cover(url, f"form “{label[:50]}”")
+        ctx.cover(url, "forms")  # a form behind a click is the page's form too
         await monitor.flush()
     return tested
 

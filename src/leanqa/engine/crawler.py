@@ -246,8 +246,11 @@ async def crawl(page: Page, ctx: RunContext, monitor: PageMonitor, *, start: lis
                     {"submit": f["submit_text"], "fields": [x["name"] or x["label"] or x["type"] for x in f["fields"]]}
                     for f in forms
                 ]
-            except Exception:
-                entry["forms"] = []
+            except Exception as exc:
+                entry["forms"] = None  # unknown, not "no form": the reason is kept for the coverage
+                reason = str(exc).splitlines()[0][:120]
+                ctx.log(f"the forms on {final} could not be read: {reason}", "warning")
+                ctx.cover(final, "forms", "skipped", f"the forms on the page could not be read ({reason})")
             await human.scroll_page(page, ctx)
             await audit_page(page, ctx, audits)
             if click:

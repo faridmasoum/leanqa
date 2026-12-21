@@ -217,7 +217,8 @@ async def test_a_scenario_with_no_check_after_its_last_click_is_incomplete(core,
     detail = await run(core, base, "name: Shop search\nsteps:\n  - goto: /widget\n  - click: {css: \"#chat-root .send\"}\n")
     result = detail["results"][0]
     assert result["status"] == "incomplete" and "no check after step 2" in result["error"], result
-    assert detail["summary"]["scenarios"]["incomplete"] == 1 and detail["status"] == "passed"
+    # Changed in round 14 (user report, 2026-12-20): a run whose own scenario is incomplete is not "passed".
+    assert detail["summary"]["scenarios"]["incomplete"] == 1 and detail["status"] == "incomplete"
     from leanqa.mcp.server import run_report
 
     assert "1 incomplete (no check after their last action: Shop search)" in run_report(core, detail["id"], "")

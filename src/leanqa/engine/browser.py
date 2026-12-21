@@ -390,6 +390,7 @@ class SharedWindow:
     turn: asyncio.Lock = field(default_factory=asyncio.Lock)
     owner: int | None = None
     used_at: float = 0.0
+    idle_close: asyncio.TimerHandle | None = None  # closes the window when no run used it for window_idle_s
 
 
 class BrowserManager:
@@ -481,6 +482,9 @@ class BrowserManager:
                                          lock_input=watch_only(settings))
                 self._sessions.add(id(session))
                 window.owner = id(session)
+                if window.idle_close is not None:  # in use again: not closed for being idle
+                    window.idle_close.cancel()
+                    window.idle_close = None
                 window.used_at = time.time()
             window.context.set_default_timeout(settings.step_timeout_ms)
             window.context.set_default_navigation_timeout(settings.nav_timeout_ms)
@@ -588,7 +592,35 @@ class BrowserManager:
                 window.owner = None
                 window.used_at = time.time()
                 window.turn.release()
-        # The window itself stays open for the project's next run; ``shutdown`` closes it.
+                self._close_when_idle(window)
+        # The window stays open for the project's next run, until it is idle for window_idle_s (or shutdown).
+
+    def _close_when_idle(self, window: SharedWindow) -> None:
+        idle_s = int(getattr(self.settings, "window_idle_s", 0) or 0)
+        if window.idle_close is not None:
+            window.idle_close.cancel()
+            window.idle_close = None
+        if idle_s <= 0:
+            return
+        used_at = window.used_at
+
+        def fire() -> None:
+            window.idle_close = None
+            if window.context is None or window.owner is not None or window.used_at != used_at:
+                return  # a run took it again
+            asyncio.ensure_future(self._close_idle(window, used_at, idle_s))
+
+        window.idle_close = asyncio.get_running_loop().call_later(idle_s, fire)
+
+    async def _close_idle(self, window: SharedWindow, used_at: float, idle_s: int) -> None:
+        async with self._lock:
+            if window.context is None or window.owner is not None or window.used_at != used_at:
+                return
+            from .. import serverlock
+
+            serverlock.log(self.settings.home, f"browser: closed the test window of project {window.project_id}: no "
+                           f"run used it for {idle_s}s (window_idle_s)")
+            await self._close_window(window)
 
     async def shutdown(self) -> None:
         async with self._lock:

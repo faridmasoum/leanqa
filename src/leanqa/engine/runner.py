@@ -15,7 +15,7 @@ from playwright.async_api import Page
 from ..ai.router import parse_json
 from ..db import new_id
 from ..scenarios import scope as scoping
-from ..scenarios.model import SCOPED_TEXT, SECRET_FIELD, VIEWPORTS, Scenario, Step, statuses
+from ..scenarios.model import SCOPED_TEXT, SECRET_FIELD, VIEWPORTS, Scenario, Step, Target, statuses
 from . import auth, fields, human, js, overlays, steps
 from .auth import session_ended
 from .browser import BrowserManager, BrowserSession
@@ -47,6 +47,11 @@ class EnvironmentProblem(StepFailed):
 
 class StepSkipped(Exception):
     pass
+
+
+class SignInBlocked(StepSkipped):
+    """The page needs a sign-in that cannot happen in this run (a captcha, a refused account): the scenario is not
+    tested, rather than failed on the sign-in page."""
 
 
 async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]], browser: BrowserManager,
@@ -378,12 +383,16 @@ def _writes_summary(ctx: RunContext) -> dict[str, Any]:
                                          "statuses": [], "signin": True})
         group["count"] += 1
         group["signin"] = group["signin"] and bool(write.get("signin"))  # only signing in sent it
+        group["beacon"] = bool(write.get("beacon"))
         if write.get("status") is not None and write["status"] not in group["statuses"]:
             group["statuses"].append(write["status"])
     for write in ctx.writes:
         group = grouped[(write["method"], write["path"])]
         group["public"] = group.get("public", True) and bool(write.get("public"))
-    return {"total": len(ctx.writes), "signin": sum(1 for w in ctx.writes if w.get("signin")),
+    beacons = sum(1 for w in ctx.writes if w.get("beacon") and not w.get("signin"))
+    if beacons:
+        ctx.log(f"{beacons} of the writes were analytics beacons: counted apart from data changes")
+    return {"total": len(ctx.writes), "signin": sum(1 for w in ctx.writes if w.get("signin")), "beacons": beacons,
             "public": sum(1 for w in ctx.writes if w.get("public")), "grouped": sorted(grouped.values(), key=lambda g: -g["count"])[:100],
             "items": [{k: v for k, v in w.items() if k != "url"} for w in ctx.writes[:200]]}
 
@@ -750,7 +759,7 @@ async def _report_pages_behind_signin(ctx: RunContext) -> None:
 AFTER_SUBMIT = {"expect_text", "expect_visible"}
 RESPONSE_CHECKS = ("expect_request", "expect_response")  # one step, two names
 # Steps that check the page: they pass only on what they name, never on a similar element.
-ASSERTIONS = {"wait_for", "expect_text", "expect_no_text", "expect_url", "expect_title", "expect_visible",
+ASSERTIONS = {"wait_for", "reload_keeps", "expect_no_failures", "expect_text", "expect_no_text", "expect_url", "expect_title", "expect_visible",
               "expect_hidden", "expect_value", "expect_count", "expect_status", "expect_request", "expect_response"}  # checks that can show a refused form was the expected answer
 APP_MOUNT_S = 10.0  # how long a blank start page may take to fill in (a client-side app mounting late)
 BLANK_JS = ("() => !document.body || ((document.body.innerText || '').trim().length === 0 "
@@ -786,10 +795,15 @@ async def preflight(ctx: RunContext, session: BrowserSession) -> None:
     page.on("requestfailed", on_failed)
     try:
         try:
-            await page.goto(ctx.base_url, wait_until="domcontentloaded")
+            answer = await page.goto(ctx.base_url, wait_until="domcontentloaded")
         except Exception as exc:
             ctx.log(f"pre-flight: {ctx.base_url} did not open ({str(exc).splitlines()[0][:200]})", "warning")
             return
+        from .auth import SIGNIN_PATH
+
+        ctx.start_public = (answer is None or answer.status < 400) and not SIGNIN_PATH.search(
+            urlsplit(page.url).path) and not await page.locator("input[type=password]").count()
+        ctx.log(f"pre-flight: the start page {'opens without' if ctx.start_public else 'needs'} signing in")
         await ctx.bar(page, status="running", step="opening the app")  # the bar is there from the first page
         await settle(page, quiet_ms=2000)
         deadline = time.monotonic() + APP_MOUNT_S
@@ -894,15 +908,24 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
     # the strength of what it skipped. Nor can a run in which no scenario ran at all.
     roles_failed = dict(ctx.failed_roles)
     nothing_ran = bool(results) and all(r["status"] == "skipped" for r in results)
+    # Nothing failed, but a scenario of the caller's ended on an action nothing checked: not a pass either.
+    added = set(ctx.options.get("added") or [])
+    unchecked = [r["name"] for r in results if r["status"] == "incomplete" and r["source"] != "ai"
+                 and r["name"] not in added]
     status = "cancelled" if cancelled else (
-        "failed" if failed_for_sure or blocking or roles_failed or nothing_ran else "passed")
+        "failed" if failed_for_sure or blocking or roles_failed or nothing_ran else
+        "incomplete" if unchecked else "passed")
+    if status == "incomplete":
+        ctx.log(f"run is incomplete, not passed: {len(unchecked)} scenario(s) end on an unchecked action: "
+                + ", ".join(unchecked[:5]))
     not_reached = {r["name"]: [s["label"] for s in r.get("steps") or [] if s.get("status") == "not_reached"]
                    for r in results}
     return {
         "status": status,
         # The verdicts behind the one status: the scenarios' own checks, what the audits found (critical/high), and
         # whether every declared role signed in as itself.
-        "verdicts": {"scenarios": "failed" if failed_for_sure or nothing_ran else "passed",
+        "verdicts": {"scenarios": "failed" if failed_for_sure or nothing_ran else
+                     "incomplete" if unchecked else "passed",
                      "audit": "failed" if blocking else "passed", "blocking": blocking,
                      **({"roles": "failed" if roles_failed else "passed"} if declared_roles(ctx) else {})},
         **({"roles_failed": roles_failed} if roles_failed else {}),
@@ -1056,6 +1079,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.expected_requests = [s.value for s in sequence if s.action in RESPONSE_CHECKS]
     ctx.responses.clear()
     ctx.response_bodies.clear()
+    ctx.scenario_began = ctx.step_began = time.time()
     monitor = PageMonitor(page, ctx)
     if session.carried:
         # The start page is still open from the pre-flight. A scenario that checks the open page first loads it
@@ -1103,6 +1127,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             ctx.failure_element = None
             try:
                 note = await _execute(page, step, ctx, monitor, record)
+                ctx.step_began = began
                 record["status"] = "healed" if note.startswith("healed") else "passed"
                 record["note"] = note
                 crashed = await _crashed(page, ctx, step, monitor, crashes)
@@ -1110,6 +1135,8 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                     raise StepFailed(crashed)
             except StepSkipped as exc:
                 record["status"], record["note"] = "skipped", str(exc)
+                if isinstance(exc, SignInBlocked):
+                    status, error = "skipped", str(exc)
             except RunCancelled:
                 raise
             except Exception as exc:
@@ -1200,7 +1227,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             ctx.event({"type": "step", "scenario": scenario.name, **record, "total": len(sequence)})
             await ctx.bar(page, **{"scenario": scenario.name, "step": label, "index": number,
                               "total": len(sequence), "status": record["status"]})
-            if record["status"] == "failed":
+            if record["status"] == "failed" or status == "skipped":
                 break
         teardown, teardown_error = await _teardown(page, ctx, monitor, scenario)
         if teardown_error and status == "passed":
@@ -1655,9 +1682,12 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
     locator = None
     scoped = action in SCOPED_TEXT  # there the target is the `within` region, read by the check itself
     if target is not None and action not in ("expect_hidden", "expect_count") and not scoped:
+        ctx.pick_note = ""
         found = await resolve(page, target, ctx, want_visible=action != "upload", heal=action not in ASSERTIONS,
                               acting=action in ("click", "dblclick", "hover"), kind=KINDS.get(action, ""))
         locator = found.locator
+        if ctx.pick_note:
+            note = ctx.pick_note
         if found.frame:
             note = f"found in the frame {found.frame[:80]}"
         if found.healed:
@@ -1781,8 +1811,15 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             if value not in (None, "") and not SECRET_FIELD.search(step.target.describe()):  # type: ignore[union-attr]
                 ctx.typed.append(str(value)[:300])
             try:
-                if (await locator.get_attribute("type") or "").lower() == "password":  # type: ignore[union-attr]
+                # The target may be the field's label or a box around it (text: Password): read the type of the
+                # field that was filled, which has the focus after the fill.
+                kind = await locator.evaluate(  # type: ignore[union-attr]
+                    "el => [el, el.control, el.querySelector && el.querySelector('input'), document.activeElement]"
+                    ".some(f => f && (f.type || '').toLowerCase() === 'password')")
+                if kind:
                     ctx.password_filled = True  # the scenario is signing in by itself: see _signed_in_by_scenario
+                    ctx.password_page = page.url
+                    ctx.log(f"“{ctx.scenario}” typed into a password field: watching whether it signs in")
             except Exception:
                 pass
         case "select":
@@ -1831,6 +1868,8 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             await page.go_forward(wait_until="domcontentloaded")
         case "reload":
             await page.reload(wait_until="domcontentloaded")
+        case "reload_keeps":
+            note = await _reload_keeps(page, ctx, value or {}, timeout)
         case "viewport":
             name = str(value)
             if name not in VIEWPORTS:
@@ -1911,6 +1950,28 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 raise StepFailed(f"expected a {what}{found}")
             match = next(r for r in seen() if request_matches(spec, r["method"], r["url"], r["status"]))
             note = f"{match['method']} {match['path']} answered {match['status']}, as expected"
+        case "expect_no_failures":
+            from .checks.monitor import request_matches
+
+            await monitor.settle()
+            since = ctx.scenario_began if value.get("since", "scenario") == "scenario" else ctx.step_began
+
+            def watched(url: str) -> bool:
+                path = urlsplit(url).path or "/"
+                return any(request_matches({"path": p}, "GET", url, None)
+                           or (("*" not in p) and path.startswith(p.rstrip("/") + "/")) for p in value["paths"])
+            bad = [f"{r['method']} {r['path']} answered {r['status']}" for r in ctx.responses
+                   if r.get("t", since) >= since and r["status"] >= 400 and watched(r["url"])]
+            bad += [f"{r['method']} {urlsplit(r['url']).path or '/'} got no answer ({r['reason']})"
+                    for r in ctx.failed_requests if r["at"] >= since and watched(r["url"])]
+            ctx.log(f"expect_no_failures {', '.join(value['paths'])}: {len(bad)} failed request(s) since the "
+                    f"{value.get('since', 'scenario')} started")
+            if bad:
+                shown = "; ".join(dict.fromkeys(bad))
+                raise StepFailed(f"{len(bad)} request(s) to {', '.join(value['paths'])} failed: {shown[:900]}")
+            seen = sum(1 for r in ctx.responses if r.get("t", since) >= since and watched(r["url"]))
+            note = (f"{seen} request(s) to these addresses, none failed" if seen
+                    else "no request to these addresses was made, so none failed")
         case "expect_no_text":
             text = str(value)
             await page.wait_for_timeout(300)  # let the step before it start its change
@@ -2047,10 +2108,17 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 or ([page.url] if ctx.in_scope(page.url) else [])
             for entry in ctx.sitemap.values():
                 if entry.get("forms") == [] and ctx.in_scope(entry["url"]):
-                    ctx.cover(entry["url"], "forms", "skipped", "the page has no form")
+                    known = ctx.coverage.get(url_key(entry["url"]), {})
+                    if "forms" in known:
+                        continue  # a dialog form was found (tested, or left alone and why): that says more
+                    clicked = "clicks" in known
+                    reason = ("no form in the page as loaded, and none opened from its controls" if clicked else
+                              "no form in the page as loaded (forms behind a click are found when clicks run)")
+                    ctx.log(f"forms on {entry['url']}: {reason}")
+                    ctx.cover(entry["url"], "forms", "skipped", reason)
             if not urls:
                 raise StepSkipped("no form was found on the requested pages")
-            if not await forms_allowed(ctx):
+            if not await forms_allowed(ctx, asked_for=True):
                 raise StepSkipped("permission to submit forms was denied")
             tested = await fuzz_forms(page, ctx, monitor, urls, max_forms=int(options.get("max_forms", 8)))
             note = f"tested {tested} forms"
@@ -2197,6 +2265,59 @@ def _left_keys_note(ctx: RunContext) -> str:
             "fresh: true on this scenario starts it clean")
 
 
+REGION_STATE_JS = """el => {
+  const fields = [...(el.matches('input,select,textarea') ? [el] : []), ...el.querySelectorAll('input,select,textarea')];
+  return {text: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 400),
+          values: fields.map(f => (f.type === 'checkbox' || f.type === 'radio') ? String(f.checked) : f.value)};
+}"""
+
+
+async def _region_states(page: Page, ctx: RunContext, targets: list[Target], timeout_ms: int) -> list[dict | None]:
+    states: list[dict | None] = []
+    for target in targets:
+        try:
+            found = await resolve(page, target, ctx, timeout_ms=timeout_ms, heal=False)
+            states.append(await found.locator.evaluate(REGION_STATE_JS))
+        except Exception:
+            states.append(None)  # gone after the reload: that is a change too
+    return states
+
+
+async def _reload_keeps(page: Page, ctx: RunContext, value: dict[str, Any], timeout: int) -> str:
+    """Read each region, reload the page, read them again: a region that went back to its defaults (an empty
+    list, "Nothing yet", a reset field) lost state the user gave. Opt-in, for apps that keep input in memory."""
+    targets = [Target.parse(t) for t in value.get("targets") or []]
+    wait = int(value.get("timeout_ms") or timeout)
+    before = await _region_states(page, ctx, targets, wait)
+    missing = [t.describe() for t, b in zip(targets, before, strict=True) if b is None]
+    if missing:
+        raise StepFailed(f"reload_keeps: {', '.join(missing)} not found before the reload")
+    await page.reload(wait_until="domcontentloaded")
+    await settle(page)
+    after = await _region_states(page, ctx, targets, wait)
+    changed: list[str] = []
+    for target, old, new in zip(targets, before, after, strict=True):
+        if new == old:
+            continue
+        name = target.describe()
+        if new is None:
+            what = "is gone"
+        elif new["values"] != old["values"]:  # type: ignore[index]
+            what = f"field values {old['values'][:3]} became {new['values'][:3]}"  # type: ignore[index]
+        else:
+            what = f"“{old['text'][:80]}” became “{new['text'][:80]}”"  # type: ignore[index]
+        changed.append(f"{name}: {what}")
+        await ctx.add_issue(
+            "state", "high", f"{name} lost its state on a reload",
+            f"After a reload of {page.url}, {name} {what}. What the user entered or chose is kept only in memory: "
+            "a reload, a shared link or a back navigation resets it. Keep it in the address, storage or the server.",
+            url=page.url, fingerprint=f"state|{ctx.scenario}|{name}")
+    ctx.log(f"reload_keeps on {page.url}: " + ("; ".join(changed) if changed else f"{len(targets)} region(s) kept"))
+    if changed:
+        raise StepFailed("changed after a reload: " + "; ".join(changed))
+    return f"{len(targets)} region(s) kept their state after a reload"
+
+
 async def _signed_in_by_scenario(page: Page, ctx: RunContext) -> None:
     """After a scenario typed a password, a page with no password field left means it signed in by itself."""
     try:
@@ -2204,9 +2325,14 @@ async def _signed_in_by_scenario(page: Page, ctx: RunContext) -> None:
         still = await page.locator("input[type=password]:visible").count()
     except Exception:
         return
-    if not still:
+    typed_on = urlsplit(ctx.password_page).path
+    left = (bool(auth.SIGNIN_PATH.search(typed_on)) and ctx.same_origin(page.url)
+            and not auth.SIGNIN_PATH.search(urlsplit(page.url).path))
+    if not still or left:
         ctx.password_filled = False
         ctx.scenario_signed_in = True
+        ctx.log(f"“{ctx.scenario}” signed in by itself ("
+                + ("no password field is left" if not still else f"it left the sign-in page for {page.url}") + ")")
 
 
 async def _before(ctx: RunContext, page: Page) -> str:
@@ -2715,17 +2841,25 @@ async def _signin_on_the_way(page: Page, ctx: RunContext, monitor: PageMonitor, 
     if url_key(page.url) == url_key(wanted):
         return ""  # no redirect: a scenario that opens the sign-in page on purpose is testing it
     state = auth.auth_state(ctx)
-    if state.skipped or state.failed:
+    if state.skipped:
         return ""
     screen = await auth.detect(page, ctx, redirected=True)
     if screen is None:
         return ""
-    muted, monitor.muted = monitor.muted, True
-    try:
-        signed = await auth.ensure_signed_in(page, ctx, ctx.session, screen, wanted=wanted)
-    finally:
-        monitor.muted = muted
-    return "signed in on the way" if signed else ""
+    if not state.failed:
+        muted, monitor.muted = monitor.muted, True
+        try:
+            signed = await auth.ensure_signed_in(page, ctx, ctx.session, screen, wanted=wanted)
+        finally:
+            monitor.muted = muted
+        if signed:
+            return "signed in on the way"
+    if state.failed:
+        # The sign-in cannot happen in this run: what is behind it is not tested, and the session is not alive.
+        ctx.signed_in = False
+        ctx.log(f"“{ctx.scenario}” needs a sign-in that cannot happen ({state.failed}): not tested", "warning")
+        raise SignInBlocked(f"not tested: {urlsplit(wanted).path or '/'} needs a sign-in, and {state.failed}")
+    return ""
 
 
 async def _auto_audit(page: Page, ctx: RunContext) -> None:

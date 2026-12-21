@@ -96,6 +96,10 @@ def _code(step: Step) -> str:
             return "page.go_forward()"
         case "reload":
             return "page.reload()"
+        case "reload_keeps":
+            return "page.reload()  # then compare the regions: " + ", ".join(str(t) for t in value["targets"])
+        case "expect_no_failures":
+            return "# check no request to " + ", ".join(value["paths"]) + " answered 400+ (page.on('response'))"
         case "viewport":
             size = VIEWPORTS.get(str(value), VIEWPORTS["desktop"])
             return f"page.set_viewport_size({size!r})"

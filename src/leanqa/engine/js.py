@@ -67,6 +67,14 @@ HELPERS = r"""
     }
     return false;
   };
+  // Really in view as a box: visible, not hidden by a parent, not cut off, and at least ``min`` of the window on
+  // screen. A closed drawer moved off-screen or hidden from assistive technology is not an open dialog.
+  q.inView = (el, min = 0.01) => {
+    if (!q.visible(el) || q.hiddenTree(el) || q.clipped(el)) return false;
+    const r = el.getBoundingClientRect(), vw = window.innerWidth, vh = window.innerHeight;
+    const w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)), h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    return w * h >= min * vw * vh;
+  };
   // Visually hidden on purpose, for screen readers only (a "Skip to content" link): a box of a pixel or two, or
   // a clip that leaves nothing.
   q.srOnly = (el) => {
@@ -657,7 +665,7 @@ OVERLAY_PROBE = r"""
   const out = [];
   const area = (r) => Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
   const consider = (el, how) => {
-    if (!el || seen.has(el) || !q.visible(el)) return;
+    if (!el || seen.has(el) || !q.inView(el)) return;
     for (const s of seen) if (s.contains(el)) return;
     const r = el.getBoundingClientRect();
     const share = area(r) / (vw * vh);
@@ -1043,7 +1051,7 @@ OPEN_MODAL = r"""
 () => {
   const q = window.__leanqa;
   for (const d of document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')) {
-    if (!q.visible(d) || q.hiddenTree(d)) continue;
+    if (!q.inView(d)) continue;
     let modal = d.getAttribute('aria-modal') === 'true';
     try { modal = modal || d.matches(':modal'); } catch (e) {}
     if (!modal) {  // a role=dialog box over a full-screen backdrop
@@ -1078,7 +1086,7 @@ COVERER = r"""
   // A dialog that is open on purpose and lies over the page: the page behind it is not reachable, by design.
   let modal = '';
   for (const d of document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')) {
-    if (!q || !q.visible(d) || d.contains(el)) continue;
+    if (!q || !q.inView(d) || d.contains(el)) continue;
     const backdrop = d.parentElement && d.parentElement !== document.body ? d.parentElement : d;
     if (d.contains(top) || backdrop.contains(top) || d.matches('dialog[open]:modal') || d.getAttribute('aria-modal') === 'true') {
       const named = d.getAttribute('aria-labelledby') && document.getElementById(d.getAttribute('aria-labelledby'));

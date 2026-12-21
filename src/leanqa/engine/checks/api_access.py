@@ -172,7 +172,7 @@ async def run(ctx: RunContext) -> dict[str, Any]:
         elif owner:
             ctx.log(f"api_access: no session of the owner role “{owner}” (it did not sign in); only signed-out "
                     "calls are checked", "warning")
-        open_routes = 0
+        open_routes = to_review = 0
         for route in routes:
             if not [m for m in methods if m in route["methods"]]:
                 ctx.mark_untested(route["path"], f"api_access: it takes {', '.join(route['methods'])} only, and "
@@ -195,10 +195,12 @@ async def run(ctx: RunContext) -> dict[str, Any]:
             opened = [m for m in matrix if m["open"]]
             if opened:
                 open_routes += 1
-                await _report(ctx, route, matrix, opened, owner, source)
+                if await _report(ctx, route, matrix, opened, owner, source):
+                    to_review += 1
     ctx.log(f"api_access: {len(routes)} REST routes × {len(identities)} identities from {source}; "
-            f"{open_routes} answer an identity below the owner")
-    return {"routes": len(routes), "open": open_routes, "identities": [i["name"] for i in identities],
+            f"{open_routes} answer an identity below the owner ({to_review} of them only signed out with no public "
+            "list: to review)")
+    return {"routes": len(routes), "open": open_routes, "review": to_review, "identities": [i["name"] for i in identities],
             "source": source, **({"public": public_found} if public_found else {}), **extra}
 
 
@@ -214,7 +216,8 @@ def public(patterns: list[str], path: str) -> bool:
 
 
 async def _report(ctx: RunContext, route: dict[str, Any], matrix: list[dict[str, Any]], opened: list[dict[str, Any]],
-                  owner: str, source: str) -> None:
+                  owner: str, source: str) -> bool:
+    """Report one route that answered below its owner. Returns whether it only needs review (see below)."""
     severity = "high" if any(m["severity"] == "high" for m in opened) else "medium"
     # Nobody said which routes are public: an anonymous answer may be a shop's cart, not a leak. It needs a person's
     # look, and does not block the run.
@@ -240,3 +243,4 @@ async def _report(ctx: RunContext, route: dict[str, Any], matrix: list[dict[str,
                  "source": source, **({"needs_review": True, "public_list": "empty"} if review else {})},
         fingerprint=f"api_access|{route['path']}", rule="REST route answers callers below its owner",
     )
+    return review

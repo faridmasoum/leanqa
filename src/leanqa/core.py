@@ -49,6 +49,7 @@ EDITABLE_SETTINGS = {
 }
 NO_MODEL_AGENT_QUESTIONS = 20  # with no text model the agent is the only one who can decide: it may be asked more
 SIGNIN_KINDS = ("identifier", "password", "otp", "extra")
+SERVER_STOPPED = "the LeanQA server stopped during this run"  # a stop, not a crash: the next start runs it on
 ACTIVE = ("queued", "starting", "running", "waiting_permission", "waiting_agent", "waiting_signin", "paused")
 PERMISSION_TIMEOUT_S = 900
 # Tags of the scenarios LeanQA writes itself (smart packs and goal crawls, a scope's crawl, changed pages, journeys a
@@ -242,6 +243,7 @@ class LeanQA:
         self.api_url = ""  # where the panel and its API answer, once the server runs (the test bar's buttons use it)
         self._before_pause: dict[str, str] = {}  # run id -> its status when it was paused
         self._pauses_told: dict[str, float] = {}  # run id -> the pause the agent was last told about
+        self._requests_shown: dict[str, int] = {}  # request id -> how many reports showed it unanswered
         # run id -> secret values given for that run only (run_project/test_website ``secrets``): kept in memory,
         # never in the run's stored options, dropped when the run starts using them.
         self._run_secrets: dict[str, dict[str, str]] = {}
@@ -414,9 +416,27 @@ class LeanQA:
 
     def find_project_by_url(self, base_url: str) -> dict[str, Any] | None:
         """The project served at this address that was tested last (several checkouts can share a port)."""
+        base = base_url.rstrip("/")
+        # A project stored with a path on the address (http://host/shop) is that address too.
         return self.db.one(
-            "SELECT p.* FROM projects p LEFT JOIN runs r ON r.project_id = p.id WHERE p.base_url = ? "
-            "GROUP BY p.id ORDER BY MAX(r.created_at) DESC, p.created_at DESC LIMIT 1", [base_url.rstrip("/")])
+            "SELECT p.* FROM projects p LEFT JOIN runs r ON r.project_id = p.id WHERE p.base_url = ? OR "
+            "p.base_url LIKE ? GROUP BY p.id ORDER BY p.base_url = ? DESC, MAX(r.created_at) DESC, p.created_at DESC "
+            "LIMIT 1", [base, base.replace("%", "") + "/%", base])
+
+    def _nested_project(self, folder: str, base: str) -> dict[str, Any] | None:
+        """A project at the same origin whose folder holds ``folder`` or lies inside it (the nearest one)."""
+        origin = _origin(base)
+        here = Path(folder)
+        found: list[tuple[int, dict[str, Any]]] = []
+        for row in self.db.query("SELECT * FROM projects WHERE path != ''"):
+            if _origin(row.get("base_url") or "") != origin:
+                continue
+            there = Path(row["path"])
+            if there == here:
+                continue
+            if here.is_relative_to(there) or there.is_relative_to(here):
+                found.append((abs(len(here.parts) - len(there.parts)), row))
+        return min(found, key=lambda item: item[0])[1] if found else None
 
     async def bind_project(self, *, path: str = "", base_url: str = "") -> tuple[dict[str, Any], str]:
         """The project for a folder and an address, the folder first. An address that belongs to another folder
@@ -426,6 +446,14 @@ class LeanQA:
         base = base_url.rstrip("/")
         project = self.find_project_by_path(folder) if folder else None
         note = ""
+        if project is None and folder and base:
+            nested = self._nested_project(folder, base)
+            if nested is not None:
+                # The plugin folder and the repository around it, tested at one address: one app, one project.
+                note = (f"{folder} is inside {nested['path']} (or holds it), whose project {nested['id']} "
+                        f"({nested['name']}) tests {base}: using that project rather than a second one")
+                serverlock.log(self.settings.home, f"bind_project: {note}")
+                project = nested
         if project is None and base:
             by_url = self.find_project_by_url(base)
             if by_url is not None and folder and by_url["path"] and by_url["path"] != folder:
@@ -782,6 +810,9 @@ class LeanQA:
                 scenarios = scoping.scenarios_for_scope(scope["paths"], scope["checks"],
                                                         follow_links=scope["follow_links"],
                                                         selector=scope["selector"], start=scope.get("start", ""))
+            elif scenarios and any("scope" in s.tags for s in scenarios):
+                serverlock.log(self.settings.home, f"run of {project_id}: the scope's own scenarios came with the "
+                               "given ones (a journey planned inside the paths); nothing added beside them")
             elif scenarios and not scoping.scenarios_only(scope["checks"]):
                 beside = scoping.checks_beside_scenarios(scope["paths"], scope["checks"],
                                                          start=scope.get("start", ""))
@@ -922,6 +953,42 @@ class LeanQA:
             raise NotFound(f"run {run_id} is not running")
         return ctx.request_pause(by, reason)
 
+    def active_runs(self) -> list[dict[str, Any]]:
+        """Runs that are not finished: what a restart of the server would interrupt."""
+        marks = ", ".join("?" for _ in ACTIVE)
+        return self.db.query(f"SELECT id, project_id, status FROM runs WHERE status IN ({marks})", list(ACTIVE))
+
+    def resume_after_restart(self) -> list[str]:
+        """Run on the runs this server's last stop interrupted (not a crash, not a load test), when they stopped
+        recently and need no secret that only the stopped process had. Returns the ids resumed."""
+        from . import serverlock
+
+        limit = int(getattr(self.settings, "resume_after_restart_s", 0) or 0)
+        if limit <= 0:
+            return []
+        resumed: list[str] = []
+        rows = self.db.query("SELECT id FROM runs WHERE status = 'interrupted' AND reason = ? AND finished_at > ?",
+                             [SERVER_STOPPED, time.time() - limit])
+        for row in rows:
+            run = self.run(row["id"])
+            if (run.get("options") or {}).get("kind") == "load":
+                continue
+            if any("${" in str(item.get("yaml") or "") for item in self.remaining(row["id"])):
+                serverlock.log(self.settings.home, f"run {row['id']} not resumed after the restart: its scenarios "
+                               "use secrets given at its start; resume_run(run_id, secrets=...) runs it on")
+                continue
+            try:
+                if self.resume_run(row["id"], by="server restart"):
+                    resumed.append(row["id"])
+                    self.db.add_event(row["id"], {"type": "log", "level": "warning", "ts": time.time(),
+                                                  "message": "the server restarted during this run: running on "
+                                                             "from where it stopped"})
+            except (NotFound, ValueError) as exc:
+                serverlock.log(self.settings.home, f"run {row['id']} not resumed after the restart: {exc}")
+        if resumed:
+            serverlock.log(self.settings.home, f"resumed after the restart: {', '.join(resumed)}")
+        return resumed
+
     def resume_run(self, run_id: str, by: str = "user", secrets: dict[str, str] | None = None) -> bool:
         """Continue a paused run, or run what is left of an interrupted one (in the same run, keeping what
         finished). Returns False when there is nothing to resume."""
@@ -980,6 +1047,12 @@ class LeanQA:
         actions = self.user_actions(run_id)
         if actions:
             self._actions_told[run_id] = max(a.get("n", 0) for a in actions)
+
+    def request_shown(self, request_id: str) -> int:
+        """Count one more report showing this request unanswered; the count so far (1 the first time). An answer
+        that failed the tool's own checks never reaches the run, so this is how the next report knows."""
+        self._requests_shown[request_id] = self._requests_shown.get(request_id, 0) + 1
+        return self._requests_shown[request_id]
 
     def pause_told(self, run_id: str, pause: dict[str, Any]) -> None:
         """The agent has been told about this pause (it is told once, not on every wait)."""
@@ -1172,12 +1245,12 @@ class LeanQA:
                     earlier = self._earlier_results(ctx) if options.get("resumed") else []
                     summary = await execute_run(ctx, items, self.browser, earlier=earlier)
                 if self._stopping and summary["status"] == "cancelled":
-                    self._interrupted(ctx, "the LeanQA server stopped during this run")
+                    self._interrupted(ctx, SERVER_STOPPED)
                 else:
                     self._set_status(run_id, project_id, summary["status"], summary=summary, finished_at=time.time())
         except asyncio.CancelledError:
             if self._stopping:
-                self._interrupted(ctx, "the LeanQA server stopped during this run")
+                self._interrupted(ctx, SERVER_STOPPED)
             else:
                 self._set_status(run_id, project_id, "cancelled", finished_at=time.time(),
                                  summary=self._stored_summary(run_id, "cancelled"))
@@ -2098,7 +2171,9 @@ class LeanQA:
                 "previous": previous["id"] if previous is not None else None, "new": new, "shown": shown,
                 "below": len(own) - len(shown),
                 "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third),
-                "site": len(site), "changed": changed}
+                "site": len(site), "changed": changed,
+                # list_issues groups by rule: the same count, so the headline and the list agree
+                "groups": len({i.get("rule") or i["fingerprint"] for i in shown}), "other": len(third) + len(site)}
 
     def _earlier_sightings(self, run: dict[str, Any], stables: set[str]) -> dict[str, dict[str, Any]]:
         """The latest row of each of ``stables`` in the project's earlier runs (whatever paths they tested)."""
@@ -2205,7 +2280,7 @@ class LeanQA:
         runs = self.db.query(
             f"SELECT id, project_id, status, summary, created_at, started_at, finished_at FROM runs {where} "
             "ORDER BY created_at DESC LIMIT 60", params)
-        finished = [r for r in runs if r["status"] in ("passed", "failed")]
+        finished = [r for r in runs if r["status"] in ("passed", "failed", "incomplete")]
         issues_where = "WHERE i.status = 'open'" + (" AND i.project_id = ?" if project_id else "")
         latest = {}
         for run in finished:  # "open issues" always means: as of each project's latest finished run
@@ -2270,3 +2345,8 @@ class LeanQA:
 def _origin_of(url: str) -> str:
     parts = urlsplit(url or "")
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url or "")
+    return f"{parts.scheme}://{parts.netloc}".lower() if parts.netloc else ""

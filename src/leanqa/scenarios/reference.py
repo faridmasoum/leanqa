@@ -60,8 +60,14 @@ Assertions   Each waits up to the step timeout for the page to match, then fails
                expect_no_text: {text: "Saturday", within: {css: .message}, last: 1}
              - expect_url: /part        the address contains /part; re:REGEX matches a regular expression
              - expect_title: "words"    the title contains the words; re:REGEX allowed
-             - wait_for: TARGET         an element is visible (e.g. wait_for: {text: "Order received"})
+             - wait_for: TARGET         an element is visible (e.g. wait_for: {text: "Order received"});
+                                        wait_for: {url: /dashboard} waits for the address (= wait_until url)
              - expect_visible: TARGET   - expect_hidden: TARGET
+             - reload_keeps: [TARGET, ...]  reload, then each region shows the same text and field values as
+                                        before (state kept only in memory resets: a high `state` issue)
+             - expect_no_failures: [/public/v1, /api/*/live]  no request to these addresses answered 400+
+                                        or went unanswered since the scenario started (a path is also a
+                                        prefix; {paths: [...], since: step} looks only since the step before)
              - expect_value: {target: TARGET, value: "x"}   a field's value equals x
              - expect_count: {target: TARGET, value: 3}     exactly that many matching elements
              - expect_status: 403 (or [401, 403])   the status of the last page opened or request sent

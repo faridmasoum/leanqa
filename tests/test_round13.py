@@ -140,8 +140,11 @@ async def test_a_fresh_scenario_starts_clean(core, site):
 
 # --- T4. the same field after its placeholder changed --------------------------------------------------------------
 async def test_the_field_is_found_again_after_its_placeholder_changed(core, site):
+    # Changed in round 14: ends with a check, as a run with an unchecked last action is now incomplete (R14-10).
     detail = await run(core, site, SEND.format(name="Twice", check='fill: {target: {placeholder: "Type your '
-                                                                     'message…"}, value: Tehran}'))
+                                                                     'message…"}, value: Tehran}\n'
+                                                                     '  - expect_value: {target: {css: "#msg"}, '
+                                                                     'value: Tehran}'))
     assert detail["status"] == "passed", detail["results"][0]["error"]
     second = [s for s in steps(detail) if s["label"].startswith("fill")][1]
     assert "the same field as earlier in this run" in (second.get("healed") or second.get("note") or ""), second

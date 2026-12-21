@@ -12,7 +12,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -137,6 +144,21 @@ class AgentAnswer(BaseModel):
     decline: bool = False
 
 
+MCP_STREAM_S = 300.0  # how long an idle GET /mcp event stream stays open (a client opens a new one after it)
+MCP_PING_S = 15.0  # a keep-alive comment this often, so proxies do not cut the stream
+
+
+async def _quiet_stream(request: Request):
+    yield b": LeanQA MCP: no server-to-client messages; answers come with each POST\n\n"
+    loop = asyncio.get_running_loop()
+    ends = loop.time() + MCP_STREAM_S
+    while loop.time() < ends:
+        await asyncio.sleep(min(MCP_PING_S, max(0.0, ends - loop.time())))
+        if await request.is_disconnected():
+            return
+        yield b": ping\n\n"
+
+
 SHUTDOWN_S = 20.0  # how long stopping runs, apps and the browser may take when the server stops
 
 
@@ -164,6 +186,7 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     async def lifespan(_app: FastAPI):
         try:
             async with mcp.session_manager.run():
+                core.resume_after_restart()  # runs the last stop of this server cut short go on
                 yield
         finally:
             # Stopping must end the process: a server stuck in shutdown keeps the data folder locked and the next
@@ -195,6 +218,14 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
             origin_host = (urlsplit(origin).hostname or "").lower()
             if not origin.startswith("chrome-extension://") and origin_host not in allowed_hosts and "*" not in allowed_hosts:
                 return JSONResponse({"detail": "cross-site requests are not accepted"}, status_code=403)
+        if (request.url.path.rstrip("/") == "/mcp" and request.method == "GET"
+                and "text/event-stream" in request.headers.get("accept", "")):
+            # A client that opens the server-to-client stream first and takes a 405 as a broken connection: an
+            # event stream with nothing to say (answers come with each POST), kept alive, ended after a while.
+            serverlock.log(core.settings.home, "GET /mcp (event stream): an empty stream, kept alive; answers come "
+                           "with each POST")
+            return StreamingResponse(_quiet_stream(request), media_type="text/event-stream",
+                                     headers={"cache-control": "no-cache"})
         if request.url.path.rstrip("/") == "/mcp" and request.method == "GET":
             # No server-to-client stream here (stateless, JSON answers): the MCP spec's answer is 405, which clients
             # take as "POST only". The library's 406 for a JSON-only Accept made some clients give up.
@@ -215,7 +246,8 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     # --- meta ---------------------------------------------------------------
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "version": __version__}
+        # active_runs: what a restart would interrupt (they run on after it, see resume_after_restart_s).
+        return {"ok": True, "version": __version__, "active_runs": len(core.active_runs())}
 
     @app.get("/api/meta")
     async def meta() -> dict[str, Any]:

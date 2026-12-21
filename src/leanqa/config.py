@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     cdp_url: str | None = None  # attach to an already running Chrome instead of launching one
     allowed_hosts: str = ""  # extra Host names allowed to reach the server, comma separated; "*" allows any
     max_parallel: int = 2
+    # A project's test window is closed this many seconds after its last run ended (the next run opens it again).
+    # 0 keeps it open until the server stops.
+    window_idle_s: int = 300
+    # Runs a stop of this server interrupted (not a crash) are run on from where they stopped when it starts again,
+    # if they stopped within this many seconds. 0: never; resume_run does it by hand.
+    resume_after_restart_s: int = 3600
     step_timeout_ms: int = 8000
     nav_timeout_ms: int = 30000
     slow_mo_ms: int = 0

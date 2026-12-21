@@ -270,7 +270,8 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
         content, _ = render_report(core, finished["id"], fmt)
         report.write_bytes(content)
     detail = core.run_detail(finished["id"])
-    compare = core.compare(finished["id"]) if detail.get("summary") else {"new": [], "shown": [], "baseline": 0}
+    compare = core.compare(finished["id"]) if detail.get("summary") else {"new": [], "shown": [], "baseline": 0,
+                                                                         "groups": 0}
     spec_fail = (((detail.get("options") or {}).get("spec") or {}).get("report") or {}).get("fail_on") or ""
     await core.shutdown()
 
@@ -282,7 +283,9 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
     else:
         _print_summary(detail, report)
         if detail.get("summary"):
-            console.print(f"New since the baseline: {len(compare['new'])}"
+            from .mcp.server import new_count_text
+
+            console.print(f"New since the baseline: {new_count_text(compare)}"
                           + ("" if compare["baseline"] else " (no baseline yet: `leanqa baseline accept "
                              f"{escape(target)}` accepts these)"))
     threshold = fail_on or spec_fail
@@ -291,7 +294,7 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
 
         own = [i for i in compare["new"] if issue_origin(i) == "own"]
         return fail_exit(detail["status"], own, threshold)
-    return 0 if detail["status"] == "passed" else 1
+    return 0 if detail["status"] in ("passed", "incomplete") else 1  # incomplete: said, not a failure
 
 
 def _ask_signin(request: dict[str, Any]) -> dict[str, str] | None:
@@ -327,7 +330,10 @@ def _print_summary(detail: dict[str, Any], report: Path | None) -> None:
     if detail["issues"]:
         console.print(table)
     sc, ai = summary.get("scenarios", {}), summary.get("ai", {})
-    style = "green" if detail["status"] == "passed" else "red"
+    style = {"passed": "green", "incomplete": "yellow"}.get(detail["status"], "red")
+    if sc.get("incomplete"):
+        console.print(f"[yellow]{sc['incomplete']} scenario(s) end on an action nothing checked:[/] "
+                      + escape(", ".join(sc.get("incomplete_names") or [])))
     console.print(
         f"[bold {style}]{detail['status'].upper()}[/]  {sc.get('passed', 0)}/{sc.get('total', 0)} scenarios, "
         f"{summary.get('pages', 0)} pages, {len(detail['issues'])} issues, {summary.get('duration_ms', 0) / 1000:.0f}s. "
@@ -420,7 +426,7 @@ async def _load(target: str, project_id: str | None, spec: dict[str, Any], profi
             console.print(f"[red]{escape(detail['error'])}[/]")
     if detail["status"] in ("interrupted", "cancelled"):
         return 2
-    return 0 if detail["status"] == "passed" else 1
+    return 0 if detail["status"] in ("passed", "incomplete") else 1  # incomplete: said, not a failure
 
 
 @app.command()
@@ -588,6 +594,20 @@ def doctor() -> None:
         free = sock.connect_ex((settings.host if settings.host != "0.0.0.0" else "127.0.0.1", settings.port)) != 0
     line(free or None, f"Port {settings.port} is {'free' if free else 'in use (LeanQA may already be running)'}",
          "Choose another port with LEANQA_PORT.")
+    if not free:
+        active = _server_active_runs(settings)
+        if active is not None:
+            console.print(f"[dim]The server on port {settings.port} has {active} active run(s)"
+                          + (": a restart interrupts them; they run on when it starts again." if active else ".")
+                          + "[/]")
+    command = shutil.which("leanqa")
+    line(bool(command) or None, f"leanqa command: {command}" if command else
+         f"leanqa is not on PATH; this install runs as: {sys.executable} -m leanqa",
+         "Use that form in MCP configs and scripts, or `uv tool install` / `pipx install` LeanQA to get the "
+         "leanqa command on PATH.")
+    for origin, ids in _shared_origins():
+        line(None, f"{len(ids)} projects test {origin}: {', '.join(ids)}",
+             "Keep one: `leanqa projects rm <id>` removes the other (its runs and scenarios go with it).")
     from .engine.browser import extension_available
 
     line(extension_available() or None, "Companion browser extension is bundled" if extension_available()
@@ -602,6 +622,56 @@ def doctor() -> None:
     for tool in ("node", "docker", "git"):
         line(bool(shutil.which(tool)) or None, f"{tool} {'found' if shutil.which(tool) else 'not found (only needed for projects that use it)'}")
     raise typer.Exit(0 if ok else 1)
+
+
+def _server_active_runs(settings: Any) -> int | None:
+    """How many runs the server on this port is running; None when no LeanQA answers there."""
+    import json as _json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{settings.port}/api/health", timeout=2) as answer:
+            return int(_json.loads(answer.read()).get("active_runs") or 0)
+    except Exception:
+        return None
+
+
+def _shared_origins() -> list[tuple[str, list[str]]]:
+    """Origins that more than one project tests (a second project made for the same address)."""
+    from urllib.parse import urlsplit
+
+    from .db import get_db
+
+    by_origin: dict[str, list[str]] = {}
+    for row in get_db().query("SELECT id, base_url FROM projects"):
+        parts = urlsplit(row.get("base_url") or "")
+        if parts.netloc:
+            by_origin.setdefault(f"{parts.scheme}://{parts.netloc}", []).append(row["id"])
+    return [(origin, ids) for origin, ids in by_origin.items() if len(ids) > 1]
+
+
+@app.command()
+def resume(run_id: str = typer.Argument(..., help="The interrupted run's id.")) -> None:
+    """Run on an interrupted run, from where it stopped, on the running LeanQA server."""
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    settings = get_settings()
+    request = urllib.request.Request(f"http://127.0.0.1:{settings.port}/api/runs/{run_id}/resume", method="POST",
+                                     data=b"{}", headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            body = _json.loads(answer.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        console.print(f"[red]{escape(exc.read().decode(errors='replace')[:300])}[/]")
+        raise typer.Exit(1) from None
+    except OSError:
+        console.print(f"[red]No LeanQA server answers on port {settings.port}. Start it with `leanqa up`: runs a "
+                      "stop of the server interrupted run on by themselves.[/]")
+        raise typer.Exit(1) from None
+    console.print(f"Run {run_id}: " + ("running on from where it stopped (leanqa runs shows it)" if body.get("ok")
+                                       else "nothing left to resume"))
 
 
 def _check_text_model(settings: Any, line: Any) -> None:

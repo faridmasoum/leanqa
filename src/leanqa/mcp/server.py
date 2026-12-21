@@ -161,6 +161,27 @@ def _issue_line(issue: dict[str, Any]) -> str:
     return f"[{issue['severity']}] {issue['kind']}: {issue['title'][:150]} ({_path(issue['url'])}) #{issue.get('ref') or issue['id']}"
 
 
+def _access_counts(access: dict[str, Any]) -> str:
+    """How many routes answered below their owner, with those only to review (signed out, no public list) apart."""
+    opened, review = int(access.get("open") or 0), int(access.get("review") or 0)
+    if not review:
+        return f"{opened} answer a caller below their owner."
+    leaks = opened - review
+    return (f"{leaks} answer a caller below their owner, {review} to review (they answer signed out and the public "
+            "list audits.api_access.public is empty: a shop's cart, or a leak).")
+
+
+def new_count_text(compare: dict[str, Any]) -> str:
+    """The new findings as list_issues shows them: groups first (one per rule), then the findings in them, then
+    what the default list leaves out. "New: 9 groups (76 findings)" when they differ, "New: 3" when not."""
+    shown, groups = len(compare["shown"]), compare.get("groups", len(compare["shown"]))
+    text = f"{groups} group{'s' if groups != 1 else ''} ({shown} findings)" if groups != shown else str(shown)
+    hidden = [f"{compare['below']} below {compare['min_severity']}"] if compare.get("below") else []
+    if compare.get("other"):
+        hidden.append(f"{compare['other']} third-party or site-wide: list_issues(origin='all')")
+    return text + (f" ({'; '.join(hidden)} not shown)" if hidden else "")
+
+
 def _group_lines(issues: list[dict[str, Any]], limit: int) -> list[str]:
     """One line per rule: the same finding on several pages is one line with its pages, not one line per page."""
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -327,6 +348,7 @@ def run_json(core: LeanQA, run_id: str) -> dict[str, Any]:
         "leanqa_problems": [f["name"] for f in failures if f["cause"] == "tool"],
         "environment_problems": [f["name"] for f in failures if f["cause"] == "environment"],
         "findings": {"new_on_changed_pages": [item(i) for i in touched], "new_elsewhere": [item(i) for i in rest],
+                     "new_groups": len({i.get("rule") or i["fingerprint"] for i in new}), "new_findings": len(new),
                      "known": compare["open"] if compare is not None else None,
                      "fixed": len(compare["fixed"]) if compare is not None else None,
                      "partly_fixed": (compare or {}).get("changed") or [],
@@ -412,14 +434,19 @@ def _run_facts(summary: dict[str, Any]) -> list[str]:
         named = "; ".join(f"{name}: {len(steps)}" for name, steps in list(not_reached.items())[:4])
         lines.append(f"Not reached: {total} step{'s' if total != 1 else ''} never ran ({named}).")
     writes = summary.get("writes") or {}
-    changes = int(writes.get("total") or 0) - int(writes.get("signin") or 0)  # signing in is not a data change
+    beacons = int(writes.get("beacons") or 0)  # analytics beacons record a visit, they change no data
+    changes = int(writes.get("total") or 0) - int(writes.get("signin") or 0) - beacons  # nor does signing in
     if changes > 0:
         shown = ", ".join(f"{w['method']} {w['path']}" + (f" ×{w['count']}" if w.get("count", 1) > 1 else "")
-                          for w in (writes.get("grouped") or []) if not w.get("signin"))[:300]
+                          for w in (writes.get("grouped") or []) if not w.get("signin") and not w.get("beacon"))[:300]
         public = int(writes.get("public") or 0)
         lines.append(f"Writes: {changes} request{'s' if changes != 1 else ''} that may change data ({shown})"
                      + (f", {public} of them sent by a signed-out visitor (public)" if public else "")
+                     + (f"; and {beacons} analytics beacon{'s' if beacons != 1 else ''}" if beacons else "")
                      + "; all in summary.writes.")
+    elif beacons:
+        lines.append(f"Writes: none that change data; {beacons} analytics beacon{'s' if beacons != 1 else ''} "
+                     "(summary.writes).")
     return lines
 
 
@@ -506,11 +533,15 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
             if permission["kind"] == "run_setup":
                 lines.append(_setup_line(run_id, permission))
             else:
-                lines.append(f"PERMISSION #{permission['id']} needs the user's consent (answer_permission): "
+                call = f"answer_permission(permission_id='{permission['id']}', allow=true|false)"
+                lines.append(f"PERMISSION #{permission['id']} needs the user's consent ({call}): "
                              f"{permission['detail']}")
+                lines += _still_unanswered(core, str(permission["id"]), call)
         signins = run.get("signin_requests") or []
         for request in signins:
             lines.append(signin_line(request))
+            lines += _still_unanswered(core, str(request["id"]), f"answer_signin(request_id='{request['id']}', "
+                                       "identifier=..., password=...) or skip=true")
         wait = f"wait_run('{run_id}', wait_seconds={protocol.suggest_wait(progress['eta_s'], _wait_limit(core))})"
         paused = run.get("paused")
         if state == "paused" and paused:
@@ -534,8 +565,7 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
 
     compare = core.compare(run_id) if summary else None
     if compare is not None:
-        hidden = f" ({compare['below']} below {compare['min_severity']} not shown)" if compare["below"] else ""
-        line = f"New: {len(compare['new'])}{hidden} · fixed: {len(compare['fixed'])} · still open: {compare['open']}"
+        line = f"New: {new_count_text(compare)} · fixed: {len(compare['fixed'])} · still open: {compare['open']}"
         if compare.get("previous"):
             line += (f" (compared with the previous run {compare['previous']}, as no baseline is accepted; "
                      "accept_baseline(run_id) fixes what counts as known)")
@@ -578,7 +608,7 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     if access.get("routes"):
         lines.append(f"REST access: {access['routes']} routes × {len(access.get('identities') or [])} identities "
                      f"({', '.join(access.get('identities') or [])}) from {access.get('source', '')}; "
-                     f"{access.get('open', 0)} answer a caller below their owner.")
+                     + _access_counts(access))
     lines += _run_facts(summary)
     notices = summary.get("notices") or []
     for notice in [n for n in notices if n.get("level", "attention") != "info"][:3]:
@@ -626,7 +656,7 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     elif compare is not None and status == "failed" and not failed:
         lines.append(f"No new issues, but the run failed on blocking issues already in the baseline: "
                      f"list_issues('{run_id}', min_severity='high').")
-    elif status == "passed" and not layout:
+    elif status in ("passed", "incomplete") and not layout:
         lines.append("No new issues." if compare is not None and compare["baseline"] else
                      ("No issues found." if not run["issues"] else "No new issues above the minimum severity."))
     lines += _screenshot_lines(core, run_id, run) if summary else []
@@ -817,7 +847,7 @@ def load_lines(result: dict[str, Any] | None, run_id: str, full: bool = False) -
 
 SCENARIO_SHAPES = ("YAML text (one scenario, or `scenarios:` with a list), an object {name, steps}, a list of "
                    "those objects or of YAML strings, or a bare list of steps")
-SCENARIO_EXAMPLE = "name: Sign in\nsteps:\n  - goto: /login\n  - fill: {label: Email, value: a@b.c}\n  - click: Sign in"
+SCENARIO_EXAMPLE = "name: Sign in\nsteps:\n  - goto: /login\n  - fill: {target: {label: Email}, value: a@b.c}\n  - click: Sign in"
 
 
 _SCENARIO_OBJECT = {"type": "object", "required": ["name", "steps"],
@@ -968,12 +998,37 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
             notes.append("PLAN: paths/checks decide what runs; your goal also names "
                          + (f"{', '.join(added)}, added to the checks." if added else
                             "no check beyond them, so it added nothing (it stays the run's description)."))
-        if generator.FLOW_HINT.search(goal):
-            notes.append("The journey in your goal was not tested: with paths/checks LeanQA does not plan steps. "
-                         "Pass it as `scenarios` (see get_scenario_format) to cover it.")
+        if generator.FLOW_HINT.search(goal) and not scoping.scenarios_only(scope["checks"]):
+            # The goal names a journey: plan it inside the paths, or stop before anything runs with a stub.
+            from .. import serverlock
+
+            openable = [p for p in scope.get("paths") or [] if ":" not in p and "*" not in p] or [_path(url)]
+            router = core.router()
+            flows = (await generator.plan_with_ai(router, project, goal, paths=openable)
+                     if router.text_enabled else [])
+            if not flows:
+                serverlock.log(core.settings.home, "test_website: a journey in the goal with paths and no model; "
+                               "returned a stub instead of starting")
+                return ("STATE: needs_agent (request kind: plan)\n"
+                        "Your goal names a journey (" + clip(goal, 120) + ") and LeanQA has no text model to plan its "
+                        "steps, so nothing was started: the paths alone would only run the page checks. Fill in "
+                        "this scenario and pass it with the same paths:\n\n"
+                        + generator.journey_stub(goal, openable[0])
+                        + f"\n\nNEXT: test_website(url='{url}', paths={scope.get('paths') or [openable[0]]}, "
+                        "scenarios=<your YAML>). To run only the page checks, drop the journey from the goal. "
+                        "get_scenario_format lists every step.")
+            planned = flows + scoping.scenarios_for_scope(
+                scope["paths"], scope["checks"], follow_links=scope["follow_links"], selector=scope["selector"],
+                start=_path(url) if urlsplit(url).path not in ("", "/") else "")
+            serverlock.log(core.settings.home, f"test_website: planned {len(flows)} journey(s) inside the paths")
+            notes.append(f"PLAN: {len(flows)} journey scenario(s) planned from your goal inside the paths ("
+                         + ", ".join(f.name for f in flows) + "), beside the requested checks.")
+    elif goal and [s.name for s in planned] == [generator.START_PAGE_ONLY["name"]]:
+        notes.append("PLAN: your goal names no known check and no journey, so only the start page is audited. "
+                     "An empty goal audits the whole site; checks=[...] picks checks by name.")
     elif goal:
-        notes.append("PLAN: your goal was read as: " + ", ".join(s.name for s in planned)
-                     + (" + a user journey" if needs_flow else "")
+        notes.append("PLAN: your goal was read as: " + (", ".join(s.name for s in planned) or "a user journey")
+                     + (" + a user journey" if needs_flow and planned else "")
                      + ". For an exact selection pass paths=[...] and/or checks=[...] instead of a goal.")
     if needs_flow and not custom:
         router = core.router()
@@ -985,8 +1040,10 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
             return (
                 "STATE: needs_agent (request kind: plan)\n"
                 "Your goal describes a user journey. LeanQA has no text model configured, so it will not guess the "
-                "steps. Write them yourself in this format (cheapest and exact):\n\n" + DSL_REFERENCE
-                + f"\nNEXT: test_website(url='{url}', scenarios=<your YAML>)."
+                "steps, and nothing was started. Fill in this scenario, written from your goal:\n\n"
+                + generator.journey_stub(goal, _path(url)) + "\n\nThe step format:\n" + DSL_REFERENCE
+                + f"\nNEXT: test_website(url='{url}', scenarios=<your YAML>). To run only the page checks, drop the "
+                "journey from the goal."
             )
         else:
             notes.append("The journey in your goal was not tested (no text model configured). Pass it as "
@@ -996,6 +1053,10 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
             if scenario.steps and scenario.steps[0].action == "crawl":
                 value = dict(scenario.steps[0].value or {})
                 value["start"] = [_path(url), *value.get("start", [])]
+                area = urlsplit(url).path.rstrip("/").rsplit("/", 1)[0]
+                if "goal" in scenario.tags and area and not value.get("stay_under"):
+                    # A crawl a goal asked for stays in the part of the site the goal points at (round 14).
+                    value["stay_under"] = area + "/"
                 scenario.steps[0].value = value
     if scope and urlsplit(url).path not in ("", "/"):
         scope["start"] = _path(url)  # every pass over the scope (desktop, phone, tablet) starts at the page given
@@ -1366,6 +1427,19 @@ def set_context(core: LeanQA, project_id: str, *, base_url: str = "", start_comm
     return f"Saved {', '.join(saved)}." + (" Still missing: " + " ".join(remaining) if remaining else " Nothing missing.")
 
 
+def _still_unanswered(core: LeanQA, request_id: str, call: str) -> list[str]:
+    """From the second report of the same open request: say no answer was recorded (an answer whose arguments the
+    tool refused never reached the run, and the agent may think it did)."""
+    shown = core.request_shown(request_id)
+    if shown < 2:
+        return []
+    from .. import serverlock
+
+    serverlock.log(core.settings.home, f"request #{request_id} still unanswered after {shown} reports")
+    return [f"#{request_id} is still unanswered after {shown} reports: your last answer was not recorded (no "
+            f"answer reached the run). Call {call}."]
+
+
 def signin_line(request: dict[str, Any]) -> str:
     """A SIGNIN request as the agent reads it: what the screen asks for, and why it is asked (a refused account)."""
     wanted = ", ".join(f["label"] for f in request["fields"])
@@ -1575,6 +1649,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             total = len(issues)
         if total > len(lines):
             lines.append(f"... {total - len(lines)} more")
+        if group and total < len(issues):  # on the last line: the list's own lines stay one per rule
+            lines[-1] += (f" [{total} group{'s' if total != 1 else ''} covering {len(issues)} findings; "
+                          "group=false lists each]")
         if below:
             lines.append(f"({below} below {min_severity} not shown; min_severity='info' shows them)")
         if outside and wanted == "own":
@@ -1618,13 +1695,19 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         return _answer(core, question_id, answer, False)
 
     @mcp.tool()
-    async def answer_permission(permission_id: str, allow: bool, remember: bool = False) -> str:
-        """Relay the user's decision on a PERMISSION #id request (submitting forms, starting the app).
+    async def answer_permission(permission_id: str = "", allow: bool | None = None, remember: bool = False,
+                                request_id: str = "") -> str:
+        """Relay the user's decision on a PERMISSION #id request (submitting forms, starting the app):
+        answer_permission(permission_id='<id>', allow=true|false). request_id is accepted for the id too.
         Ask the user first; do not decide for them."""
+        given = (permission_id or request_id or "").strip()
+        if not given or allow is None:
+            return ("Nothing recorded: answer_permission needs permission_id (the id after PERMISSION #) and allow: "
+                    "answer_permission(permission_id='<id>', allow=true|false).")
         try:
-            row = core.answer_permission(permission_id.lstrip("#"), allow, remember)
+            row = core.answer_permission(given.lstrip("#"), allow, remember)
         except NotFound as exc:
-            return str(exc)
+            return f"Nothing recorded for PERMISSION #{given.lstrip('#')}: {exc}."
         return f"Recorded. NEXT: wait_run('{row['run_id']}', wait_seconds=60)."
 
     @mcp.tool()

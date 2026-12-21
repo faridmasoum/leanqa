@@ -169,6 +169,11 @@ class RunContext:
     expected_requests: list[dict[str, Any]] = field(default_factory=list)
     # The page's answers since the scenario started (method, path, status, time), for expect_request.
     responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
+    failed_requests: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))  # no answer at all
+    writing_controls: set[str] = field(default_factory=set)  # sigs of controls whose click sent data
+    start_public: bool = False  # the start page opened without signing in (round 14)
+    scenario_began: float = 0.0  # when the running scenario started (expect_no_failures since: scenario)
+    step_began: float = 0.0  # when the step before the running one started (since: step)
     # Paths of the app the page itself called successfully while not signed in (a guest cart, a chat session):
     # evidence that the route is meant to be public (api_access).
     called_signed_out: set[str] = field(default_factory=set)
@@ -186,6 +191,10 @@ class RunContext:
     # What this scenario's fill steps typed (not secrets): a text check that finds only the scenario's own
     # message echoed on the page (a chat bubble) has not seen the app answer.
     typed: list[str] = field(default_factory=list)
+    pick_note: str = ""  # set by the locator when it chose one of several same-named controls
+    last_acted: str = ""  # where the last click or fill acted (a DOM path): picks between same-named controls
+    field_paths: dict[str, str] = field(default_factory=dict)  # a fill target's key -> where its field was found
+    password_page: str = ""  # the address the password was typed on (a sign-in path counts when it is left)
     scenario_signed_in: bool = False  # ... and the password field went away after: the scenario signed in
     current_step: str = ""  # 'step 3 (click Save)' while a scenario step runs: the page state a finding was taken in
     expected_error: bool = False  # the step expected an error page: no crash check, no audit of it

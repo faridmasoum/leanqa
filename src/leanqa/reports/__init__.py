@@ -189,7 +189,7 @@ def html_report(core: LeanQA, run: dict[str, Any]) -> str:
     build_text = f" · build {e(build['label'])}" + (" (same as the previous run)" if build.get("same_as_previous")
                                                     else "") if build.get("label") else ""
     status = run["status"]
-    color = {"passed": "#16a34a", "failed": "#dc2626"}.get(status, "#6b7280")
+    color = {"passed": "#16a34a", "failed": "#dc2626", "incomplete": "#d97706"}.get(status, "#6b7280")
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>LeanQA report: {e(project.get('name', ''))}</title>
 <style>
