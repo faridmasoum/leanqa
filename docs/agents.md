@@ -83,7 +83,13 @@ streamable HTTP:
 {"command": "leanqa", "args": ["mcp"]}
 ```
 
-If the agent does not find `leanqa` on its `PATH`, use the full path (`which leanqa` prints it).
+If the agent does not find `leanqa` on its `PATH`, use the full path (`which leanqa` prints it). When LeanQA is
+installed only in a project's virtual environment, run it through that environment's Python
+(`leanqa doctor` prints the exact form):
+
+```json
+{"command": "/path/to/project/.venv/bin/python", "args": ["-m", "leanqa", "mcp"]}
+```
 
 ## Tools
 

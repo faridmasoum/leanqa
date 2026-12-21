@@ -107,7 +107,9 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `press: Enter` | Press a key (Playwright key names: `Enter`, `Tab`, `Escape`, `Control+A`, ...). |
 | `wait: 500` | Wait this many milliseconds, 0 to 120000. A larger or non-numeric value is refused when the scenario is read, not clamped. |
 | `wait_until: {text: "Chat ended", timeout_ms: 90000}` | Poll until it is true: `text` shows, `no_text` is gone, `url` matches, `target` is visible, or `settled: true` (an SPA's router stopped changing the address and the page is quiet) (exactly one). Text is looked for in open shadow roots too. `timeout_ms` goes up to 300000; the default is the step timeout. `stable_ms` (up to 10000) requires the state to hold that long without a break. For what happens later: a timeout in the app, a cron job. |
-| `wait_for: TARGET` | Wait until the element is visible. |
+| `reload_keeps: [TARGET, ...]` | Read each region's text and field values, reload the page, and read them again. A region that changed (back to "Nothing yet", a reset field) fails the step and is reported as a high `state` issue: what the user chose was kept only in memory. Also `{targets: [...], timeout_ms: N}`. |
+| `expect_no_failures: [/public/v1, /api/shop/*/live]` | Fails when a request to one of these addresses answered 400 or more, or got no answer at all, since the scenario started, and lists them. A path also matches everything under it; `*` matches one part. `{paths: [...], since: step}` looks only since the step before. |
+| `wait_for: TARGET` | Wait until the element is visible. `wait_for: {url: /dashboard}` waits for the address instead (the same as `wait_until: {url: /dashboard}`). |
 | `screenshot: name` | Save a screenshot as an artifact of the run. |
 
 ### Assertions

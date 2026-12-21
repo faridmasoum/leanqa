@@ -111,7 +111,7 @@ Where the values come from, first match wins:
    starts (keep it out of version control);
 3. the environment.
 
-Scenarios use the same names: `fill: {label: Password, value: "${QA_ADMIN_PASSWORD}"}`.
+Scenarios use the same names: `fill: {target: {label: Password}, value: "${QA_ADMIN_PASSWORD}"}`.
 `signin.preset: wordpress` fills `login_url` (`/wp-login.php`), `check_url` (`/wp-admin/profile.php`) and
 the form's fields for every role.
 

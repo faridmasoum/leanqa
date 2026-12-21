@@ -135,7 +135,7 @@ All local, no AI. Details, severities and false-positive notes: [docs/checks.md]
 
 | Area | Checks |
 |---|---|
-| Errors | Console errors, uncaught exceptions, crashed tabs, failed requests (4xx / 5xx), requests that never complete |
+| Errors | Console errors, uncaught exceptions, crashed tabs, failed requests (4xx / 5xx), requests that never complete; `expect_no_failures` checks named addresses inside a scenario |
 | Accessibility | axe-core rules (bundled), keyboard-only navigation, focus traps, missing focus indicators |
 | Layout | Sideways scrolling on desktop, tablet and phone; tap targets smaller than 24×24 px on phones |
 | Images | Broken, stretched, distorted, oversized and blurry images (local sharpness measure) |
@@ -144,7 +144,7 @@ All local, no AI. Details, severities and false-positive notes: [docs/checks.md]
 | Text | Mojibake (wrong encoding), right-to-left text laid out left-to-right, unrendered `{{ placeholders }}`, `undefined` / `NaN` |
 | Forms | Values in the app's language that fit each field's rules (also those read from your validation code), then one value per rule that breaks it; empty, hostile (script injection) and double submissions; destructive forms are skipped |
 | Steps that wait | A disabled main button (read to the end, tick every item, add an entry, answer) is enabled the way a person would, then pressed, so the pages behind it are tested |
-| Behaviour | Unknown-address (404) handling, first render on a slow network, back / forward / reload, links that do nothing when clicked, app routes that fail when reloaded or shared; opt-in `flicker`: headings and status lines that go blank while a click loads the next screen |
+| Behaviour | State a reload loses (`reload_keeps`, opt-in per scenario), unknown-address (404) handling, first render on a slow network, back / forward / reload, links that do nothing when clicked, app routes that fail when reloaded or shared; opt-in `flicker`: headings and status lines that go blank while a click loads the next screen |
 | API | The app's own API calls, seen from the pages: leaked stack traces, SQL errors and server paths, secrets in JSON answers (password hashes, keys, card numbers), invalid JSON, errors reported with HTTP 200, slow calls, the account's data served without sign-in; with your consent, a broken JSON body to each write endpoint (a crash instead of 400 is reported). Documented endpoints (OpenAPI / Swagger) that no page called are listed as untested |
 | Performance | Largest contentful paint, layout shift, time to first byte, page weight (timings from a local development server such as `php -S` are reported as information only) |
 | Dialogs | Install prompts, cookie banners, newsletters, tours and error dialogs are named, reported once and closed so the page under them is tested; unknown ones go to a text model or are flagged |
@@ -219,8 +219,12 @@ any MCP-capable agent can use it. For example, Cursor's `.cursor/mcp.json`:
 The agent's workflow:
 
 1. `connect(project_path, url, capabilities)` once, then `test_website(url, goal)`, with its own
-   `scenarios` for a specific journey. A project is bound by its folder: another checkout once served
-   at the same URL gets a project of its own, so each run reports the commit of the folder you named;
+   `scenarios` for a specific journey. A goal that describes a journey is planned as one (with no text
+   model, the agent gets a scenario stub written from it); addresses it names (`/public/v1`) are checked
+   with `expect_no_failures`; a goal that names nothing known audits only the start page. A goal about
+   public pages asks for no account and no form permission. A project is bound by its folder: another
+   checkout once served at the same URL gets a project of its own, so each run reports the commit of the
+   folder you named;
 2. every report ends with `STATE`, `PROGRESS` (percent and time left) and `NEXT`; `wait_run` holds until
    the run finishes or needs the agent, so waiting costs no tokens (`leanqa wait RUN_ID` from a shell);
 3. LeanQA hands the agent only what it cannot do itself (a test account, a code in the database), as a
@@ -367,17 +371,20 @@ leanqa analyze path/to/project
 | `leanqa load <folder-or-url> [--kind smoke\|load\|stress\|spike\|soak\|burst] [--users N] [--duration S] [--path /p] [--p95 MS] [--errors 0.01] [--profile NAME] [--yes]` | Run a load or stress test. Exit 1 when a threshold broke, 2 when it could not run. |
 | `leanqa analyze <folder> [--json]` | Describe a project: stack, start command, routes, tests. |
 | `leanqa projects list` / `leanqa projects rm <id>` | List the projects LeanQA knows, or delete one (with its runs and scenarios) that was left on a wrong address. |
-| `leanqa doctor` | Check the installation. |
+| `leanqa doctor` | Check the installation (also: where the command is, active runs, addresses with two projects). |
+| `leanqa resume RUN` | Run on an interrupted run on the running server (a server stop's runs resume by themselves). |
 | `leanqa install-browser` | Download the Chromium LeanQA drives. |
 | `leanqa mcp` | Serve MCP over stdio. |
 | `leanqa version` | Print the version. |
 
 The `leanqa` command is on your `PATH` after the install script (`uv tool install`; `pipx install leanqa`
-works too). If a new terminal does not find it, run `uv tool update-shell`. `connect` prints the exact
-command line for the agent's shell.
+works too). If a new terminal does not find it, run `uv tool update-shell`. Installed only in a project's
+virtual environment, it runs as `.venv/bin/python -m leanqa`. `connect` prints the exact command line for the
+agent's shell.
 
 Reports: self-contained HTML (screenshots embedded), JUnit XML, JSON. A run fails when a scenario fails
-or a critical or high issue is found.
+or a critical or high issue is found. It is `incomplete` when nothing failed but a scenario ends on an action
+nothing checked.
 
 ## Configuration
 

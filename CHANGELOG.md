@@ -10,6 +10,21 @@ change below only adds to it.
 ## [Unreleased]
 
 ### Added
+- `reload_keeps: [TARGET, ...]`: reload the page and check each region shows what it showed before. A region that
+  went back to its defaults fails the step and is reported as a high `state` issue (input kept only in memory).
+- `wait_for: {url: /part}` waits for the address, the same as `wait_until: {url: /part}`.
+- `expect_no_failures: [/public/v1, /api/shop/*/live]`: fails when a request to one of these addresses answered 400
+  or more, or got no answer, since the scenario started, and lists them. Paths a goal names are added as this step
+  to the journeys planned from it.
+- A goal that names a journey, given with `paths`, is planned inside those paths when a text model is configured;
+  without one, `test_website` starts nothing and returns a scenario stub to fill in.
+- Runs that a stop of the server interrupted run on by themselves when it starts again
+  (`resume_after_restart_s`, default one hour). `leanqa resume RUN` asks the running server. `/api/health` says
+  how many runs are active.
+- A project's test window closes after `window_idle_s` (default 300) with no run; the next run opens it again.
+- `python -m leanqa` runs the command; `leanqa doctor` says where the command is, which runs a restart would
+  interrupt, and which addresses more than one project tests.
+- `GET /mcp` with `Accept: text/event-stream` gets a quiet event stream (for clients that open it first).
 - `wait_until: {settled: true}` waits until an SPA's router stops changing the address and the page is quiet.
 - `also_hosts` in `leanqa.yml`: the pages a run opened are opened on the app's other addresses too, and buttons
   or links shown on one host only are reported. Each scenario result records the host it ended on.
@@ -41,6 +56,27 @@ change below only adds to it.
   text report lists the steps' screenshots, the JSON and HTML reports list them too.
 
 ### Changed
+- A goal that names nothing known audits the start page only; the whole site is audited for an empty goal. A goal
+  that describes a journey ("a dish can be opened and added to the cart, and the cart shows it") is planned as one,
+  or, with no text model, stops with a scenario stub written from it. A crawl a goal asked for stays under the
+  start page's folder.
+- A goal-driven run on a public start page, with no role declared and a goal that does not mention signing in,
+  leaves sign-in pages alone (notice `signin-not-needed`) instead of asking for an account.
+- A goal that does not ask for forms answers the form permission with no instead of asking; with forms declined,
+  chat launchers and controls whose click sent data are not clicked.
+- Analytics beacons (sendBeacon, `/trail`, `/collect` ...) are counted apart from data writes.
+- `answer_permission` also takes the id as `request_id`; the PERMISSION line spells the call, and a request still
+  open after a second report says the last answer was not recorded.
+- The headline counts what `list_issues` lists: `New: 9 groups (76 findings)`, then what the default list leaves
+  out (below the minimum severity, third-party or site-wide). Grouped `list_issues` says how many findings its
+  groups cover; `get_run_summary` has `new_groups` and `new_findings`.
+- A run whose own scenario is `incomplete` (no check after its last action) and where nothing failed ends as
+  `incomplete`, not `passed`. The exit code stays 0. A journey planned by a model must end on a check.
+- Of several visible controls with the same name, an action takes the one nearest the element the previous step
+  acted on, and the step says which (`nth`).
+- A folder inside another project's folder (or around it), tested at the same address, uses that project.
+- The REST access line counts routes that only need review (they answer signed out and no public list is set)
+  apart from those that answer a caller below their owner.
 - Text checks, `wait_until`, failure quotes and blank-page checks look into open shadow roots. A target aimed
   into a closed shadow root fails and says the root is closed.
 - A scenario whose last click, fill, select or press is not followed by a check ends as `incomplete` (counted
@@ -94,6 +130,19 @@ change below only adds to it.
   `run_issues` adds `by_origin`.
 
 ### Fixed
+- The `scenarios` example in the tool schema used `fill: {label: ...}`, which the validator refuses. A target key
+  written next to `value` now says to move it into `target`; an unknown target key `url` points at `expect_url`.
+- A scenario that typed its password through a label or text target was not seen as signing in, so the report
+  said LeanQA did not sign in.
+- "the page has no form" on a page whose form opens in a dialog: a tested dialog form counts as the page's form,
+  and one left alone says why and which control opens it.
+- A closed cart drawer (moved off-screen, or hidden from assistive technology) was reported as a dialog open on
+  load, and later failures were blamed on it.
+- A captcha met in the middle of a run: the scenarios that need that sign-in are not tested (skipped with the
+  reason), instead of failing on the sign-in page.
+- A field the app renamed (its placeholder changed) is found again in a later scenario of the same run.
+- A control renamed in the app ("Chat with us" to "Open chat") is found by the one word it still shares, when it
+  is the only control of its role that does.
 - `wait_until` with `text` did not see text inside an open shadow root, and `expect_no_text` passed on it.
 - `audits: {api_access: true}` in a run's settings dropped the file's public list, owner and methods.
 - `forms.hosts: [localhost]` did not allow form submits on 127.0.0.1.
