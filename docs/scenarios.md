@@ -89,7 +89,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | Step | Meaning |
 |---|---|
 | `goto: /path` | Open a page. Fails if the page answers with HTTP 400 or higher. A full URL also works. The query string and `#hash` are kept exactly. A load that times out, or a gateway's error page (502, 503, 504, Cloudflare's 520-530), is tried once more after 2 s; a second failure is reported with the cause **environment** (a tunnel or proxy), not as an app defect. |
-| `goto: {path: /admin/settings, expect_status: 403}` | Open a page that must refuse: it passes only on that status (or one of a list, `[401, 403]`). The expected 4xx is not reported as an error and the page is not audited. |
+| `goto: {path: /admin/settings, expect_status: 403}` | Open a page that must refuse: it passes only on that status (or one of a list, `[401, 403]`). The expected 4xx is not reported as an error and the page is not audited. Keyboard and slow-network passes LeanQA adds on the same page expect the same status. |
 | `back` / `forward` / `reload` | Browser history buttons. |
 | `viewport: mobile` | Switch to `desktop`, `tablet` or `mobile` in the middle of a journey (the page is audited again at the new size). |
 
@@ -116,7 +116,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 
 | Step | Passes when |
 |---|---|
-| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). When the only match is a message the scenario itself typed (a chat that echoes the visitor's line), the step waits for the app to write it too; if it never does, the step passes as **weak evidence**, said in its note and as a run notice. Check for a text only the app writes, or use `within` and `last`. |
+| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). When the only match is a message the scenario itself typed (a chat that echoes the visitor's line), the step waits for the app to write it too; if it never does, the step passes as **weak evidence**, said in its note and as a run notice. Check for a text only the app writes, or use `within` and `last`. In a journey a model planned (tag `ai`), the same words and numbers in another order or format also pass (`Kebab x40` / `40 × Kebab`), said in the note; with nothing like it the check fails as an *unverified expectation*. |
 | `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. `{text: "words", stable_ms: 500}` requires it to stay gone for 500 ms (`expect_hidden` takes `stable_ms` too). |
 | `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. |
 | `expect_title: "words"` | The page title contains the words (`re:` works here too). |

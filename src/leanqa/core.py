@@ -872,10 +872,13 @@ class LeanQA:
                                "given ones (a journey planned inside the paths); nothing added beside them")
             elif scenarios and not scoping.scenarios_only(scope["checks"]):
                 beside = scoping.checks_beside_scenarios(scope["paths"], scope["checks"],
-                                                         start=scope.get("start", ""))
+                                                         start=scope.get("start", ""), scenarios=scenarios)
                 if beside:
                     serverlock.log(self.settings.home, f"run of {project_id}: added “{beside[0].name}” beside "
                                    "the given scenarios (those checks only run as their own step)")
+                    for path, codes in scoping.expected_statuses(scenarios).items():
+                        serverlock.log(self.settings.home, f"run of {project_id}: “{beside[0].name}” opens {path} "
+                                       f"expecting HTTP {' or '.join(map(str, codes))}, as the given scenarios do")
                     scenarios = [*scenarios, *beside]
         if scenarios:
             items = [("", "agent" if (options or {}).get("agent") else "adhoc", s) for s in scenarios]

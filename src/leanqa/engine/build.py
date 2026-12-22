@@ -9,8 +9,11 @@ tell. The build is read once, while the start page is open, from the first sourc
    (found from the process listening on a local port), else of the project folder when the run was bound to it
    by folder; a run bound only by its address whose server cannot be traced shows no commit, never another
    checkout's;
-4. always, as well: a hash of the start page's own scripts and stylesheets (their addresses carry the bundler's
-   content hashes) and its ``<meta name="version">`` / ``generator``.
+4. always, as well: an assets fingerprint, the hash of the bundler's manifest (Vite / Laravel's
+   ``public/build/manifest.json``, webpack's ``asset-manifest.json``, Mix's ``mix-manifest.json``; read from the
+   serving folder, else fetched from the site), which changes with every rebuild, lazy chunks included; without a
+   manifest, a hash of the start page's own script and stylesheet addresses. And its ``<meta name="version">`` /
+   ``generator``.
 
 The result goes into the run (``runs.build`` and ``summary.build``) and the first line of every report.
 """
@@ -35,6 +38,26 @@ ASSETS_JS = r"""() => {
     .map((el) => el.getAttribute('src') || el.getAttribute('href')).filter(same).sort();
   const meta = (name) => (document.querySelector(`meta[name="${name}" i]`) || {}).content || '';
   return { assets, version: meta('version') || meta('app-version') || meta('build') || '', generator: meta('generator') };
+}"""
+# Bundler manifests: every hashed file of a build is named in them, so they change with each rebuild (round 16:
+# a lazy chunk changed three times while the start page's own script addresses stayed the same).
+MANIFEST_FILES = ("public/build/manifest.json", "public/build/.vite/manifest.json", "dist/.vite/manifest.json",
+                  "dist/manifest.json", "build/asset-manifest.json", "public/mix-manifest.json")
+MANIFEST_URLS = ("/build/manifest.json", "/build/.vite/manifest.json", "/.vite/manifest.json", "/manifest.json",
+                 "/asset-manifest.json", "/mix-manifest.json")
+MANIFEST_JS = r"""async (urls) => {
+  for (const u of urls) {
+    try {
+      const r = await fetch(u, {credentials: 'same-origin', cache: 'no-store'});
+      if (!r.ok) continue;
+      const text = await r.text();
+      const data = JSON.parse(text);
+      // a web app manifest (name, icons) is not a bundle's: only a map of source files to built files counts
+      if (data && typeof data === 'object' && !Array.isArray(data) && !('icons' in data && 'name' in data))
+        return {url: u, text: text.slice(0, 2000000)};
+    } catch (e) {}
+  }
+  return null;
 }"""
 VERSION_KEYS = ("version", "app_version", "appVersion", "build", "commit", "sha", "git_sha", "revision", "release")
 
@@ -144,6 +167,40 @@ async def _command(command: str, folder: str) -> str:
     return await asyncio.to_thread(run)
 
 
+def _digest(text: str) -> str:
+    return hashlib.sha1(text.encode()).hexdigest()[:10]
+
+
+def manifest_on_disk(*folders: str) -> tuple[str, str]:
+    """(where, hash) of the first bundler manifest in these folders; ("", "") when none."""
+    for folder in folders:
+        if not folder:
+            continue
+        for name in MANIFEST_FILES:
+            path = Path(folder) / name
+            try:
+                if path.is_file():
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    json.loads(text)
+                    return str(path), _digest(text)
+            except (OSError, ValueError):
+                continue
+    return "", ""
+
+
+async def _manifest(ctx: RunContext, page: Page, *folders: str) -> tuple[str, str]:
+    where, digest = await asyncio.to_thread(manifest_on_disk, *folders)
+    if digest:
+        return where, digest
+    try:
+        found = await page.evaluate(MANIFEST_JS, [ctx.resolve(u) for u in MANIFEST_URLS])
+    except Exception:
+        found = None
+    if found and found.get("text"):
+        return str(found["url"]), _digest(str(found["text"]))
+    return "", ""
+
+
 async def detect(ctx: RunContext, page: Page) -> dict[str, Any]:
     """The build under test (see the module's docstring). ``label`` is the one line the reports show."""
     app = ctx.spec.app if ctx.spec is not None else None
@@ -190,8 +247,14 @@ async def detect(ctx: RunContext, page: Page) -> dict[str, Any]:
         page_info = await page.evaluate(ASSETS_JS)
     except Exception:
         page_info = {"assets": [], "version": "", "generator": ""}
-    if page_info.get("assets"):
-        build["assets"] = hashlib.sha1("\n".join(page_info["assets"]).encode()).hexdigest()[:10]
+    where, manifest = await _manifest(ctx, page, *dict.fromkeys(filter(None, [served, git_folder, folder])))
+    if manifest:
+        build.update(assets=manifest, assets_source="manifest")
+        ctx.log(f"build: assets fingerprint from {where}")
+    elif page_info.get("assets"):
+        build.update(assets=_digest("\n".join(page_info["assets"])), assets_source="page")
+        ctx.log("build: assets fingerprint from the start page's script and stylesheet addresses (no bundler "
+                "manifest found)")
     if page_info.get("version") and "version" not in build:
         build.update(version=page_info["version"][:80], source=build.get("source") or "meta")
     if page_info.get("generator"):
@@ -221,8 +284,13 @@ def label(build: dict[str, Any]) -> str:
 
 
 def same_build(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """Two runs tested the same build: the same version/commit, or (without either) the same assets."""
+    """Two runs tested the same build: the same version/commit and, when both read their assets fingerprint the
+    same way, the same assets (a rebuild of a checkout with uncommitted changes keeps the commit, not the
+    bundle); without a version or commit, the same assets."""
     if not a or not b:
+        return False
+    comparable = bool(a.get("assets") and b.get("assets")) and a.get("assets_source") == b.get("assets_source")
+    if comparable and a.get("assets") != b.get("assets"):
         return False
     for key in ("version", "git_commit"):
         if a.get(key) or b.get(key):
@@ -230,4 +298,4 @@ def same_build(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return bool(a.get("assets")) and a.get("assets") == b.get("assets")
 
 
-__all__ = ["detect", "git_build", "label", "same_build", "served_folder"]
+__all__ = ["detect", "git_build", "label", "manifest_on_disk", "same_build", "served_folder"]

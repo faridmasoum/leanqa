@@ -153,6 +153,18 @@ change below only adds to it.
   `run_issues` adds `by_origin`.
 
 ### Fixed
+- The keyboard, slow-network and navigation checks LeanQA adds beside given scenarios opened their pages without
+  the status those scenarios expect, so a page declared `goto: {path: /old, expect_status: 410}` failed on its
+  410. The added visit now expects the same status.
+- "Same build as the previous run" after a rebuild: the assets fingerprint now hashes the bundler's manifest
+  (`public/build/manifest.json` and its kin, from the serving folder or the site), which names every chunk, and a
+  new bundle on the same commit is another build.
+- A field on a wizard step that is not open yet failed with "not drawn (0x0)". It now names the step and the
+  click that opens it (`- click: {role: button, name: "Next"}`), and counts as a scenario problem.
+- Text checks in journeys a model planned guessed the app's wording ("Chicken Kebab x40" where it writes
+  "40 × Chicken Kebab"). Such a check now passes on the same words and numbers in another order or format (said
+  in its note); with nothing like it on the page it fails as an "unverified expectation", a scenario problem. A
+  check you wrote is never loosened; its failure names the near match.
 - The `scenarios` example in the tool schema used `fill: {label: ...}`, which the validator refuses. A target key
   written next to `value` now says to move it into `target`; an unknown target key `url` points at `expect_url`.
 - A scenario that typed its password through a label or text target was not seen as signing in, so the report

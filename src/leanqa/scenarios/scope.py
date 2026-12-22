@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .model import Scenario
+from .model import Scenario, statuses
 
 PAGE_AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
 # check name -> what it covers. Console errors and failed requests are always watched on every opened page.
@@ -159,30 +159,71 @@ def _label(openable: list[str], whole: bool) -> str:
         ", ".join(openable[:3]) + (f" and {len(openable) - 3} more" if len(openable) > 3 else "")
 
 
-def _step_checks(openable: list[str], checks: list[str]) -> list[dict[str, Any]]:
+def _path_key(path: str) -> str:
+    base, _, query = str(path).partition("?")
+    return (base.rstrip("/") or "/") + (f"?{query}" if query else "")
+
+
+def expected_statuses(scenarios: list[Scenario]) -> dict[str, list[int]]:
+    """The HTTP status the given scenarios expect of each page they open with goto {path, expect_status}, so a
+    visit LeanQA adds to the same page expects the same answer (round 16: a keyboard pass on a page the caller
+    said answers 410 failed on that 410). A page also opened plainly somewhere may answer 200 too."""
+    found: dict[str, set[int]] = {}
+    plain: set[str] = set()
+    for scenario in scenarios:
+        for step in [*scenario.setup, *scenario.steps, *scenario.teardown]:
+            if step.action != "goto":
+                continue
+            value = step.value
+            path = value.get("path") or value.get("url") if isinstance(value, dict) else value
+            if not path:
+                continue
+            key = _path_key(str(path))
+            if isinstance(value, dict) and "expect_status" in value:
+                try:
+                    found.setdefault(key, set()).update(statuses(value["expect_status"]))
+                except ValueError:
+                    continue
+            else:
+                plain.add(key)
+    return {key: sorted(codes | ({200} if key in plain else set())) for key, codes in found.items()}
+
+
+def _visit(path: str, expected: dict[str, list[int]] | None) -> dict[str, Any]:
+    codes = (expected or {}).get(_path_key(path))
+    if not codes:
+        return {"goto": path}
+    return {"goto": {"path": path, "expect_status": codes[0] if len(codes) == 1 else codes}}
+
+
+def _step_checks(openable: list[str], checks: list[str],
+                 expected: dict[str, list[int]] | None = None) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     for path in openable:
         if "keyboard" in checks:
-            steps += [{"goto": path}, {"keyboard_nav": None}]
+            steps += [_visit(path, expected), {"keyboard_nav": None}]
         if "slow_network" in checks:
-            steps += [{"goto": path}, {"slow_network": None}]
+            steps += [_visit(path, expected), {"slow_network": None}]
     if "nav_resilience" in checks:
-        steps += [{"goto": openable[0]}, {"nav_resilience": None}]
+        steps += [_visit(openable[0], expected), {"nav_resilience": None}]
     if "not_found" in checks:
         steps.append({"not_found": None})
     return steps
 
 
-def checks_beside_scenarios(paths: list[str], checks: list[str], *, start: str = "") -> list[Scenario]:
+def checks_beside_scenarios(paths: list[str], checks: list[str], *, start: str = "",
+                            scenarios: list[Scenario] | None = None) -> list[Scenario]:
     """Given scenarios run as they are, and the page audits asked for run on the pages they open. A check that
     only runs as its own step (keyboard, slow_network, nav_resilience, not_found) would never run there: one
-    added scenario runs those on the requested pages (or the start page)."""
+    added scenario runs those on the requested pages (or the start page). A page the given ``scenarios`` open
+    with an expected status is opened expecting the same status."""
     wanted = [c for c in checks if c in STEP_CHECKS]
     if not wanted:
         return []
     openable = [p for p in paths if ":" not in p and "*" not in p] or [start or "/"]
     return [Scenario.from_dict({"name": f"Requested checks ({', '.join(wanted)}): {_label(openable, False)}",
-                                "tags": ["scope"], "steps": _step_checks(openable, wanted)})]
+                                "tags": ["scope"],
+                                "steps": _step_checks(openable, wanted, expected_statuses(scenarios or []))})]
 
 
 def coverage_verdict(summary: dict[str, Any], how: str = "") -> dict[str, Any] | None:

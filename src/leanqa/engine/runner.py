@@ -26,7 +26,7 @@ from .checks.monitor import PageMonitor
 from .checks.page import audit_page
 from .context import GATEWAY_STATUSES, RunCancelled, RunContext, issue_origin, route_key, url_key
 from .crawler import BrowserGone, _body_excerpt, crawl, is_closed_error, settle
-from .locator import KINDS, TargetNotFound, build_locators, resolve, testid_attribute
+from .locator import KINDS, StepNotShown, TargetNotFound, build_locators, resolve, testid_attribute
 
 NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
 NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision"}
@@ -44,6 +44,11 @@ class EnvironmentProblem(StepFailed):
     """The address did not answer fully twice (a gateway or tunnel error, a load that never finished): neither the
     app's code nor the scenario (cause "environment")."""
 
+
+
+class UnverifiedExpectation(StepFailed):
+    """A text check a model wrote failed, and nothing like its text is on the page: the guess is unverified, so
+    it says nothing about the app (cause "scenario")."""
 
 
 class StepSkipped(Exception):
@@ -1119,6 +1124,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     sequence = scenario.run_steps  # setup, then steps; the teardown runs after them, whatever happened
     if "ai" in scenario.tags:
         source = "ai"
+    ctx.scenario_source = source
     ctx.event({"type": "scenario.start", "name": scenario.name, "index": index, "total": total, "source": source,
                "steps": [scenario.step_label(n) for n in range(1, len(sequence) + 1)]})
     ctx.progress.scenario_started(index)
@@ -1613,6 +1619,8 @@ def failure_cause(exc: BaseException, step: Step, error: str) -> str:
         return "tool"  # LeanQA's own lookup missed what the browser shows: not the app, not the scenario
     if isinstance(exc, EnvironmentProblem):
         return "environment"  # the address did not answer fully, twice: a gateway, tunnel or network
+    if isinstance(exc, StepNotShown | UnverifiedExpectation):
+        return "scenario"  # a field on a step not opened yet; a model's guessed text: the scenario, not the app
     if "the page crashed" in error or re.search(r"answered with HTTP 5\d\d", error):
         return "app"
     if step.action in ASSERTIONS:
@@ -1689,6 +1697,15 @@ def _echo_note(ctx: RunContext, page: Page, text: str, step: str) -> str:
     ctx.notice("matched-own-input", "A text check passed only on the scenario's own typed message",
                f"In “{ctx.scenario}”, {note}.", url=page.url)
     return note
+
+
+async def _loose_text(page: Page, text: str) -> str:
+    """The shown text that holds every word and number of ``text`` in another order or format (js.TEXT_LOOSE);
+    "" when none."""
+    try:
+        return str(await page.evaluate(js.TEXT_LOOSE, text) or "")
+    except Exception:
+        return ""
 
 
 async def _text_state(page: Page, text: str) -> str:
@@ -1971,8 +1988,16 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 except Exception:
                     return False
             found = await _wait_until(has_text, timeout)
+            # The same words in another order or format ("Chicken Kebab x40" vs "40 × Chicken Kebab"): enough for
+            # a check a model guessed, only a hint for one the caller wrote (round 16).
+            loose = "" if found or echoed["seen"] or target is not None else await _loose_text(page, text)
+            by_model = ctx.scenario_source == "ai"
             if not found and echoed["seen"]:  # shown, but only in the scenario's own message: a weak pass
                 note = _echo_note(ctx, page, text, "expect_text")
+            elif not found and loose and by_model:
+                ctx.log(f"expect_text “{text[:60]}” matched loosely: «{loose[:80]}»")
+                note = (f"matched in another order or format: the page shows «{loose[:120]}» (expectation written "
+                        "by a model)")
             elif not found:
                 if target is not None and await _scoped_text(page, target, ctx) is None:
                     raise StepFailed(f"expected to see the text “{text}”, but {_no_region(target)}"
@@ -1993,9 +2018,17 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                                                            "only")
                     hidden = f" (the text is in the page, but hidden: {why}, so a person does not see it)"
                     ctx.log(f"“{text[:60]}” is in the page but hidden: {why}")
-                raise StepFailed(f"expected to see the text “{text}” but it is not {where} after waiting "
-                                 f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer){hidden}"
-                                 + await _scope_shows(page, target, ctx) + await _before(ctx, page))
+                similar = (f". The page shows «{loose[:120]}», the same words in another order or format"
+                           if loose else "")
+                message = (f"expected to see the text “{text}” but it is not {where} after waiting "
+                           f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer){hidden}"
+                           + similar + await _scope_shows(page, target, ctx) + await _before(ctx, page))
+                if by_model and not hidden:
+                    ctx.log(f"expect_text “{text[:60]}” is a model's unverified expectation: nothing like it is "
+                            "on the page")
+                    raise UnverifiedExpectation("unverified expectation (written by a model, never checked against "
+                                                "the page): " + message)
+                raise StepFailed(message)
         case "expect_request" | "expect_response":
             from .checks.monitor import request_matches
 

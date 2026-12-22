@@ -32,6 +32,10 @@ class TargetNotFound(Exception):
     pass
 
 
+class StepNotShown(TargetNotFound):
+    """The target is on a wizard step or panel that is not open yet: the scenario is a step too early."""
+
+
 @dataclass
 class Resolved:
     locator: Locator
@@ -241,6 +245,28 @@ async def _hidden_reason(locators: list[Locator]) -> str:
     return ""
 
 
+async def _hidden_step(locators: list[Locator]) -> dict | None:
+    """The step a hidden target is on and the control that shows it (js.STEP_OF); None when not on one."""
+    for locator in locators:
+        try:
+            if await locator.count():
+                found = await locator.first.evaluate(js.STEP_OF, timeout=1000)
+                return found if isinstance(found, dict) else None
+        except Exception:
+            continue
+    return None
+
+
+def _step_message(target: Target, hidden: str, step: dict) -> str:
+    title = f" “{step['name']}”" if step.get("name") else ""
+    reveal = step.get("reveal") or {}
+    example = (f" Open that step first, for example: - click: {{role: {reveal.get('role') or 'button'}, name: "
+               f"\"{reveal['name']}\"}}" if reveal.get("name") else
+               " Open that step first (a step before this one that shows it)")
+    return (f"could not find element: {target.describe()} as a visible element; it is in the page, but on a step "
+            f"that is not shown yet ({step.get('step')}{title}, {step.get('size') or hidden}).{example}")
+
+
 FIELD_MARK = "data-leanqa-field"
 
 
@@ -379,6 +405,11 @@ async def _resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: i
     if not heal and want_visible and not target.frame:
         hidden = await _hidden_reason(locators)
         if hidden:  # it is there, only not drawn: say so instead of "not found"
+            step = await _hidden_step(locators)
+            if step:  # on a wizard step not opened yet (round 16): name the step and what opens it
+                reveal = (step.get("reveal") or {}).get("name") or "no control found"
+                ctx.log(f"{target.describe()} is on a step not shown yet: {step.get('step')}; revealed by {reveal}")
+                raise StepNotShown(_step_message(target, hidden, step))
             ctx.log(f"{target.describe()} is in the page but not drawn: {hidden}")
             raise TargetNotFound(f"could not find element: {target.describe()} as a visible element; it is in the "
                                  f"page, but not drawn where a person sees it ({hidden})")

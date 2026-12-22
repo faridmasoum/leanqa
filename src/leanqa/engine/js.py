@@ -139,6 +139,43 @@ HELPERS = r"""
     return '';
   };
   q.shown = (el) => !q.hiddenBy(el);
+  // The wizard step or panel a hidden element sits on, and the control that would show it: an element on a step
+  // not opened yet is not a defect, only a step too early. null when it is hidden for another reason.
+  q.stepOf = (el) => {
+    const STEPWORD = /step|wizard|pane|panel|stage|slide|tab|page|screen/i;
+    const closedBox = (n) => { const s = getComputedStyle(n), r = n.getBoundingClientRect();
+      return s.display === 'none' || s.visibility === 'hidden' || n.hidden || r.width < 1 || r.height < 1; };
+    let step = null;
+    for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (!closedBox(n)) continue;
+      const cls = typeof n.className === 'string' ? n.className : '';
+      const looks = n.matches('[role=tabpanel], fieldset, section, [data-step], [aria-labelledby]') || STEPWORD.test(cls) || STEPWORD.test(n.id || '');
+      const shownSibling = n.parentElement && Array.from(n.parentElement.children).some((c) => c !== n && c.tagName === n.tagName && !closedBox(c));
+      if (looks || shownSibling) step = n;
+      if (looks && shownSibling) break;
+    }
+    if (!step) return null;
+    const lab = step.getAttribute('aria-labelledby');
+    const titleEl = (lab && document.getElementById(lab.split(/\s+/)[0])) || step.querySelector('legend, h1, h2, h3, h4, [class*=title i]');
+    const name = ((step.getAttribute('aria-label') || (titleEl && titleEl.textContent) || '').replace(/\s+/g, ' ').trim()).slice(0, 60);
+    const label = (c) => ((c.getAttribute('aria-label') || c.innerText || c.value || '').replace(/\s+/g, ' ').trim()).slice(0, 60);
+    let reveal = null;
+    if (step.id) {
+      const opener = [...document.querySelectorAll(`[aria-controls="${CSS.escape(step.id)}"], a[href="#${CSS.escape(step.id)}"]`)].find(q.shown);
+      if (opener) reveal = {role: opener.getAttribute('role') || (opener.tagName === 'A' ? 'link' : 'button'), name: label(opener)};
+    }
+    if (!reveal) {
+      const NEXT = /^\s*(next|continue|proceed|forward|go on|next step)\b/i;
+      for (let scope = step.parentElement; scope && !reveal; scope = scope.parentElement) {
+        const buttons = [...scope.querySelectorAll('button, [role=button], input[type=button], input[type=submit], a')].filter(q.shown);
+        const next = buttons.find((b) => NEXT.test(label(b))) || (name && buttons.find((b) => label(b).toLowerCase() === name.toLowerCase()));
+        if (next) reveal = {role: next.tagName === 'A' && !next.getAttribute('role') ? 'link' : 'button', name: label(next)};
+        if (scope.tagName === 'FORM' || scope === document.body) break;
+      }
+    }
+    const r = step.getBoundingClientRect();
+    return {step: q.name(step), name, size: Math.round(r.width) + 'x' + Math.round(r.height), reveal};
+  };
   // What a failed check shows about an element: its box and the styles that decide whether it is seen.
   q.box = (el) => {
     if (!el || !el.getBoundingClientRect) return null;
@@ -954,6 +991,29 @@ TEXT_SHOWN = r"""
 }
 """
 
+# The smallest shown element that holds every word and number of a text in any order and format: "Chicken Kebab
+# x40" is found in "40 × Chicken Kebab". Quantity marks (x40, 40x, ×, *) count as the number alone. Needs two
+# words or more; the element's text may not be much longer than the wanted one. "" when none.
+TEXT_LOOSE = r"""
+(wanted) => {
+  const q = window.__leanqa;
+  const tokens = (t) => (t || '').toLowerCase().replace(/(\d)\s*[x×*](?!\p{L})/gu, '$1 ')
+    .replace(/(^|[^\p{L}])[x×*]\s*(?=\d)/gu, '$1 ').split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const want = [...new Set(tokens(wanted))];
+  if (want.length < 2 || !document.body) return '';
+  const limit = Math.max(80, 3 * wanted.length);
+  let best = '';
+  for (const el of document.body.querySelectorAll('*')) {
+    if (/^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT)$/.test(el.tagName)) continue;
+    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > limit || (best && text.length >= best.length)) continue;
+    const have = new Set(tokens(text));
+    if (want.every((t) => have.has(t)) && q.shown(el)) best = text;
+  }
+  return best;
+}
+"""
+
 # A box of no size whose content is drawn (a chat widget's shadow host, a wrapper of fixed children): a person
 # sees the widget, so a check that waits for the host is satisfied. Playwright's is_visible says no.
 DRAWN_HOST = r"""
@@ -975,6 +1035,8 @@ DRAWN_HOST = r"""
 """
 # Why an element that is in the page is not visible ("" when it is), for a check that waited for it.
 HIDDEN_BY = r"""(el) => { const q = window.__leanqa; return q ? q.hiddenBy(el) : ''; }"""
+# The wizard step a hidden element is on, and what shows it (see q.stepOf); null when not on such a step.
+STEP_OF = r"""(el) => { const q = window.__leanqa; return q && q.stepOf ? q.stepOf(el) : null; }"""
 
 # Whether a shown text is anything more than what the scenario typed, echoed back (a chat bubble with the
 # visitor's own message). "app": a shown place whose text is not one of the typed values; "echo": shown only in

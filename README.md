@@ -420,7 +420,8 @@ HTTP API: [docs/api.md](docs/api.md); `GET /api/runs/{id}/issues` returns a run'
 rule, url, selector, role, evidence), the same as `list_issues(run_id, format='json')`.
 
 **Every run names the build it tested**: `app.version_url` or `app.version_command` in `leanqa.yml`, else the
-project's git commit, else a hash of the start page's assets. It is shown in the first lines of every report, so a
+project's git commit, and the assets fingerprint (a hash of the bundler's manifest, else of the start page's
+assets), so a rebuild on the same commit is another build. It is shown in the first lines of every report, so a
 result can be tied to the code it came from.
 
 ## Permissions and safety

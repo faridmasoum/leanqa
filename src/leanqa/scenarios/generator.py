@@ -296,7 +296,9 @@ async def plan_with_ai(router: AiRouter, project: dict[str, Any], goal: str, *, 
         f"Application:\n{project_brief(project) or 'No details known; start at / and use visible text.'}\n\n"
         f"Scenario format:\n{DSL_REFERENCE}\n"
         "Rules: only user journeys (the crawl and audits already run separately); use targets that exist "
-        "in the application description when possible; 3-10 steps each; end with an assertion.\n"
+        "in the application description when possible; 3-10 steps each; end with an assertion; assert only text "
+        "the application description shows, and for an amount check the number and the name as separate "
+        "expect_text steps (the app may write “40 × Kebab” where you would write “Kebab x40”).\n"
         'Answer with JSON only: {"scenarios": [{"name": "...", "steps": [...]}]}'
     )
     answer = await router.ask_text(

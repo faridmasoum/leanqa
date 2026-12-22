@@ -164,6 +164,7 @@ class RunContext:
     signed_out_scenario: bool = False  # a scenario with signed_in: false runs: nothing signs in for it
     # the box and styles of the element a failed step was about (js q.box), attached to its issue
     failure_element: dict[str, Any] | None = None
+    scenario_source: str = ""  # the running scenario's source ("ai": written by a model, its guesses unverified)
     scenario_moved: bool = False  # the running scenario opened or changed the page itself (see crawl)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     command_answers: dict[str, bool] = field(default_factory=dict)  # command step -> allowed, asked once a run
