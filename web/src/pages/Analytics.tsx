@@ -115,7 +115,7 @@ function TrendChart({ trend }: { trend: TrendPoint[] }) {
         ))}
         <span className="ml-auto flex flex-wrap items-center gap-3">
           Run status:
-          {(["passed", "failed", "interrupted", "cancelled"] as const).map((st) => (
+          {(["passed", "failed", "incomplete", "interrupted", "cancelled"] as const).map((st) => (
             <span key={st} className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full" style={{ background: STATUS_FILL[st] }} aria-hidden="true" />{STATUS_LABEL[st]}</span>
           ))}
         </span>
@@ -147,7 +147,7 @@ export default function AnalyticsPage() {
   const projects = useAsync(() => api.projects(), []);
   const data = useAsync(() => api.analytics(project || undefined), [project]);
   useLiveEvents((e) => {
-    if (e.type === "run.status" && ["passed", "failed", "interrupted", "cancelled"].includes(e.status)) void data.reload();
+    if (e.type === "run.status" && ["passed", "failed", "incomplete", "interrupted", "cancelled"].includes(e.status)) void data.reload();
   });
   const a = data.data;
 

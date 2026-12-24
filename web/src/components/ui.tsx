@@ -120,18 +120,6 @@ export function Toggle({
   );
 }
 
-export function Field({
-  label, help, children, htmlFor,
-}: { label: string; help?: ReactNode; children: ReactNode; htmlFor?: string }) {
-  return (
-    <div>
-      <label className="label" htmlFor={htmlFor}>{label}</label>
-      {children}
-      {help && <p className="help">{help}</p>}
-    </div>
-  );
-}
-
 export function CopyButton({ text, label = "Copy", className }: { text: string; label?: string; className?: string }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {

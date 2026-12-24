@@ -68,6 +68,7 @@ export default function RunsPage() {
             <option value="active">In progress</option>
             <option value="passed">Passed</option>
             <option value="failed">Failed</option>
+            <option value="incomplete">Incomplete</option>
             <option value="interrupted">Interrupted</option>
             <option value="cancelled">Cancelled</option>
           </select>

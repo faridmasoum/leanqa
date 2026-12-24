@@ -3,18 +3,19 @@
 export type Severity = "critical" | "high" | "medium" | "low" | "info";
 export type IssueKind =
   | "console" | "network" | "a11y" | "layout" | "image" | "link" | "form" | "security" | "seo" | "perf"
-  | "i18n" | "visual" | "assertion" | "locator" | "coverage" | "overlay" | "interaction" | "load";
+  | "i18n" | "visual" | "assertion" | "locator" | "coverage" | "overlay" | "interaction" | "api" | "load"
+  | "environment" | "state";
 export type IssueStatus = "open" | "ignored" | "fixed";
 export type RunStatus =
   | "queued" | "starting" | "running" | "waiting_permission" | "waiting_agent" | "waiting_signin" | "paused"
-  | "passed" | "failed" | "cancelled" | "interrupted";
+  | "passed" | "failed" | "incomplete" | "cancelled" | "interrupted";
 export type StepStatus = "running" | "passed" | "healed" | "failed" | "skipped" | "not_reached";
 export type ScenarioSource = "project-test" | "smart" | "ai" | "agent" | "manual";
 
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low", "info"];
 export const ISSUE_KINDS: IssueKind[] = [
   "console", "network", "a11y", "layout", "image", "link", "form", "security", "seo", "perf", "i18n", "visual",
-  "assertion", "locator", "coverage", "overlay", "interaction",
+  "assertion", "locator", "coverage", "overlay", "interaction", "api", "load", "environment", "state",
 ];
 export const ACTIVE_STATUSES: RunStatus[] = [
   "queued", "starting", "running", "waiting_permission", "waiting_agent", "waiting_signin", "paused",
@@ -263,7 +264,7 @@ export interface Question {
   project_id: string;
   purpose: string;
   question: string;
-  status: "pending" | "answered" | "expired";
+  status: "pending" | "answered" | "declined" | "expired";
   answer: string;
   created_at: number;
 }
@@ -496,6 +497,7 @@ export type LiveEvent = EventBase & (
   | { type: "permission.request"; project_id: string; permission: Permission }
   | { type: "permission.answered"; permission_id: string; allowed: boolean }
   | { type: "question"; project_id: string; question: Question }
+  | { type: "question.answered"; question_id: string; status: "answered" | "declined" | "expired" }
   | { type: "signin.request"; project_id: string; request: SignInRequest }
   | { type: "notice"; notice: Notice }
   | { type: "signin.answered"; request_id: string }

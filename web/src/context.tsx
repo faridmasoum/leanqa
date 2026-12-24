@@ -51,6 +51,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setPermissions((list) => list.filter((p) => p.id !== event.permission_id));
     } else if (event.type === "question") {
       setQuestions((list) => (list.some((q) => q.id === event.question.id) ? list : [event.question, ...list]));
+    } else if (event.type === "question.answered") {
+      setQuestions((list) => list.filter((q) => q.id !== event.question_id));
     } else if (event.type === "signin.request") {
       setSignins((list) => (list.some((r) => r.id === event.request.id) ? list : [event.request, ...list]));
     } else if (event.type === "signin.answered") {
