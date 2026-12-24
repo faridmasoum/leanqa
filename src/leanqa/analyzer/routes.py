@@ -263,10 +263,12 @@ def _file_routes(root: Path, files: list[Path], frameworks: set[str] | None = No
     return out
 
 
-def find_routes(root: Path, files: list[Path], frameworks: list[str] | None = None) -> list[Route]:
-    """``frameworks`` (from detection) limits file-based routing to the frameworks that use it."""
+def find_routes(root: Path, files: list[Path], frameworks: list[str] | None = None,
+                notes: dict[str, Any] | None = None) -> list[Route]:
+    """``frameworks`` (from detection) limits file-based routing to the frameworks that use it. ``notes`` gets
+    what the reading could not settle (``unread_rest_routes``: register_rest_route calls with a computed part)."""
     if frameworks is not None and any(f.startswith("WordPress ") for f in frameworks):
-        return _wordpress_routes(root, files)
+        return _wordpress_routes(root, files, notes)
     routes: dict[tuple[str, str], Route] = {}
     catch_alls: set[str] = set()
 
@@ -384,13 +386,15 @@ def find_routes(root: Path, files: list[Path], frameworks: list[str] | None = No
     return ordered[:400]
 
 
-def _wordpress_routes(root: Path, files: list[Path]) -> list[Route]:
+def _wordpress_routes(root: Path, files: list[Path], notes: dict[str, Any] | None = None) -> list[Route]:
     """A WordPress plugin or theme: its pages are the admin screens it registers; its scripts' client-side
     paths (``apiFetch({path: '/my-plugin/v1/...'})``, a React router inside one admin screen) are not pages."""
     from . import wordpress
 
     info = wordpress.detect(root, files) or {"kind": "site"}
     found, shortcodes = wordpress.routes(root, files, info)
+    if notes is not None and info.get("unread_rest_routes"):
+        notes["unread_rest_routes"] = info["unread_rest_routes"]
     if shortcodes:
         found.append({"path": "/", "method": "SHORTCODES", "file": "", "framework": "WordPress",
                       "shortcodes": shortcodes[:40]})

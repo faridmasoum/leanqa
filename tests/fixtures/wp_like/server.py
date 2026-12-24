@@ -111,6 +111,11 @@ SCRIPTS = {
     # Another plugin on the same site that throws: not what is under test.
     "/wp-content/plugins/other-pixel/pixel.js":
         "console.error('pixel: consent missing'); (function(){ null.track(); })();",
+    # /shop/ (round 11): a store plugin's pixel logs and throws; the plugin under test throws too.
+    "/wp-content/plugins/reddit-for-woocommerce/pixel.js":
+        "console.error('Function rdt not implemented'); (function(){ null.rdt(); })();",
+    "/wp-content/plugins/chatomatic/build/shop.js":
+        "setTimeout(function(){ (function cart(){ const items = undefined; return items.length; })(); }, 50);",
 }
 
 
@@ -221,6 +226,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._session():
                 return self.send(302, "", {"Location": f"/wp-login.php?redirect_to={self.path}&reauth=1"})
             return self._admin(path, query)
+        if path == "/shop/":
+            return self.send(200, PUBLIC.format(title="Shop").replace(
+                "</body>", '<script src="/wp-content/plugins/reddit-for-woocommerce/pixel.js"></script>'
+                '<script src="/wp-content/plugins/chatomatic/build/shop.js"></script></body>'))
         if path in ("/", "/about/", "/about"):
             return self.send(200, PUBLIC.format(title="About" if "about" in path else "Home"))
         if path == "/favicon.ico":

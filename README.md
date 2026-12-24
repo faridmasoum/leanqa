@@ -135,7 +135,7 @@ All local, no AI. Details, severities and false-positive notes: [docs/checks.md]
 
 | Area | Checks |
 |---|---|
-| Errors | Console errors, uncaught exceptions, crashed tabs, failed requests (4xx / 5xx), requests that never complete |
+| Errors | Console errors, uncaught exceptions, crashed tabs, failed requests (4xx / 5xx), requests that never complete; `expect_no_failures` checks named addresses inside a scenario |
 | Accessibility | axe-core rules (bundled), keyboard-only navigation, focus traps, missing focus indicators |
 | Layout | Sideways scrolling on desktop, tablet and phone; tap targets smaller than 24×24 px on phones |
 | Images | Broken, stretched, distorted, oversized and blurry images (local sharpness measure) |
@@ -144,9 +144,9 @@ All local, no AI. Details, severities and false-positive notes: [docs/checks.md]
 | Text | Mojibake (wrong encoding), right-to-left text laid out left-to-right, unrendered `{{ placeholders }}`, `undefined` / `NaN` |
 | Forms | Values in the app's language that fit each field's rules (also those read from your validation code), then one value per rule that breaks it; empty, hostile (script injection) and double submissions; destructive forms are skipped |
 | Steps that wait | A disabled main button (read to the end, tick every item, add an entry, answer) is enabled the way a person would, then pressed, so the pages behind it are tested |
-| Behaviour | Unknown-address (404) handling, first render on a slow network, back / forward / reload, links that do nothing when clicked, app routes that fail when reloaded or shared |
+| Behaviour | State a reload loses (`reload_keeps`, opt-in per scenario), unknown-address (404) handling, first render on a slow network, back / forward / reload, links that do nothing when clicked, app routes that fail when reloaded or shared; opt-in `flicker`: headings and status lines that go blank while a click loads the next screen |
 | API | The app's own API calls, seen from the pages: leaked stack traces, SQL errors and server paths, secrets in JSON answers (password hashes, keys, card numbers), invalid JSON, errors reported with HTTP 200, slow calls, the account's data served without sign-in; with your consent, a broken JSON body to each write endpoint (a crash instead of 400 is reported). Documented endpoints (OpenAPI / Swagger) that no page called are listed as untested |
-| Performance | Largest contentful paint, layout shift, time to first byte, page weight |
+| Performance | Largest contentful paint, layout shift, time to first byte, page weight (timings from a local development server such as `php -S` are reported as information only) |
 | Dialogs | Install prompts, cookie banners, newsletters, tours and error dialogs are named, reported once and closed so the page under them is tested; unknown ones go to a text model or are flagged |
 | Visual regression | Screenshots compared with accepted baselines, with a diff image |
 | Load and stress | Many simulated visitors at once: `smoke`, `load`, `stress` (step up until a threshold breaks: the breaking point), `spike` (and the recovery time), `soak` (slowing down over time) and `burst` (the same request at the same instant: races and double submissions). Percentiles per second, the rate at which HTTP 429 starts and which proxy sent it, optionally what a real browser page feels under that load |
@@ -170,7 +170,13 @@ wheel) and `click_links` (open pages through their link).
 Every report says what was **not** checked as clearly as what was. For each page: how it was opened
 (click or address), which checks ran, and which did not and why (a page limit, a denied permission, a
 client-side route with no load timings to measure). A report ends with `SCOPE COMPLETE` or
-`SCOPE INCOMPLETE`, and `get_coverage(run_id)` lists every gap. Silence never means “fine”.
+`SCOPE INCOMPLETE`, and `get_coverage(run_id)` lists every gap. Silence never means “fine”: a role whose
+sign-in was blocked (a captcha) is reported as **NOT TESTED** with its skipped scenarios, and a check asked
+for by name that ran on no page is named with its reason. An unknown check name is left out with the closest
+known one, and the rest run. Findings in the
+header, navigation or footer every page shares are reported once for the site, a finding seen after a click
+names that click, and when some elements of an issue were fixed since the last run the report says how many
+remain.
 
 ## How AI is used (and how little)
 
@@ -204,17 +210,26 @@ What is sent to a model, and what never is (your source code is never sent): [do
 
 LeanQA is an MCP server on the same port as the panel: `http://localhost:7878/mcp` (streamable HTTP),
 or `leanqa mcp` over stdio. Cursor, Windsurf, VS Code (Copilot agent mode), Codex CLI, Gemini CLI and
-any MCP-capable agent can use it. For example, Cursor's `.cursor/mcp.json`:
+any MCP-capable agent can use it. Register it in one line, in the folder your agent sessions start in:
 
-```json
-{"mcpServers": {"leanqa": {"url": "http://localhost:7878/mcp"}}}
+```sh
+leanqa install-mcp --list              # the supported clients: id and name
+leanqa install-mcp                     # the first client listed (.mcp.json); --scope user for every folder
+leanqa install-mcp --client ID         # another client, ID from the list; --stdio to have the agent start it
 ```
+
+If the agent does not list LeanQA's tools, `leanqa doctor` says why (server not running, another program on
+the port, no config entry for that folder, a wrong port, a command-line agent approval still pending or declined).
 
 The agent's workflow:
 
 1. `connect(project_path, url, capabilities)` once, then `test_website(url, goal)`, with its own
-   `scenarios` for a specific journey. A project is bound by its folder: another checkout once served
-   at the same URL gets a project of its own, so each run reports the commit of the folder you named;
+   `scenarios` for a specific journey. A goal that describes a journey is planned as one (with no text
+   model, the agent gets a scenario stub written from it); addresses it names (`/public/v1`) are checked
+   with `expect_no_failures`; a goal that names nothing known audits only the start page. A goal about
+   public pages asks for no account and no form permission. A project is bound by its folder: another
+   checkout once served at the same URL gets a project of its own, so each run reports the commit of the
+   folder you named;
 2. every report ends with `STATE`, `PROGRESS` (percent and time left) and `NEXT`; `wait_run` holds until
    the run finishes or needs the agent, so waiting costs no tokens (`leanqa wait RUN_ID` from a shell);
 3. LeanQA hands the agent only what it cannot do itself (a test account, a code in the database), as a
@@ -233,6 +248,7 @@ p50/p95/p99, failures, 429s, stage); `adjust_load(run_id, users=, rps=, extend_s
 while it runs; `pause_run`, `resume_run` and `cancel_run` work as for any run. Load goes only to this machine
 and private networks unless the host is in `load.allow_hosts` or the user confirmed it, only `GET`/`HEAD`
 without consent, and never to a sign-out or token-carrying link. `get_load_test_format` explains each kind.
+A load test can also be started from the project page in the panel (the "Load test" button).
 
 **Passwords stay out of files.** A role's password comes from `signin.env_file` (a git-ignored
 `NAME=value` file read when a run starts), from the `secrets` argument of `run_project` / `test_website`
@@ -253,7 +269,8 @@ pages a role may not open are a note, not an issue.
 
 **Only the project's own issues count.** `scope.scripts` (the project's scripts) and `scope.selectors` (what it
 draws) decide what is the project's: every issue carries `origin` (`own`, `third_party` or `site`) in every
-export, and only `own` issues decide pass/fail. Other plugins, the theme and trackers are grouped apart.
+export, and only `own` issues decide pass/fail. Other plugins, the theme and trackers are listed after
+the project's own, each marked `counted: false` with the reason, so a tracker's `high` is not read as the project's.
 
 **Testing one part, exactly.** When a user asks to test only a page, a feature or a component, the agent
 passes `paths`, `checks`, `selector` and `follow_links`:
@@ -318,7 +335,18 @@ companion extension, and export all of them as a plain pytest + Playwright file
 (`GET /api/projects/{id}/export.py`), so there is no lock-in. Beyond clicks, a scenario can expect a status
 (`goto: {path: /settings, expect_status: 403}`), send HTTP requests with the role's session and save values from
 the answer (`request`), fill fields inside iframes (`frame:`), and pay with Stripe test cards on test-mode pages
-(`stripe_test_pay`). Full format: [docs/scenarios.md](docs/scenarios.md).
+(`stripe_test_pay`). Widgets drawn in an open shadow root (a chat widget, a web component) are reached by every
+target and text check, and an SPA route that moves after loading is waited for (`wait_until: {settled: true}`).
+A journey whose last click or fill is not followed by a check is reported as **incomplete**, not passed.
+A check that something is gone can require it to stay so (`stable_ms`), for screens that blank while they load;
+when such a check passes while the page is still loading, the report says so. `get_run_summary` lists every
+screenshot of the run with its file path.
+Each run starts with clean browser storage, and `fresh: true` gives one scenario a new tab with nothing stored
+(a chat that remembers the last conversation). A text check whose only match is the message the scenario typed
+is reported as weak evidence. A gateway or tunnel error on `goto` is tried once more and, if it stays, is
+reported as an **environment** problem, not an app defect. Scenarios given to `test_website` run once unless
+`save_scenarios: true` keeps them in the project.
+Full format: [docs/scenarios.md](docs/scenarios.md).
 
 ## Works with your stack
 
@@ -348,17 +376,23 @@ leanqa analyze path/to/project
 | `leanqa run ... [--secret NAME=value] [--env-file .leanqa.env]` | Sign-in values for this run only, never stored. |
 | `leanqa load <folder-or-url> [--kind smoke\|load\|stress\|spike\|soak\|burst] [--users N] [--duration S] [--path /p] [--p95 MS] [--errors 0.01] [--profile NAME] [--yes]` | Run a load or stress test. Exit 1 when a threshold broke, 2 when it could not run. |
 | `leanqa analyze <folder> [--json]` | Describe a project: stack, start command, routes, tests. |
-| `leanqa doctor` | Check the installation. |
+| `leanqa projects list` / `leanqa projects rm <id>` | List the projects LeanQA knows, or delete one (with its runs and scenarios) that was left on a wrong address. |
+| `leanqa doctor [--project PATH]` | Check the installation (also: where the command is, active runs, addresses with two projects) and why an agent does or does not see the MCP server. |
+| `leanqa install-mcp [--list] [--client ID] [--scope project\|user] [--stdio] [--print]` | Register LeanQA's MCP server with a coding agent. |
+| `leanqa restore RUN` | Put a shared site back as it was before a run (`shared.restore` in `leanqa.yml`). |
+| `leanqa resume RUN` | Run on an interrupted run on the running server (a server stop's runs resume by themselves). |
 | `leanqa install-browser` | Download the Chromium LeanQA drives. |
 | `leanqa mcp` | Serve MCP over stdio. |
 | `leanqa version` | Print the version. |
 
 The `leanqa` command is on your `PATH` after the install script (`uv tool install`; `pipx install leanqa`
-works too). If a new terminal does not find it, run `uv tool update-shell`. `connect` prints the exact
-command line for the agent's shell.
+works too). If a new terminal does not find it, run `uv tool update-shell`. Installed only in a project's
+virtual environment, it runs as `.venv/bin/python -m leanqa`. `connect` prints the exact command line for the
+agent's shell.
 
 Reports: self-contained HTML (screenshots embedded), JUnit XML, JSON. A run fails when a scenario fails
-or a critical or high issue is found.
+or a critical or high issue is found. It is `incomplete` when nothing failed but a scenario ends on an action
+nothing checked.
 
 ## Configuration
 
@@ -388,7 +422,8 @@ HTTP API: [docs/api.md](docs/api.md); `GET /api/runs/{id}/issues` returns a run'
 rule, url, selector, role, evidence), the same as `list_issues(run_id, format='json')`.
 
 **Every run names the build it tested**: `app.version_url` or `app.version_command` in `leanqa.yml`, else the
-project's git commit, else a hash of the start page's assets. It is shown in the first lines of every report, so a
+project's git commit, and the assets fingerprint (a hash of the bundler's manifest, else of the start page's
+assets), so a rebuild on the same commit is another build. It is shown in the first lines of every report, so a
 result can be tied to the code it came from.
 
 ## Permissions and safety

@@ -90,6 +90,7 @@ export const STATUS_LABEL: Record<RunStatus, string> = {
   paused: "Paused",
   passed: "Passed",
   failed: "Failed",
+  incomplete: "Incomplete",
   cancelled: "Cancelled",
   interrupted: "Interrupted",
 };
@@ -104,6 +105,7 @@ export const STATUS_PILL: Record<RunStatus, string> = {
   paused: "bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300",
   passed: "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300",
   failed: "bg-red-100 text-red-800 dark:bg-red-500/15 dark:text-red-300",
+  incomplete: "bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300",
   cancelled: "bg-gray-100 text-gray-600 dark:bg-gray-500/15 dark:text-gray-400",
   interrupted: "bg-orange-100 text-orange-900 dark:bg-orange-500/15 dark:text-orange-300",
 };
@@ -118,6 +120,7 @@ export const STATUS_FILL: Record<RunStatus, string> = {
   paused: "#f59e0b",
   passed: "#10b981",
   failed: "#ef4444",
+  incomplete: "#f59e0b",
   cancelled: "#9ca3af",
   interrupted: "#f97316",
 };
@@ -149,6 +152,10 @@ export const KIND_LABEL: Record<string, string> = {
   coverage: "Not tested",
   overlay: "Dialog",
   interaction: "Interaction",
+  api: "API access",
+  load: "Load test",
+  environment: "Environment",
+  state: "Lost state",
 };
 
 export function hostPath(url: string): string {

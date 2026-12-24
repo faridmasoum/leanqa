@@ -27,7 +27,8 @@ def render_report(core: LeanQA, run_id: str, fmt: str) -> tuple[bytes, str]:
     if fmt == "json":
         everything = run["issues"]
         run = {**run, "issues": [i for i in everything if i["origin"] == "own"],
-               "other_issues": [i for i in everything if i["origin"] != "own"]}
+               "other_issues": [i for i in everything if i["origin"] != "own"],
+               "screenshots": core.run_screenshots(run_id, run)}
         return json.dumps(run, ensure_ascii=False, indent=2).encode(), "application/json"
     if fmt in ("xml", "junit", "junit.xml"):
         return junit(run).encode(), "application/xml"
@@ -37,7 +38,10 @@ def render_report(core: LeanQA, run_id: str, fmt: str) -> tuple[bytes, str]:
 
 
 def junit(run: dict[str, Any]) -> str:
-    """One <testcase> per scenario, plus one per blocking issue so CI surfaces them."""
+    """One <testcase> per scenario, plus one per blocking issue so CI surfaces them. A scenario that failed because
+    the harness was wrong (scenario, LeanQA, environment) is skipped with the reason, not a failure."""
+    from ..engine.runner import HARNESS_CAUSES, result_cause
+
     results, issues = run["results"], [i for i in run["issues"] if i.get("origin", "own") == "own"]
     blocking = [i for i in issues if i["severity"] in ("critical", "high") and i["kind"] != "assertion"]
     failures = sum(r["status"] == "failed" for r in results) + len(blocking)
@@ -57,7 +61,10 @@ def junit(run: dict[str, Any]) -> str:
         out.append(f"  <properties>{''.join(props)}</properties>")
     for result in results:
         out.append(f'  <testcase classname="scenario" name={quoteattr(result["name"])} time="{result["duration_ms"] / 1000:.2f}">')
-        if result["status"] == "failed":
+        if result["status"] == "failed" and result_cause(result) in HARNESS_CAUSES:
+            # the harness was wrong (scenario, LeanQA, environment): not a failure of the app under test
+            out.append(f"    <skipped message={quoteattr('harness problem (' + result_cause(result) + '): ' + result['error'][:160])}/>")
+        elif result["status"] == "failed":
             out.append(f"    <failure message={quoteattr(result['error'][:200])}>{escape(result['error'])}</failure>")
         elif result["status"] == "cancelled":
             out.append("    <skipped/>")
@@ -119,7 +126,26 @@ def _facts_block(summary: dict[str, Any]) -> str:
         parts.append(f"<details><summary>Writes this run made: {writes['total']} requests that may have changed the "
                      "app's data</summary><table><tr><th>Method</th><th>Path</th><th>Status</th><th>Role</th>"
                      f"<th>Scenario</th><th>Sent by</th></tr>{rows}</table>{more}</details>")
+    site = summary.get("site_state") or {}
+    change = site.get("change") or {}
+    if change.get("options") or change.get("rows"):
+        rows = "".join(f"<tr><td>option</td><td>{e(name)}</td><td>changed</td></tr>" for name in change["options"])
+        rows += "".join(f"<tr><td>table</td><td>{e(table)}</td><td>{item.get('added', 0):+d} rows</td></tr>"
+                        for table, item in change["rows"].items())
+        parts.append(f"<details open><summary>Site state this run changed: {e(site.get('summary', ''))}</summary>"
+                     f"<table><tr><th>Kind</th><th>Name</th><th>Change</th></tr>{rows}</table></details>")
     return "\n".join(parts)
+
+
+def _shots_block(shots: list[dict[str, str]]) -> str:
+    """The screenshots the steps took (screenshot steps and failures), each with its file path."""
+    e = html.escape
+    steps = [s for s in shots if s["source"] in ("step", "failure")]
+    if not steps:
+        return ""
+    rows = "".join(f"<tr><td>{e(s['name'])}{' (failure)' if s['source'] == 'failure' else ''}</td>"
+                   f"<td><code>{e(s['path'])}</code></td></tr>" for s in steps)
+    return f"\n<h2>Screenshots</h2><table><tr><th>Step</th><th>File</th></tr>{rows}</table>"
 
 
 def html_report(core: LeanQA, run: dict[str, Any]) -> str:
@@ -167,7 +193,7 @@ def html_report(core: LeanQA, run: dict[str, Any]) -> str:
     info = "".join(note(n, "info") for n in notices if n.get("level") == "info")
     notes_block = (f"<h2>Needs your attention</h2>{attention}" if attention else "") + \
         (f"<h2>Notes</h2>{info}" if info else "")
-    facts_block = _facts_block(summary)
+    facts_block = _facts_block(summary) + _shots_block(core.run_screenshots(run["id"], run))
     verdict = coverage_verdict(summary, "get_coverage")
     scope = summary.get("scope")
     coverage_block = "".join([
@@ -177,7 +203,7 @@ def html_report(core: LeanQA, run: dict[str, Any]) -> str:
     build_text = f" · build {e(build['label'])}" + (" (same as the previous run)" if build.get("same_as_previous")
                                                     else "") if build.get("label") else ""
     status = run["status"]
-    color = {"passed": "#16a34a", "failed": "#dc2626"}.get(status, "#6b7280")
+    color = {"passed": "#16a34a", "failed": "#dc2626", "incomplete": "#d97706"}.get(status, "#6b7280")
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>LeanQA report: {e(project.get('name', ''))}</title>
 <style>

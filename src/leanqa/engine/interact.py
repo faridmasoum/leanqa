@@ -86,6 +86,10 @@ def key_of(control: dict[str, Any], base: str) -> str:
     return f"{url_pattern(base)}|{control['sig']}|{control['group']}"
 
 
+CHAT_CONTROL = re.compile(r"\bchat\b|live ?chat|message us|send (a )?message|\bsupport\b|talk to us|help desk|"
+                          r"\bmessenger\b|whats ?app|contact us", re.I)
+
+
 def choose(controls: list[dict[str, Any]], ctx: RunContext, base: str,
            allow_destructive: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """What to click on this page, most promising first, and what was left alone because it looks destructive."""
@@ -101,6 +105,16 @@ def choose(controls: list[dict[str, Any]], ctx: RunContext, base: str,
             continue
         if control.get("danger") and not allow_destructive:
             risky.append(control)
+            keys.add(key)
+            continue
+        if _sends_nothing(ctx) and (control["sig"] in ctx.writing_controls
+                                           or CHAT_CONTROL.search(control.get("label") or "")):
+            # Forms are not to be filled (declined, or a read-only goal): a chat launcher or a control that already
+            # sent data is left alone, so the run writes nothing (round 14: a declined run still opened a chat).
+            ctx.log(f"left alone {describe(control)}: it "
+                    + ("sent data when clicked" if control["sig"] in ctx.writing_controls else "opens a chat or a "
+                       "message box") + ", and forms are not to be filled in this run")
+            _count(ctx, "left alone (it would send data)")
             keys.add(key)
             continue
         if _list_item(control):
@@ -248,6 +262,7 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
     net = NetWatch.of(page)
     net_mark = net.mark()
     url_before = page.url
+    writes_before = _data_writes(ctx)
     note = ""
     try:
         await page.evaluate(js.WATCH_START, None if control.get("frame") else f'[data-leanqa-act="{control["id"]}"]')
@@ -282,6 +297,9 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
     except Exception:
         watch = {"changes": 0}
     seen = monitor.since(mark)
+    if _sends_nothing(ctx) and _data_writes(ctx) > writes_before:
+        ctx.writing_controls.add(control["sig"])
+        ctx.log(f"{label} sent data when clicked; it is not clicked again in this run (forms are not to be filled)")
 
     if not ctx.same_origin(page.url):
         result = "left"
@@ -606,12 +624,19 @@ async def _dialog_a11y(page: Page, ctx: RunContext, overlay: dict[str, Any], inf
         return
     site = urlsplit(base).netloc
     quote = overlays._quote(overlay, 80)
+    layout = await _navigation_drawer(page, overlay.get("selector") or "")
     if not info.get("role"):
+        if layout:
+            ctx.log(f"the overlay «{quote[:40]}» is the site's navigation drawer: reported as shared layout")
         await ctx.add_issue(
-            "a11y", "low", "A dialog is not marked as a dialog",
-            f"«{quote}» on {_path(base)} covers the page but has no role=dialog or aria-modal, so screen readers "
-            "do not announce it and let users wander behind it.",
-            page=page, highlight=overlay.get("selector") or None, fingerprint=f"a11y|dialog-role|{site}|{fp}",
+            "a11y", "low", "A dialog is not marked as a dialog" + (" (shared navigation drawer)" if layout else ""),
+            (f"The site's navigation opened as a drawer over {_path(base)} (a layout every page shares, not this "
+             "page's content)" if layout else f"«{quote}» on {_path(base)}")
+            + " covers the page but has no role=dialog or aria-modal, so screen readers do not announce it and let "
+            "users wander behind it.",
+            page=page, highlight=overlay.get("selector") or None,
+            details={"layout": "navigation"} if layout else None,
+            fingerprint=f"a11y|dialog-role|{site}|" + ("layout|navigation" if layout else fp),
         )
     elif not info.get("name"):
         await ctx.add_issue(
@@ -676,6 +701,8 @@ async def _complete_box(page: Page, ctx: RunContext, monitor: PageMonitor, root:
         if overlay.get("inputs") and not await forms.forms_allowed(ctx):
             # Filling the box's fields can submit them (Enter in a field): not without consent.
             ctx.log(f"«{gate['label']}» waits for fields in {where}; left alone, because submitting data was not allowed")
+            ctx.cover(base, "forms", "skipped", f"a form in the dialog opened by {describe(opener_control)} was left "
+                      "alone: submitting test data was not allowed")
             return False, False
         outcome = await unlock.satisfy(page, ctx, gate, root)
         if not outcome.ok:
@@ -901,6 +928,28 @@ async def _dismiss(dialog: Dialog) -> None:
         pass
 
 
+async def _navigation_drawer(page: Page, selector: str) -> bool:
+    """Is the overlay the site's navigation (a sidebar opened as a drawer): a nav, or mostly links inside one?"""
+    if not selector:
+        return False
+    try:
+        return bool(await page.evaluate("""(sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return false;
+          if (el.matches('nav, [role=navigation]') || el.closest('nav, [role=navigation]')) return true;
+          const nav = el.querySelector('nav, [role=navigation]');
+          const all = (el.innerText || '').trim().length;
+          if (nav && (nav.innerText || '').length >= all * 0.6) return true;
+          // a list of the site's links, or a box named as a sidebar, drawer or menu
+          const links = [...el.querySelectorAll('a[href]')];
+          const linked = links.reduce((n, a) => n + (a.innerText || '').trim().length, 0);
+          const named = /sidebar|drawer|side-?nav|off-?canvas|main-?menu/i.test((el.className || '') + ' ' + el.id);
+          return links.length >= 4 && (linked >= all * 0.6 || named) && !el.querySelector('input, textarea, select');
+        }""", selector))
+    except Exception:
+        return False
+
+
 def within(ctx: RunContext, url: str) -> bool:
     """Inside the area a crawl step was told to stay under (``stay_under``)? Always, when it was not told."""
     prefix = ctx.stay_under
@@ -923,6 +972,18 @@ def _run_budget(ctx: RunContext) -> int:
         return int(ctx.project_settings.get("max_clicks") or RUN_BUDGET)
     except (TypeError, ValueError):
         return RUN_BUDGET
+
+
+def _sends_nothing(ctx: RunContext) -> bool:
+    """Forms are not to be filled in this run: the permission was declined, or the goal is read-only."""
+    from .checks import forms
+
+    return ctx.forms_allowed is False or (ctx.forms_allowed is None and forms.read_only_goal(ctx))
+
+
+def _data_writes(ctx: RunContext) -> int:
+    """Requests so far that may have changed the app's data (signing in and analytics beacons left out)."""
+    return sum(1 for w in ctx.writes if not w.get("signin") and not w.get("beacon"))
 
 
 def _count(ctx: RunContext, what: str, n: int = 1) -> None:

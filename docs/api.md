@@ -25,8 +25,8 @@ state-changing requests from other websites, because it is able to start process
 `source` is `project-test | smart | ai | agent | manual`.
 
 **Run** `{id, project_id, status, options, summary, error, created_at, started_at, finished_at}`
-- `status`: `queued | starting | running | waiting_permission | waiting_agent | paused | passed | failed | interrupted | cancelled`.
-  A run ends with one of `passed | failed | interrupted | cancelled`. `interrupted` (with `reason`) means it stopped
+- `status`: `queued | starting | running | waiting_permission | waiting_agent | waiting_signin | paused | passed | failed | incomplete | interrupted | cancelled`.
+  A run ends with one of `passed | failed | incomplete | interrupted | cancelled`. A run whose only failures are harness problems is `incomplete` (`summary.harness_only`). `interrupted` (with `reason`) means it stopped
   from the inside: the server stopped, or the browser could not start; finished results are kept, and
   `POST /api/runs/{id}/resume` runs only the unfinished scenarios. Rows written as `error` by older versions are
   read as `interrupted`.
@@ -66,7 +66,7 @@ that found it.
 **RunIssue** (`GET /api/runs/{id}/issues`, also `list_issues(run_id, format='json')`): `{id, row_id, severity,
 rule, kind, title, url, selector, selectors, role, roles, origin, status, scenario, evidence}`. `id` is `#ref`
 (stable across runs; `get_issue` takes it), `row_id` the database row; `selector` is the first affected element
-(`selectors` all of them); `role` the first role that found it (`""` signed out); `evidence` holds `description`,
+(`selectors` all of them); an issue whose `origin` is not `own` has `counted: false` and `not_counted_because` (it keeps its severity but never decides the run's result); `role` the first role that found it (`""` signed out); `evidence` holds `description`,
 `screenshot` (an `/artifacts/...` URL) and the detail keys that prove the finding (`html`, `resource`, `status`,
 `payload`, `covered_by`...). Sorted worst first.
 
@@ -82,10 +82,10 @@ rule, kind, title, url, selector, selectors, role, roles, origin, status, scenar
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| GET | `/api/health` | | `{ok, version}` |
+| GET | `/api/health` | | `{ok, version, active_runs}` (`active_runs`: how many runs a restart would interrupt) |
 | GET | `/api/meta` | | `{version, panel_url, mcp_url, actions, audits, viewports, dsl_reference, agent_guide, text_ai, vision_ai, in_docker}` |
 | GET | `/api/settings` | | all settings (keys masked) |
-| PUT | `/api/settings` | any of `ai_mode, ai_budget_usd, headless, extension, max_parallel, agent_help, step_timeout_ms, trace, record_video` | settings |
+| PUT | `/api/settings` | any of `ai_mode, ai_budget_usd, headless, extension, max_parallel, agent_help, step_timeout_ms, trace, record_video, show_bar, real_input, click_links, nav_timeout_ms, agent_max_questions, lock_input` | settings |
 | GET | `/api/models` | | Model[] cheapest first |
 | POST | `/api/models` | `{name, kind, base_url, api_key, model, price_in, price_out, enabled}` | Model |
 | PATCH | `/api/models/{id}` | partial model (empty `api_key` keeps the stored key) | Model[] |
@@ -106,6 +106,8 @@ rule, kind, title, url, selector, selectors, role, roles, origin, status, scenar
 | PATCH | `/api/scenarios/{id}` | `{yaml?, enabled?}` | Scenario |
 | DELETE | `/api/scenarios/{id}` | | `{ok}` |
 | POST | `/api/projects/{id}/runs` | `{scenario_ids?, ai_mode?, headless?, auto_approve?}` | Run |
+| POST | `/api/projects/{id}/load` | `{kind?, users?, duration_s?, paths?, user_confirmed?}`: `kind` is `smoke` (default) `\| load \| stress \| spike \| soak \| burst`; `users` and `duration_s` empty: the kind's defaults; `paths`: pages to request (GET), empty: the app's public pages; `user_confirmed`: the person agreed to load a host that is not this machine or a private network, or to writes. An unknown field or kind is refused with 422 | Run (`options.kind` is `load`; watch it with `GET /api/runs/{id}/load`). What the load rules refuse (a host that is not local without `user_confirmed`, a bad setting, a target that is not allowed) answers 400 with the reason in `detail`; an unknown project 404 |
+| GET | `/api/load/defaults` | | `{kinds: [{kind, help, users, duration_s}], max_users, max_duration_s}`: each kind with one line on what it does and its default visitors and duration (`duration_s` 0 for `burst`), and the server's hard limits (`LEANQA_LOAD_MAX_USERS`, `LEANQA_LOAD_MAX_DURATION_S`) |
 | GET | `/api/runs?project_id=&limit=` | | Run[] newest first |
 | GET | `/api/runs/{id}` | | Run with results and issues |
 | GET | `/api/runs/{id}/events` | | Event[] (history, for reconnecting) |
@@ -115,10 +117,10 @@ rule, kind, title, url, selector, selectors, role, roles, origin, status, scenar
 | POST | `/api/runs/{id}/hide-bar` | `{by?}` | `{ok}`: the person hid the test bar; turns `show_bar` off and is reported to the agent |
 | DELETE | `/api/runs/{id}` | | `{ok}` |
 | GET | `/api/runs/{id}/report.html` \| `.xml` \| `.json` | | file |
-| GET | `/api/runs/{id}/issues` | `?min_severity=&role=&origin=` | `{run_id, status, count, issues: [RunIssue]}` (404 for an unknown run) |
+| GET | `/api/runs/{id}/issues` | `?min_severity=&role=&origin=` | `{run_id, status, count, by_origin, issues: [RunIssue]}`: the project's own issues first, then the site's, then third parties' (404 for an unknown run) |
 | POST | `/api/runs/{id}/baseline` | `{issue_ids?}` | `{accepted}` (later runs report only new issues) |
 | POST | `/api/runs/{id}/setup` | `{start_app?, submit_forms?, signin?}` | answers the run's `run_setup` permission |
-| GET | `/api/issues?project_id=&run_id=&severity=&kind=&status=` | | Issue[] (without `run_id`: each project's latest finished run) |
+| GET | `/api/issues?project_id=&run_id=&severity=&kind=&status=&origin=&limit=` | | Issue[] (without `run_id`: each project's latest finished run; `origin`: own, third_party or site; `limit` up to 2000, default 500, applied after the origin filter) |
 | PATCH | `/api/issues/{id}` | `{status: open\|ignored\|fixed}` | Issue |
 | POST | `/api/issues/{id}/accept-baseline` | | `{ok}` (visual issues: accept the new look) |
 | GET | `/api/permissions?status=pending` | | Permission[] |
@@ -144,12 +146,21 @@ total_cost_usd, calls, cached}}`. `tier` is `text | vision | agent`.
 
 ## Live events: `WS /ws`
 
-One JSON object per message, for all runs. Every event has `type`, `run_id` and `ts`.
+One JSON object per message, for all runs. Every event has `type`, `run_id` and `ts`. A connection whose `Host`
+or `Origin` is not local is refused before it is accepted (close code 1008).
 
 | type | fields |
 |---|---|
 | `run.status` | `project_id, status, summary?, error?` |
+| `run.progress` | the run's progress snapshot (`percent, phase, scenario, scenario_index`, time left), sent at most once a second while the run moves on |
+| `run.paused` | `project_id, pause`: the run was paused |
+| `run.resumed` | `project_id`: the paused run carries on |
 | `log` | `level (info\|warning\|error), message` |
+| `notice` | `notice`: something LeanQA was unsure of or had to give up on (once per code, with a count) |
+| `user_action` | `action`: an action taken on the run, with its effect (kept in the run summary too) |
+| `load` | `live`: the current numbers of a load test, at most once a second (not stored) |
+| `signin.request` | `project_id, request`: the run waits for a sign-in detail (account, verification code) |
+| `signin.answered` | `request_id`: the run no longer waits for that sign-in request |
 | `scenario.start` | `name, index, total, source, steps: string[]` |
 | `step` | `scenario, index, total, label, status (running\|passed\|healed\|failed\|skipped), duration_ms, error, note, screenshot?` |
 | `scenario.end` | `name, status, index, total, duration_ms, error, trace` |
@@ -165,7 +176,8 @@ One JSON object per message, for all runs. Every event has `type`, `run_id` and 
 ## Live browser view: `WS /ws/runs/{run_id}/screen`
 
 Binary messages, each one a JPEG frame of the page under test (max 1280x900). Frames arrive only when the
-picture changes. The socket closes when the run ends. Works headless and inside Docker.
+picture changes. The socket closes when the run ends. Works headless and inside Docker. A connection whose `Host`
+or `Origin` is not local is refused, as for `/ws`.
 
 ## Messages from the engine to the browser extension
 

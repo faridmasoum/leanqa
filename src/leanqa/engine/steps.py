@@ -48,6 +48,14 @@ class StepError(Exception):
     """The step ran and its check did not hold (the runner turns it into a failed step)."""
 
 
+class RequestNotSent(StepError):
+    """The request never reached the app (DNS, refused connection, TLS, timeout): an environment problem."""
+
+
+class RequestThrottled(StepError):
+    """The app answered 429 where the scenario did not expect it: the limit hid the answer (environment)."""
+
+
 # --- ${name} values ----------------------------------------------------------------------------------------------
 def expand(ctx: RunContext, value: Any) -> Any:
     """``value`` with ``${name}`` filled in: first values the scenario saved (request ``save:``), then secrets.
@@ -77,10 +85,12 @@ def expand(ctx: RunContext, value: Any) -> Any:
 # --- request -------------------------------------------------------------------------------------------------------
 def json_path(data: Any, path: str) -> Any:
     """A small JSONPath: ``$``, ``$.a.b``, ``$.items[0].id``, ``$['a b']``. Raises KeyError when it is not there."""
-    if not path.startswith("$"):
+    part = r"\.([A-Za-z_][\w-]*)|\['([^']+)'\]|\[(\d+)\]"
+    # every part must be one this reads: a part skipped ($.items[-1], $foo) would hand back the wrong value
+    if not path.startswith("$") or not re.fullmatch(f"(?:{part})*", path[1:]):
         raise KeyError(path)
     current = data
-    for name, quoted, index in re.findall(r"\.([A-Za-z_][\w-]*)|\['([^']+)'\]|\[(\d+)\]", path[1:]):
+    for name, quoted, index in re.findall(part, path[1:]):
         key: Any = name or quoted
         if index:
             if not isinstance(current, list) or int(index) >= len(current):
@@ -113,8 +123,9 @@ def json_mismatch(expected: Any, actual: Any, where: str = "$") -> str:
             if not any(not json_mismatch(item, candidate) for candidate in actual):
                 return f"{where} has no item like {_show(item)} (expected item {index})"
         return ""
-    if expected == actual or (not isinstance(expected, bool) and not isinstance(actual, bool)
-                              and str(expected) == str(actual)):
+    if isinstance(expected, bool) != isinstance(actual, bool):
+        return f"{where} is {_show(actual)}, expected {_show(expected)}"  # true is not 1: Python says it is
+    if expected == actual or (not isinstance(expected, bool) and str(expected) == str(actual)):
         return ""
     return f"{where} is {_show(actual)}, expected {_show(expected)}"
 
@@ -166,6 +177,12 @@ async def request_step(page: Page, ctx: RunContext, spec: dict[str, Any]) -> str
         raise StepError(f"{host} was not requested: "
                         f"{why_blocked(ctx.spec.source if ctx.spec is not None else '')}; {how_to_allow([host])}")
     headers = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
+    if ctx.client_address:  # this conversation's address (network.client_address), to the app's origin only
+        from .client_address import header_name, same_origin
+
+        name = header_name(ctx)
+        if same_origin(url, ctx.base_url) and not any(k.lower() == name.lower() for k in headers):
+            headers[name] = ctx.client_address
     anonymous = str(spec.get("as") or "session") == "anonymous"
     nonce_used = ""
     if not anonymous and spec.get("nonce", True) is not False and ("/wp-json/" in url or "rest_route=" in url) \
@@ -208,20 +225,25 @@ async def _send_and_check(page: Page, ctx: RunContext, spec: dict[str, Any], met
             options: dict[str, Any] = {"method": method, "headers": headers, "timeout": timeout}
             if body_json is not None:
                 options["data"] = json.dumps(body_json)
-                options["headers"] = {"content-type": "application/json", **headers}
+                if not any(str(name).lower() == "content-type" for name in headers):  # the scenario's own wins
+                    options["headers"] = {"content-type": "application/json", **headers}
             elif form is not None:
                 options["form"] = {str(k): str(v) for k, v in form.items()} if isinstance(form, dict) else form
             api_response = await page.context.request.fetch(url, **options)
             status, text = api_response.status, await api_response.text()
     except httpx.HTTPError as exc:
-        raise StepError(f"{method} {url} could not be sent: {exc}") from None
+        raise RequestNotSent(f"{method} {url} could not be sent: {exc}") from None
     except Exception as exc:
-        raise StepError(f"{method} {url} could not be sent: {str(exc).splitlines()[0][:200]}") from None
+        raise RequestNotSent(f"{method} {url} could not be sent: {str(exc).splitlines()[0][:200]}") from None
     ctx.last_status = status
     who = "signed out" if anonymous else (f"as {ctx.role}" if ctx.role else ("signed in" if ctx.signed_in
                                                                               else "with the page's cookies"))
     excerpt = " ".join(text.split())[:200]
     wanted = statuses(spec["expect_status"]) if "expect_status" in spec else None
+    if status == 429 and (wanted is None or 429 not in wanted):
+        raise RequestThrottled(f"{method} {url} ({who}) was rate-limited (HTTP 429), so the app's answer was not "
+                               "checked" + (f": {excerpt}" if excerpt else "") + ". Run again later, or give each "
+                               "conversation its own address (network.client_address)")
     if wanted is not None and status not in wanted:
         raise StepError(f"{method} {url} ({who}) answered HTTP {status}, expected "
                         f"{' or '.join(map(str, wanted))}" + (f": {excerpt}" if excerpt else ""))

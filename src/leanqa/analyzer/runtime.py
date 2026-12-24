@@ -311,7 +311,9 @@ def rank_targets(root: Path, frameworks: list[str], starts: list[dict[str, Any]]
         hint = hint_ports.get(cand["port"])
         host = urlsplit(hint["url"]).hostname if hint else "localhost"
         scheme = urlsplit(hint["url"]).scheme if hint else "http"
-        cand["base_url"] = f"{scheme}://{'localhost' if host in ('0.0.0.0', '::1') else host}:{cand['port']}"
+        default = (scheme, cand["port"]) in (("http", 80), ("https", 443))  # APP_URL=http://localhost stays so
+        cand["base_url"] = (f"{scheme}://{'localhost' if host in ('0.0.0.0', '::1') else host}"
+                            + ("" if default else f":{cand['port']}"))
         cand["confidence"] = _confidence(cand["score"])
         deduped.append(cand)
 

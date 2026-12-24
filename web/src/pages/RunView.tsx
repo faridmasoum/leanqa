@@ -36,7 +36,7 @@ const eventKey = (e: LiveEvent) => `${e.type}|${e.ts}`;
 const ORIGINS: [IssueOrigin | "all", string][] = [
   ["own", "The project's"], ["third_party", "Third-party"], ["site", "Site"], ["all", "All"],
 ];
-const TERMINAL_SCENARIO = ["passed", "failed", "interrupted", "skipped", "cancelled", "healed"];
+const TERMINAL_SCENARIO = ["passed", "failed", "incomplete", "interrupted", "skipped", "cancelled", "healed"];
 
 function deriveScenarios(planned: string[], events: LiveEvent[], results: Result[]): ScenarioView[] {
   const list: ScenarioView[] = planned.map((name, i) => ({ key: `p${i}`, name, index: i + 1, source: "", status: "pending", steps: [] }));
@@ -91,6 +91,7 @@ function StepIcon({ status }: { status: string }) {
     case "passed": return <CheckCircle2 className={cx(cls, "text-emerald-600 dark:text-emerald-400")} aria-label="passed" />;
     case "healed": return <Wand2 className={cx(cls, "text-violet-600 dark:text-violet-400")} aria-label="healed" />;
     case "failed": case "interrupted": return <XCircle className={cx(cls, "text-red-600 dark:text-red-400")} aria-label={status} />;
+    case "incomplete": return <TriangleAlert className={cx(cls, "text-amber-600 dark:text-amber-400")} aria-label="incomplete" />;
     case "skipped": case "cancelled": case "not_reached": return <MinusCircle className={cx(cls, "text-gray-400")} aria-label={status} />;
     case "pending": return <CircleDashed className={cx(cls, "text-gray-400")} aria-label="waiting" />;
     default: return <Circle className={cx(cls, "text-gray-400")} aria-label={status} />;
@@ -98,7 +99,7 @@ function StepIcon({ status }: { status: string }) {
 }
 
 const SCENARIO_STATUS_TEXT: Record<string, string> = {
-  pending: "waiting", running: "running", passed: "passed", failed: "failed", healed: "healed", skipped: "skipped", not_reached: "not reached", interrupted: "interrupted", cancelled: "cancelled",
+  pending: "waiting", running: "running", passed: "passed", failed: "failed", incomplete: "incomplete", healed: "healed", skipped: "skipped", not_reached: "not reached", interrupted: "interrupted", cancelled: "cancelled",
 };
 
 function ScenarioCard({ scenario, open, onToggle, runOver }: { scenario: ScenarioView; open: boolean; onToggle: () => void; runOver: boolean }) {
@@ -176,7 +177,8 @@ function ActivityLog({ events }: { events: LiveEvent[] }) {
         tone = "text-ink";
       } else if (e.type === "scenario.end") {
         text = `■ ${e.name}: ${e.status}`;
-        tone = e.status === "failed" ? "text-red-700 dark:text-red-400" : "text-emerald-700 dark:text-emerald-400";
+        tone = e.status === "failed" ? "text-red-700 dark:text-red-400"
+          : e.status === "incomplete" ? "text-amber-700 dark:text-amber-400" : "text-emerald-700 dark:text-emerald-400";
       } else if (e.type === "permission.request") {
         text = `permission asked: ${e.permission.detail}`;
         tone = "text-amber-700 dark:text-amber-400";
@@ -287,7 +289,19 @@ const PAUSED_BY: Record<string, string> = {
   user: "a person",
 };
 
-export default function RunViewPage() {
+// One page per run: the key remounts it when the address moves to another run, so the pending flags and the error
+// text of cancel, pause and resume (useAction) and everything else the page holds never carry over to the next run.
+// The origin filter is the reader's own choice, so it lives here and stays when the run changes.
+export default function RunViewRoute() {
+  const { id = "" } = useParams();
+  const [originFilter, setOriginFilter] = useState<IssueOrigin | "all">("own");
+  return <RunViewPage key={id} originFilter={originFilter} setOriginFilter={setOriginFilter} />;
+}
+
+function RunViewPage({ originFilter, setOriginFilter }: {
+  originFilter: IssueOrigin | "all";
+  setOriginFilter: (filter: IssueOrigin | "all") => void;
+}) {
   const { id = "" } = useParams();
   const navigate = useNavigate();
   const now = useNow();
@@ -300,13 +314,15 @@ export default function RunViewPage() {
   const [signins, setSignins] = useState<SignInRequest[]>([]);
   const [newIssueIds, setNewIssueIds] = useState<Set<string>>(new Set());
   const [selectedIssue, setSelectedIssue] = useState<Issue | null>(null);
-  const [originFilter, setOriginFilter] = useState<IssueOrigin | "all">("own");
   const shownIssues = originFilter === "all" ? issues : issues.filter((i) => issueOrigin(i) === originFilter);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [liveProgress, setLiveProgress] = useState<RunProgress | null>(null);
   const historyReady = useRef(false);
   const buffer = useRef<LiveEvent[]>([]);
+  // The run on screen now: an answer for a run we already left must not be applied (see useAsync's generation).
+  const currentId = useRef(id);
+  currentId.current = id;
   useDocumentTitle(run?.project ? `Run · ${run.project.name}` : "Run");
 
   const applyDetail = useCallback((detail: RunDetail) => {
@@ -323,9 +339,11 @@ export default function RunViewPage() {
 
   const refreshDetail = useCallback(async () => {
     try {
-      applyDetail(await api.run(id));
+      const detail = await api.run(id);
+      if (id !== currentId.current) return;
+      applyDetail(detail);
     } catch (e) {
-      setLoadError(errorMessage(e));
+      if (id === currentId.current) setLoadError(errorMessage(e));
     }
   }, [id, applyDetail]);
 
@@ -334,6 +352,7 @@ export default function RunViewPage() {
     buffer.current = [];
     try {
       const [detail, history] = await Promise.all([api.run(id), api.runEvents(id)]);
+      if (id !== currentId.current) return;
       setLoadError(null);
       setIssues([]);
       applyDetail(detail);
@@ -343,21 +362,22 @@ export default function RunViewPage() {
       historyReady.current = true;
       buffer.current = [];
     } catch (e) {
-      setLoadError(errorMessage(e));
+      if (id === currentId.current) setLoadError(errorMessage(e));
     }
   }, [id, applyDetail]);
 
   useEffect(() => {
-    setRun(null);
-    setEvents([]);
-    setIssues([]);
-    setNewIssueIds(new Set());
+    // The page is remounted per run (RunViewRoute), so its state starts empty for every run.
     void loadAll();
   }, [loadAll]);
 
   useLiveEvents((event) => {
-    if (!historyReady.current) buffer.current.push(event);
-    else setEvents((list) => [...list, event]);
+    // Progress (about once a second) and load ticks only carry the latest numbers, and nothing derived from `events`
+    // reads them (the load panel listens by itself): keeping them would grow the list and redo its memos every second.
+    if (event.type !== "run.progress" && event.type !== "load") {
+      if (!historyReady.current) buffer.current.push(event);
+      else setEvents((list) => [...list, event]);
+    }
 
     switch (event.type) {
       case "run.status":
@@ -376,6 +396,9 @@ export default function RunViewPage() {
         break;
       case "question":
         setQuestions((list) => (list.some((q) => q.id === event.question.id) ? list : [...list, event.question]));
+        break;
+      case "question.answered":
+        setQuestions((list) => list.filter((q) => q.id !== event.question_id));
         break;
       case "signin.request":
         setSignins((list) => (list.some((r) => r.id === event.request.id) ? list : [...list, event.request]));
@@ -543,7 +566,7 @@ export default function RunViewPage() {
             aria-valuenow={Math.round(progress * 100)}
           >
             <div
-              className={cx("h-full rounded-full transition-all", run.status === "failed" ? "bg-red-500" : run.status === "interrupted" ? "bg-amber-500" : run.status === "passed" ? "bg-emerald-500" : paused ? "bg-amber-500" : "bg-sky-500")}
+              className={cx("h-full rounded-full transition-all", run.status === "failed" ? "bg-red-500" : run.status === "interrupted" || run.status === "incomplete" ? "bg-amber-500" : run.status === "passed" ? "bg-emerald-500" : paused ? "bg-amber-500" : "bg-sky-500")}
               style={{ width: `${Math.max(2, progress * 100)}%` }}
             />
           </div>

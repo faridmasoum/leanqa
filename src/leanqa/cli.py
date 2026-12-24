@@ -18,6 +18,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from . import __version__
+from .agents import CLI_AGENT_ID
 from .config import get_settings
 
 app = typer.Typer(add_completion=False, no_args_is_help=True,
@@ -102,7 +103,8 @@ def run(
     follow_links: bool = typer.Option(False, "--follow-links", help="With --path: also open the pages they link to."),
 ) -> None:
     """Test a project or URL once, in the terminal. Exit code 1 when problems are found (with --fail-on: only new
-    issues at that severity or worse), 2 when the run could not start."""
+    issues at that severity or worse), 2 when the run could not start or every failure was the harness's (the
+    scenario as written, LeanQA, the environment), not the app's."""
     if not target and not project_id:
         console.print("[red]Give a project folder, a URL, or --project <id>.[/]")
         raise typer.Exit(2)
@@ -112,6 +114,24 @@ def run(
                                  secrets=_cli_secrets(secret, env_file),
                                  scope=_cli_scope(path, check, selector, follow_links)))
     raise typer.Exit(exit_code)
+
+
+def _project_at(core: Any, target: str) -> dict[str, Any] | None:
+    """The project last tested at this address: first at the exact URL (as an earlier `leanqa run <url>` stored
+    it), then at its origin (as test_website and connect store it), so a URL with a path finds the project too."""
+    from urllib.parse import urlsplit
+
+    from . import serverlock
+
+    known = core.find_project_by_url(target)
+    if known is None:
+        parts = urlsplit(target)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if origin != target.rstrip("/"):
+            known = core.find_project_by_url(origin)
+            if known is not None:
+                serverlock.log(core.settings.home, f"cli: {target} bound to project {known['id']} by its origin")
+    return known
 
 
 def _cli_scope(paths: list[str] | None, checks: list[str] | None, selector: str,
@@ -181,7 +201,7 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
         if project_id:
             known = core.project(project_id)
         else:
-            known = core.find_project_by_url(target) if is_url else (
+            known = _project_at(core, target) if is_url else (
                 core.find_project_by_path(target) if Path(target).is_dir() else None)
         project = known or await core.create_project(
             path="" if is_url else target, base_url=target if is_url else (url or ""), with_outline=False)
@@ -237,6 +257,7 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
     try:
         started = await core.start_run(project["id"], scenarios=scenarios, options={
             "ai_mode": ai, "auto_approve": yes, "settings": settings_override, "changed_files": changed or [],
+            "bound_by": "address" if is_url else "folder",
             "only_changed": only_changed, **({"scope": scope} if scope else {})}, secrets=secrets or None)
         finished = await core.wait_run(started["id"])
         await asyncio.sleep(0.1)
@@ -251,7 +272,8 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
         content, _ = render_report(core, finished["id"], fmt)
         report.write_bytes(content)
     detail = core.run_detail(finished["id"])
-    compare = core.compare(finished["id"]) if detail.get("summary") else {"new": [], "shown": [], "baseline": 0}
+    compare = core.compare(finished["id"]) if detail.get("summary") else {"new": [], "shown": [], "baseline": 0,
+                                                                         "groups": 0}
     spec_fail = (((detail.get("options") or {}).get("spec") or {}).get("report") or {}).get("fail_on") or ""
     await core.shutdown()
 
@@ -263,7 +285,9 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
     else:
         _print_summary(detail, report)
         if detail.get("summary"):
-            console.print(f"New since the baseline: {len(compare['new'])}"
+            from .mcp.server import new_count_text
+
+            console.print(f"New since the baseline: {new_count_text(compare)}"
                           + ("" if compare["baseline"] else " (no baseline yet: `leanqa baseline accept "
                              f"{escape(target)}` accepts these)"))
     threshold = fail_on or spec_fail
@@ -272,7 +296,9 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
 
         own = [i for i in compare["new"] if issue_origin(i) == "own"]
         return fail_exit(detail["status"], own, threshold)
-    return 0 if detail["status"] == "passed" else 1
+    if detail["status"] == "incomplete" and (detail.get("summary") or {}).get("harness_only"):
+        return 2  # every failure was the harness's (scenario, LeanQA, environment): not an app defect
+    return 0 if detail["status"] in ("passed", "incomplete") else 1  # incomplete: said, not a failure
 
 
 def _ask_signin(request: dict[str, Any]) -> dict[str, str] | None:
@@ -308,7 +334,10 @@ def _print_summary(detail: dict[str, Any], report: Path | None) -> None:
     if detail["issues"]:
         console.print(table)
     sc, ai = summary.get("scenarios", {}), summary.get("ai", {})
-    style = "green" if detail["status"] == "passed" else "red"
+    style = {"passed": "green", "incomplete": "yellow"}.get(detail["status"], "red")
+    if sc.get("incomplete"):
+        console.print(f"[yellow]{sc['incomplete']} scenario(s) end on an action nothing checked:[/] "
+                      + escape(", ".join(sc.get("incomplete_names") or [])))
     console.print(
         f"[bold {style}]{detail['status'].upper()}[/]  {sc.get('passed', 0)}/{sc.get('total', 0)} scenarios, "
         f"{summary.get('pages', 0)} pages, {len(detail['issues'])} issues, {summary.get('duration_ms', 0) / 1000:.0f}s. "
@@ -374,7 +403,7 @@ async def _load(target: str, project_id: str | None, spec: dict[str, Any], profi
         if project_id:
             project = core.project(project_id)
         else:
-            known = core.find_project_by_url(target) if is_url else core.find_project_by_path(target)
+            known = _project_at(core, target) if is_url else core.find_project_by_path(target)
             project = known or await core.create_project(path="" if is_url else target,
                                                          base_url=target if is_url else "", with_outline=False)
         started = await core.start_load_test(project["id"], {k: v for k, v in spec.items() if v},
@@ -401,7 +430,9 @@ async def _load(target: str, project_id: str | None, spec: dict[str, Any], profi
             console.print(f"[red]{escape(detail['error'])}[/]")
     if detail["status"] in ("interrupted", "cancelled"):
         return 2
-    return 0 if detail["status"] == "passed" else 1
+    if detail["status"] == "incomplete" and (detail.get("summary") or {}).get("harness_only"):
+        return 2  # every failure was the harness's (scenario, LeanQA, environment): not an app defect
+    return 0 if detail["status"] in ("passed", "incomplete") else 1  # incomplete: said, not a failure
 
 
 @app.command()
@@ -429,6 +460,38 @@ def init(
 
 baseline_app = typer.Typer(help="Issues accepted once are not reported as new again.")
 app.add_typer(baseline_app, name="baseline")
+
+
+projects_app = typer.Typer(help="The projects LeanQA knows: list them, delete one bound to a wrong address.")
+app.add_typer(projects_app, name="projects")
+
+
+@projects_app.command("list")
+def projects_list() -> None:
+    """Every project: id, name, address and folder."""
+    from .core import LeanQA
+
+    core = LeanQA(get_settings())
+    for project in core.db.query("SELECT id, name, base_url, path FROM projects ORDER BY created_at"):
+        console.print(f"{project['id']}  {escape(project['name'])}  {project['base_url'] or '-'}  "
+                      f"{escape(project['path'] or '-')}")
+
+
+@projects_app.command("rm")
+def projects_rm(project_id: str = typer.Argument(..., help="The project's id (leanqa projects list).")) -> None:
+    """Delete a project with its runs, issues and scenarios. Its folder is not touched."""
+    from . import serverlock
+    from .core import LeanQA, NotFound
+
+    core = LeanQA(get_settings())
+    try:
+        project = core.project(project_id)
+    except NotFound:
+        console.print(f"[red]no project {project_id}[/]")
+        raise typer.Exit(2) from None
+    core.delete_project(project_id)
+    serverlock.log(core.settings.home, f"cli projects rm: {project_id} ({project['base_url']})")
+    console.print(f"deleted project {project_id} ({escape(project['name'])}, {project['base_url'] or 'no address'})")
 
 
 @baseline_app.command("accept")
@@ -505,8 +568,11 @@ def analyze(
 
 
 @app.command()
-def doctor() -> None:
-    """Check that everything LeanQA needs is installed and reachable."""
+def doctor(
+    project: Path = typer.Option(Path("."), help="The folder agent sessions start in (for the MCP checks)."),
+) -> None:
+    """Check that everything LeanQA needs is installed and reachable, and why an agent does or does not see its
+    MCP server."""
     settings = get_settings()
     ok = True
 
@@ -537,6 +603,20 @@ def doctor() -> None:
         free = sock.connect_ex((settings.host if settings.host != "0.0.0.0" else "127.0.0.1", settings.port)) != 0
     line(free or None, f"Port {settings.port} is {'free' if free else 'in use (LeanQA may already be running)'}",
          "Choose another port with LEANQA_PORT.")
+    if not free:
+        active = _server_active_runs(settings)
+        if active is not None:
+            console.print(f"[dim]The server on port {settings.port} has {active} active run(s)"
+                          + (": a restart interrupts them; they run on when it starts again." if active else ".")
+                          + "[/]")
+    command = shutil.which("leanqa")
+    line(bool(command) or None, f"leanqa command: {command}" if command else
+         f"leanqa is not on PATH; this install runs as: {sys.executable} -m leanqa",
+         "Use that form in MCP configs and scripts, or `uv tool install` / `pipx install` LeanQA to get the "
+         "leanqa command on PATH.")
+    for origin, ids in _shared_origins():
+        line(None, f"{len(ids)} projects test {origin}: {', '.join(ids)}",
+             "Keep one: `leanqa projects rm <id>` removes the other (its runs and scenarios go with it).")
     from .engine.browser import extension_available
 
     line(extension_available() or None, "Companion browser extension is bundled" if extension_available()
@@ -550,7 +630,165 @@ def doctor() -> None:
     _check_text_model(settings, line)
     for tool in ("node", "docker", "git"):
         line(bool(shutil.which(tool)) or None, f"{tool} {'found' if shutil.which(tool) else 'not found (only needed for projects that use it)'}")
+    from .doctor import agent_checks
+    from .serverlock import log as server_log
+
+    console.print(f"\n[bold]Agent connection[/] (sessions started in {project.resolve()})")
+    checks = agent_checks(settings.host, settings.port, project)
+    for good, text, fix in checks:
+        line(good, escape(text), escape(fix))
+    faults = [text for good, text, _ in checks if good is False]
+    server_log(settings.home, "doctor: agent connection " + ("ok" if not faults else "faults: " + "; ".join(faults)))
     raise typer.Exit(0 if ok else 1)
+
+
+@app.command()
+def restore(run_id: str = typer.Argument(..., help="The run whose site changes to undo (shared.snapshot).")) -> None:
+    """Put a shared site back as it was before a run: its options, and with shared.restore: rows its added rows
+    (leanqa.yml shared:, from the state record the run saved). For a restore a stopped run did not finish."""
+    from . import projectfile
+    from .db import get_db
+    from .engine import shared
+    from .serverlock import log as server_log
+
+    settings = get_settings()
+    db = get_db()
+    run = db.get("runs", run_id)
+    record_path = settings.artifacts_dir / run_id / shared.STATE_FILE
+    if not run or not record_path.exists():
+        console.print(f"[red]No state record for run {escape(run_id)} ({record_path}); only runs with "
+                      "shared: {snapshot: true} have one.[/]")
+        raise typer.Exit(1)
+    project = db.get("projects", run["project_id"]) or {}
+    options = run.get("options") or {}
+    spec = projectfile.from_options(options if isinstance(options, dict) else {}) \
+        or projectfile.resolve(project.get("path") or "")  # the declaration the run itself used
+    if spec is None or not spec.shared.snapshot or spec.shared.restore == "report":
+        console.print("[red]leanqa.yml sets no shared.restore (options or rows): nothing is restored.[/]")
+        raise typer.Exit(1)
+    record = json.loads(record_path.read_text())
+    site = shared.Site(spec.shared, spec.commands.wp, project.get("path"), project.get("base_url") or "")
+
+    def say(message: str, level: str = "info") -> None:
+        console.print(("[yellow]" if level == "warning" else "") + escape(message) + ("[/]" if level == "warning"
+                                                                                     else ""))
+
+    console.print(f"Restoring the site of run {run_id}: {escape(shared.describe(record['change']))}")
+    try:
+        done = asyncio.run(site.restore(record["before"], record["after"], say))
+    except shared.SharedError as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1) from None
+    server_log(settings.home, f"restore {run_id}: {json.dumps(done)}")
+    console.print(f"[green]✓[/] restored: {json.dumps(done)}")
+
+
+@app.command("install-mcp")
+def install_mcp(
+    client: str = typer.Option(CLI_AGENT_ID, show_default=False,
+                               help="A client id from --list (the first one listed when left out)."),
+    scope: str = typer.Option("project", help="project (a file in the project folder) or user (every folder)."),
+    project: Path = typer.Option(Path("."), help="The folder agent sessions start in."),
+    stdio: bool = typer.Option(False, "--stdio", help="Have the agent start LeanQA itself instead of connecting "
+                                                      "to the running server."),
+    print_only: bool = typer.Option(False, "--print", help="Show the entry and where it goes; change nothing."),
+    list_clients: bool = typer.Option(False, "--list", help="List the client ids and names, then stop."),
+) -> None:
+    """Register LeanQA's MCP server with a coding agent in one line: `leanqa install-mcp --list` shows the clients."""
+    from . import agents
+    from .serverlock import log as server_log
+
+    if list_clients:
+        for known_client in agents.CLIENTS:
+            print(f"{known_client.id}  {known_client.label}")
+        return
+    settings = get_settings()
+    url = agents.mcp_url(settings.host, settings.port)
+    known = agents.BY_ID.get(client)
+    if known is None:
+        console.print(f"[red]Unknown client {escape(client)}. One of: {', '.join(agents.BY_ID)}.[/]")
+        raise typer.Exit(2)
+    if scope not in ("project", "user"):
+        console.print("[red]--scope is project or user.[/]")
+        raise typer.Exit(2)
+    if print_only:
+        value = agents.entry(known, url, stdio)
+        if known.id == agents.CLI_AGENT_ID and scope == "user":
+            print(" ".join(agents.cli_agent_add_command(url, scope, stdio)))
+        else:
+            try:
+                where = agents.config_path(known, scope, project.resolve(), Path.home())
+            except ValueError as exc:
+                console.print(f"[red]{escape(str(exc))}[/]")
+                raise typer.Exit(2) from None
+            print(f"# {where}")
+            print(json.dumps({known.servers_key or "mcp_servers": {agents.NAME: value}}, indent=2))
+        return
+    try:
+        done = agents.install(client, scope, project.resolve(), Path.home(), url, stdio)
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1) from None
+    target = done.get("path") or " ".join(done.get("command") or [])
+    server_log(settings.home, f"install-mcp: {done['client']} {scope} {done['action']}: {target}")
+    if done["action"] == "run this command":
+        console.print(f"`{agents.CLI_AGENT_BINARY}` is not on PATH. Run this where it is:\n  {escape(target)}")
+    else:
+        console.print(f"[green]✓[/] {done['client']} ({scope}): {done['action']} {escape(target)}")
+    console.print(f"[dim]{escape(done['note'])}[/]")
+    if not stdio:
+        console.print(f"[dim]The agent connects to {url}: keep `leanqa up` running.[/]")
+    console.print("[dim]Check what the agent will see: leanqa doctor[/]")
+
+
+def _server_active_runs(settings: Any) -> int | None:
+    """How many runs the server on this port is running; None when no LeanQA answers there."""
+    import json as _json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{settings.port}/api/health", timeout=2) as answer:
+            return int(_json.loads(answer.read()).get("active_runs") or 0)
+    except Exception:
+        return None
+
+
+def _shared_origins() -> list[tuple[str, list[str]]]:
+    """Origins that more than one project tests (a second project made for the same address)."""
+    from urllib.parse import urlsplit
+
+    from .db import get_db
+
+    by_origin: dict[str, list[str]] = {}
+    for row in get_db().query("SELECT id, base_url FROM projects"):
+        parts = urlsplit(row.get("base_url") or "")
+        if parts.netloc:
+            by_origin.setdefault(f"{parts.scheme}://{parts.netloc}", []).append(row["id"])
+    return [(origin, ids) for origin, ids in by_origin.items() if len(ids) > 1]
+
+
+@app.command()
+def resume(run_id: str = typer.Argument(..., help="The interrupted run's id.")) -> None:
+    """Run on an interrupted run, from where it stopped, on the running LeanQA server."""
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    settings = get_settings()
+    request = urllib.request.Request(f"http://127.0.0.1:{settings.port}/api/runs/{run_id}/resume", method="POST",
+                                     data=b"{}", headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            body = _json.loads(answer.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        console.print(f"[red]{escape(exc.read().decode(errors='replace')[:300])}[/]")
+        raise typer.Exit(1) from None
+    except OSError:
+        console.print(f"[red]No LeanQA server answers on port {settings.port}. Start it with `leanqa up`: runs a "
+                      "stop of the server interrupted run on by themselves.[/]")
+        raise typer.Exit(1) from None
+    console.print(f"Run {run_id}: " + ("running on from where it stopped (leanqa runs shows it)" if body.get("ok")
+                                       else "nothing left to resume"))
 
 
 def _check_text_model(settings: Any, line: Any) -> None:

@@ -16,7 +16,12 @@ async def keyboard_nav(page: Page, ctx: RunContext, max_tabs: int = 40) -> None:
     """Tab through the page like a keyboard-only user."""
     focusable = await page.evaluate(js.FOCUSABLE_COUNT)
     if focusable < 2:
+        # Recorded, so a keyboard check asked for shows why it did not run instead of vanishing from the report.
+        reason = f"the page has {focusable} focusable element{'s' if focusable != 1 else ''}, so there is no Tab order"
+        ctx.cover(page.url, "keyboard", "skipped", reason)
+        ctx.log(f"keyboard_nav: {reason} ({page.url})")
         return
+    ctx.cover(page.url, "keyboard")
     await page.evaluate("() => { if (document.activeElement) document.activeElement.blur(); window.scrollTo(0, 0); }")
     visited: list[dict[str, Any]] = []
     for _ in range(min(max_tabs, focusable + 3)):

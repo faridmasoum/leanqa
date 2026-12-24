@@ -30,6 +30,50 @@ In stdio mode LeanQA runs inside the agent's process (headless), using the same 
 MCP configuration formats change between agent versions. The snippets below follow each vendor's
 documentation at the time of writing; if one does not work, check your agent's MCP documentation.
 
+### One line: `leanqa install-mcp`
+
+Run it in the folder your agent sessions start in:
+
+```sh
+leanqa install-mcp --list                           # the supported clients: id and name
+leanqa install-mcp                                  # the first client listed, this folder (its project file)
+leanqa install-mcp --scope user                     # the same client, every folder (runs its own `mcp add`)
+leanqa install-mcp --client ID                      # any other client, with ID taken from the list
+leanqa install-mcp --stdio                          # the agent starts LeanQA itself
+leanqa install-mcp --print                          # show the entry, change nothing
+```
+
+It merges LeanQA's entry into the agent's config file (other servers are left as they are; the file is copied
+once to `<name>.leanqa-backup` first). Agents read MCP servers when a session starts: start a new session
+afterwards.
+
+### When the agent does not see LeanQA
+
+`leanqa doctor` ends with an "Agent connection" part, for the folder you run it in (or `--project PATH`):
+
+- whether LeanQA answers on its port, or another program holds the port;
+- whether `POST /mcp` answers `initialize`;
+- every agent config that names `leanqa` for sessions in that folder (the CLI agent's `.mcp.json` and
+  its user config file, Cursor, VS Code, Windsurf, Codex, Gemini), the port it points at, and a stdio command that
+  is not on `PATH`;
+- for the CLI agent, whether the project's `.mcp.json` entry was approved, declined
+  (the doctor prints the client's own command that resets it) or not yet asked.
+
+Each fault comes with the line that fixes it. The MCP tool `doctor(project_path?)` and `GET /api/doctor` give
+the same checks.
+
+### CLI agent
+
+`.mcp.json` in your project (`leanqa install-mcp` writes it), or for every folder the client's own
+`mcp add --transport http --scope user leanqa http://127.0.0.1:7878/mcp` (`leanqa install-mcp --scope user
+--print` shows the full command):
+
+```json
+{"mcpServers": {"leanqa": {"type": "http", "url": "http://127.0.0.1:7878/mcp"}}}
+```
+
+The client's own `mcp list` shows what a session in that folder sees.
+
 ### Cursor
 
 `.cursor/mcp.json` in your project (or `~/.cursor/mcp.json` for all projects):
@@ -83,15 +127,21 @@ streamable HTTP:
 {"command": "leanqa", "args": ["mcp"]}
 ```
 
-If the agent does not find `leanqa` on its `PATH`, use the full path (`which leanqa` prints it).
+If the agent does not find `leanqa` on its `PATH`, use the full path (`which leanqa` prints it). When LeanQA is
+installed only in a project's virtual environment, run it through that environment's Python
+(`leanqa doctor` prints the exact form):
+
+```json
+{"command": "/path/to/project/.venv/bin/python", "args": ["-m", "leanqa", "mcp"]}
+```
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
 | `connect(project_path?, url?, capabilities?, context?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
-| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. |
-| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
+| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. A `start_command` that is not an ordinary dev-server command is kept only with `user_confirmed=true`. |
+| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?, save_scenarios?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
 | `validate_scenarios(scenarios)` | Check scenarios (YAML, step names, values) without opening a browser. |
 | `get_run_summary(run_id)` | A finished run as JSON: verdicts for scenarios and audit, failed scenarios, new findings on the changed pages and elsewhere. |
 | `wait_run(run_id, wait_seconds?)` | Wait for a run without spending tokens: returns when it finishes or needs input. |
@@ -108,6 +158,7 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 | `get_scenario_format()` | The scenario YAML format (call once, then write scenarios yourself). |
 | `analyze_project(path)` | Read a project folder (stack, start command, routes, tests) and register it. |
 | `list_projects()` | Projects known to LeanQA and their last result. |
+| `delete_project(project_id)` | Delete a project with its runs, issues and scenarios (only when the user asks), for a project left on an old or wrong address. Its folder is not touched. |
 | `list_scenarios(project_id)` | Scenarios of a project. |
 | `add_scenario(project_id, scenario_yaml)` | Save a journey so it runs on every future run. |
 | `run_project(project_id, scenario_ids?, wait_seconds?, approve_side_effects?, secrets?, settings?, unattended?, changed_files?, routes?, only_changed?, paths?, checks?, selector?, follow_links?)` | Run a project's saved scenarios, or only one part of it. With a `leanqa.yml` or `settings`, it starts the app, signs in per role and stops the app itself. |
@@ -120,11 +171,13 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
 | `accept_baseline(run_id, issue_ids?)` | Accept a run's issues as known: later reports show only new ones. |
 | `list_untested(run_id)` | Routes that were not tested, each with its reason. |
 | `get_capabilities()` | Every kind of check, how to test one part, the settings, and what LeanQA does not test. |
-| `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. |
+| `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. For WordPress: REST routes left out as public (by code, or called by the visitor page) and `register_rest_route` calls LeanQA could not read. |
 | `get_user_actions(run_id)` | Everything a person did during the run, with where the run was and the effect. |
 | `get_settings(project_id)` | Every project setting with its value and where it comes from (project, global, default). |
-| `update_project_settings(project_id, changes, user_confirmed?)` | Change settings of one project only. `allow_destructive` needs `user_confirmed=true`. |
+| `update_project_settings(project_id, changes, user_confirmed?)` | Change settings of one project only. `allow_destructive` needs `user_confirmed=true`, and so does a project-file block that turns on or gives a shell command (`commands.allow`, `app.start`, a role's `cookie_command`, a shared-site lock command). |
 | `get_ai_status()` | Models configured (cheapest first), and what having none means for the agent's tokens. |
+| `set_failure_cause(run_id, scenario, cause, note?, step?)` | Move a failed scenario to `app`, `scenario`, `tool` or `environment` after checking it; the run's status follows. |
+| `doctor(project_path?)` | Why an agent does or does not see LeanQA: the server on the port, `/mcp`, every agent config naming it, the CLI agent's approval; each fault with its fix. |
 | `find_app_url(project_id)` | Ask the configured model where the app runs and store the answer. |
 | `suggest_scenarios(project_id, goal?)` | Ask the configured model for journey scenarios and save them. |
 | `update_scenario(scenario_id, scenario_yaml?, enabled?)` / `delete_scenario(scenario_id)` | Change, turn off or delete a saved scenario. |
@@ -145,6 +198,8 @@ If the agent does not find `leanqa` on its `PATH`, use the full path (`which lea
   needs the user's consent through `update_project_settings`.
 - `changed_files` (with `project_path`): the files your change touched. Their pages are tested first,
   and new issues are split into those on those pages and the rest (the shared layout).
+- `save_scenarios`: `true` stores the given scenarios in the project, so `run_project` and later runs have
+  them. By default they run once and are not kept; the report's last line says which.
 - `include_json`: also return the result as one `JSON:` line, the same as `get_run_summary`. It holds
   `resolved_plan` (the scenarios, which ones LeanQA added, the paths, checks and pages opened). "Scenarios:
   x/y" counts only your scenarios; any LeanQA added (a scope's crawl, changed pages) are counted apart.
@@ -224,10 +279,20 @@ earlier) does not bind to it: the folder gets a project of its own, and the answ
 report the build (commit and branch) of the folder you named.
 
 `get_run_summary` lists failed scenarios by cause: `app_defects` (the app did not do what the scenario
-checks) and `scenario_problems` (the scenario cannot run as written: a target that is not on the page,
-a fill on something that is not a field, sign-in steps while already signed in). Each failure has
-`cause` (`app | scenario | unclear`) and, when there is one, `element`: the element's box and its
+checks), `scenario_problems` (the scenario cannot run as written: a target that is not on the page,
+a fill on something that is not a field, sign-in steps while already signed in) and
+`environment_problems` (the address did not answer fully twice: a tunnel's or proxy's error page, a load
+that timed out; run again). Each failure has `cause` (`app | scenario | tool | environment | unclear`) and, when there is one, `element`: the element's box and its
 display, visibility and opacity, and what hides it. Scenario problems are reported at medium severity.
+
+The harness's mistakes are kept apart from the app's: `harness_problems` lists the failures whose cause is
+`scenario`, `tool` or `environment`, `failure_split` counts them, and the text report starts its failures with
+`FAILURES: App defects N · Harness problems M (scenario a, tool b, environment c)`. A request that could not be
+sent, or that the app rate-limited (429) where the scenario did not expect it, is an environment problem. A run
+whose only failures are the harness's is `incomplete`, not `failed` (`summary.harness_only`; `leanqa run` exits
+2), and JUnit marks those scenarios skipped with the reason. When you find that a failure was your scenario's
+assumption (or that a "scenario problem" is a real defect), move it with `set_failure_cause(run_id, scenario,
+cause, note)`: the report counts it there, marked "reclassified", and the run's status follows.
 
 ## Without MCP: plain HTTP
 

@@ -18,7 +18,7 @@ is installed on top of the official Playwright image. The result is about 4 GB. 
 ```sh
 docker compose ps               # STATUS shows "healthy" after a few seconds
 curl -s http://localhost:7878/api/health
-# {"ok":true,"version":"0.1.0"}
+# {"ok":true,"version":"0.2.0","active_runs":0}
 ```
 
 Other commands:

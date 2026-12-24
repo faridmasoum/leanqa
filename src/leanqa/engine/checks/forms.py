@@ -237,7 +237,26 @@ async def _open(page: Page, url: str, index: int, ctx: RunContext,
     return next((form for form in forms if form["index"] == index), None)
 
 
-async def forms_allowed(ctx: RunContext) -> bool:
+# A goal that asks for any of these wants forms typed into; one that does not is read-only (round 14: "confirm the
+# menu loads and the cart shows it" was asked for permission to submit test data into forms).
+GOAL_WANTS_FORMS = re.compile(r"\bforms?\b|validation|xss|inject|sanitiz|input|submit|\bfill|\btype\b|\benter\b|"
+                              r"contact|sign ?up|register|message|chat|comment|review|subscribe|newsletter|book|"
+                              r"search|edit|create|post\b|upload|check ?out|pay", re.I)
+
+
+def read_only_goal(ctx: RunContext) -> bool:
+    """The run has a goal, and nothing in it or in its checks asks for forms to be filled."""
+    goal = str(ctx.options.get("goal") or "")
+    return bool(goal) and not GOAL_WANTS_FORMS.search(goal) and "forms" not in (ctx.scope.get("checks") or [])
+
+
+async def forms_allowed(ctx: RunContext, *, asked_for: bool = False) -> bool:
+    """May test data be typed into forms? Asked once per run. ``asked_for``: a fuzz_forms step the run was given;
+    otherwise (a form met while clicking) a read-only goal answers no without asking anyone."""
+    if ctx.forms_allowed is None and not asked_for and read_only_goal(ctx):
+        ctx.forms_allowed = False
+        ctx.log("forms are left alone: the goal does not ask for forms to be filled, so nobody is asked "
+                "for permission to submit test data")
     if ctx.forms_allowed is None:
         ctx.forms_allowed = await ctx.ask_permission(
             "submit_forms", f"Submit test data (empty, invalid and unusual values) into forms on {ctx.base_url}"
@@ -344,6 +363,7 @@ async def fuzz_forms(page: Page, ctx: RunContext, monitor: PageMonitor, urls: li
             tested += 1
             await _guarded(page, ctx, monitor, url, form, label, None)
             ctx.cover(url, f"form “{label[:50]}”")
+            ctx.cover(url, "forms")
             await monitor.flush()
     return tested
 
@@ -376,7 +396,10 @@ async def test_dialog_forms(page: Page, ctx: RunContext, monitor: PageMonitor, u
     if not ctx.wants("forms"):
         return 0
     if not await forms_allowed(ctx):
-        ctx.cover(url, "forms", "skipped", "permission to submit test data into forms was not given")
+        by = " → ".join(interact.describe(c) for c in opener)
+        ctx.log(f"the form in the dialog opened by {by} on {url} was left alone: submitting was not allowed")
+        ctx.cover(url, "forms", "skipped", f"a form in the dialog opened by {by} was left alone: permission to "
+                  "submit test data into forms was not given")
         return 0
     if not await interact.open_by(page, ctx, url, opener):
         return 0
@@ -398,6 +421,8 @@ async def test_dialog_forms(page: Page, ctx: RunContext, monitor: PageMonitor, u
         ctx.log(f"testing form “{label}” in the dialog opened by {where} on {url}")
         tested += 1
         await _guarded(page, ctx, monitor, url, form, label, opener)
+        ctx.cover(url, f"form “{label[:50]}”")
+        ctx.cover(url, "forms")  # a form behind a click is the page's form too
         await monitor.flush()
     return tested
 
@@ -431,18 +456,33 @@ class Limits:
         if seen.get("throttled"):
             self.throttled += 1
 
+    def unanswered(self, seen: dict[str, Any]) -> int:
+        """Submissions that left the browser and whose answer it never read: a double click's second request
+        replaces the first, which the app may have counted all the same."""
+        if not self.endpoint:
+            return 0
+        sent = sum(1 for method, url in seen.get("requests") or []
+                   if f"{method} {str(url).split('?')[0]}" == self.endpoint)
+        answered = sum(1 for s in seen.get("submissions") or [] if s["endpoint"] == self.endpoint)
+        return max(0, sent - answered)
 
-async def _make_room(ctx: RunContext, monitor: PageMonitor, limits: Limits, label: str) -> bool:
+
+async def _make_room(ctx: RunContext, monitor: PageMonitor, limits: Limits, label: str, need: int = 1) -> bool:
     """Before a submission: wait until the app's rate limit lets it through, within the form's waiting budget.
-    ``False`` when the form must be left (its remaining checks would only collect 429 answers)."""
+    ``need`` is how many requests the check sends (a double click: 2). ``False`` when the form must be left (its
+    remaining checks would only collect 429 answers)."""
     if limits.stopped:
         limits.skipped += 1
         return False
     now = time.time()
     wait = ctx.throttled_until - now if ctx.throttled_until > ctx.form_started else 0.0
     known = monitor.rate_limits.get(limits.endpoint) if limits.endpoint else None
-    if known and known["remaining"] <= 0:
-        wait = max(wait, known["at"] + RATE_WINDOW_S - now)  # the next one would be refused: wait for the window
+    if known and known["remaining"] < min(need, known["limit"] or need):
+        # the next one (or the second of a double click) would be refused: wait for the window
+        wait = max(wait, known["at"] + RATE_WINDOW_S - now)
+        if known["remaining"] > 0:
+            ctx.log(f"form “{label}”: the next check sends {need} requests and the app's limit leaves room for "
+                    f"{known['remaining']:.0f}")
     if wait <= 0:
         return True
     if limits.waited + wait > FORM_WAIT_BUDGET_S:
@@ -493,8 +533,8 @@ async def _test_form(page: Page, ctx: RunContext, monitor: PageMonitor, url: str
     gen = await _generator(page, ctx)
     limits = Limits()
 
-    async def reopen() -> dict[str, Any] | None:
-        if not await _make_room(ctx, monitor, limits, label):
+    async def reopen(need: int = 1) -> dict[str, Any] | None:
+        if not await _make_room(ctx, monitor, limits, label, need):
             return None
         return await _open(page, url, index, ctx, opener)
 
@@ -593,7 +633,7 @@ async def _run_checks(page: Page, ctx: RunContext, monitor: PageMonitor, url: st
 
     # 5. Double submission
     if needs_input and not form["search"]:
-        current = await reopen()
+        current = await reopen(2)  # a double click may send two requests: both need room in the app's limit
         if current and current["submit"]:
             await _fill(page, current, lambda f: _project_value(ctx, f) or gen.valid(f), ctx=ctx)
             mark = monitor.mark()
@@ -603,6 +643,12 @@ async def _run_checks(page: Page, ctx: RunContext, monitor: PageMonitor, url: st
             except Exception:
                 current = None
             seen = await _seen(monitor, mark, limits) if current is not None else {}
+            lost = limits.unanswered(seen)
+            known = monitor.rate_limits.get(limits.endpoint) if lost else None
+            if known:  # the app counted a request whose answer the browser dropped: it is counted here too
+                known["remaining"] = max(0.0, known["remaining"] - lost)
+                ctx.log(f"form “{label}”: the double click sent {lost} request(s) whose answer was never read; "
+                        f"counted against the app's limit ({known['remaining']:.0f} left)")
             if current is not None and not seen.get("throttled"):
                 sent = [r for r in seen["requests"] if r[0] in ("POST", "PUT", "PATCH")]
                 repeated = {r for r in sent if sent.count(r) >= 2}

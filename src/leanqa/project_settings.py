@@ -7,6 +7,7 @@ allowed to do to the app (``allow_destructive``) need the user's consent when an
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .config import Settings
@@ -66,6 +67,49 @@ AUDIT_NAMES = ("a11y", "perf", "layout", "images", "links", "seo", "security", "
 
 class SettingError(ValueError):
     pass
+
+
+def command_settings(overlay: dict[str, Any]) -> dict[str, str]:
+    """The parts of a project file (leanqa.yml blocks) that let LeanQA run shell commands on this machine: what
+    would run, or what is switched on, keyed by the file key. Each is read by a shell: commands.allow and
+    commands.wp (engine/steps.py, engine/shared.py, engine/cookie_signin.py), app.manage / start / setup / teardown
+    (core._start_managed), app.version_command (engine/build.py), signin.roles.*.cookie_command and via: wp-cli
+    (engine/cookie_signin.py), shared.lock / acquire / release / snapshot / snapshot_command (engine/shared.py)."""
+    from . import projectfile
+
+    spec = projectfile.parse(overlay or {}, "settings: ")
+    found: dict[str, str] = {}
+
+    def note(key: str, value: Any) -> None:
+        if value:
+            found[key] = value if isinstance(value, str) else json.dumps(value)
+
+    note("commands.allow", "true" if spec.commands.allow else "")
+    note("commands.wp", spec.commands.wp if spec.commands.wp != "wp" else "")
+    if spec.app is not None:
+        note("app.manage", "true" if spec.app.manage else "")
+        for field in ("start", "setup", "teardown", "version_command"):
+            note(f"app.{field}", getattr(spec.app, field))
+    for role, role_spec in spec.signin.roles.items():
+        note(f"signin.roles.{role}.cookie_command", role_spec.cookie_command)
+        note(f"signin.roles.{role}.via", role_spec.via if role_spec.via == "wp-cli" else "")
+    # lock: local is a lock inside this server and runs nothing
+    note("shared.lock", spec.shared.lock if spec.shared.lock in ("wp-option", "command") else "")
+    note("shared.acquire", spec.shared.acquire)
+    note("shared.release", spec.shared.release)
+    note("shared.snapshot", "true" if spec.shared.snapshot else "")
+    note("shared.snapshot_command", spec.shared.snapshot_command)
+    return found
+
+
+def new_command_settings(before: dict[str, Any], after: dict[str, Any]) -> dict[str, str]:
+    """What ``after`` turns on or supplies that ``before`` did not have (same key, same value): the changes that
+    need the user's consent. Turning something off, resetting it, or leaving it as it was needs none."""
+    try:
+        had = command_settings(before)
+    except ValueError:  # a stored file that no longer validates: treat everything in the new one as new
+        had = {}
+    return {k: v for k, v in command_settings(after).items() if had.get(k) != v}
 
 
 def clean(changes: dict[str, Any]) -> dict[str, Any]:

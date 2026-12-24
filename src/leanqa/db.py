@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
 import threading
 import time
@@ -10,6 +12,10 @@ import uuid
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+from .config import PRIVATE_FILE_MODE, restrict_mode
+
+logger = logging.getLogger("leanqa.db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -32,7 +38,7 @@ CREATE INDEX IF NOT EXISTS ix_runs_project ON runs(project_id);
 CREATE TABLE IF NOT EXISTS results (
     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, scenario_id TEXT DEFAULT '', name TEXT NOT NULL,
     source TEXT DEFAULT '', status TEXT NOT NULL, duration_ms INTEGER DEFAULT 0,
-    steps TEXT DEFAULT '[]', error TEXT DEFAULT ''
+    steps TEXT DEFAULT '[]', error TEXT DEFAULT '', host TEXT DEFAULT '', checks TEXT DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS ix_results_run ON results(run_id);
 CREATE TABLE IF NOT EXISTS issues (
@@ -86,7 +92,8 @@ CREATE TABLE IF NOT EXISTS ai_usage (
 );
 """
 
-JSON_COLUMNS = {"settings", "analysis", "options", "summary", "steps", "details", "payload", "plan", "build"}
+JSON_COLUMNS = {"settings", "analysis", "options", "summary", "steps", "details", "payload", "plan", "build",
+                "checks"}
 BOOL_COLUMNS = {"enabled", "remember", "cached"}
 # Columns added after the first release: databases created earlier get them on open (there are no migrations).
 ADDED_COLUMNS = {
@@ -94,6 +101,8 @@ ADDED_COLUMNS = {
     "issues": {"rule": "TEXT DEFAULT ''", "stable": "TEXT DEFAULT ''", "ref": "TEXT DEFAULT ''"},
     "runs": {"owner": "TEXT DEFAULT ''", "reason": "TEXT DEFAULT ''", "plan": "TEXT DEFAULT '[]'",
              "build": "TEXT DEFAULT '{}'"},
+    # the host the scenario's last page was on; the checks that ran and passed
+    "results": {"host": "TEXT DEFAULT ''", "checks": "TEXT DEFAULT '[]'"},
 }
 
 
@@ -107,12 +116,37 @@ class Database:
     def __init__(self, path: Path | str):
         self.path = str(path)
         self._lock = threading.RLock()
+        self._create_private()
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._ensure_columns()
         self._conn.executescript(SCHEMA)
+        self._restrict_files()
+
+    def _create_private(self) -> None:
+        """Create a new database file with mode 0600 from the start (SQLite gives its -wal and -shm files the
+        same mode), so there is no moment it is readable by others."""
+        if self.path in ("", ":memory:") or self.path.startswith("file:") or os.name != "posix":
+            return
+        if os.path.exists(self.path):
+            return
+        try:
+            os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, PRIVATE_FILE_MODE))
+            logger.info("%s: new database file created with mode %04o", self.path, PRIVATE_FILE_MODE)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            logger.warning("%s: could not create the database file with mode %04o (%s); SQLite creates it",
+                           self.path, PRIVATE_FILE_MODE, exc)
+
+    def _restrict_files(self) -> None:
+        """Tighten the database and its side files; covers a database an earlier version created readable."""
+        if self.path in ("", ":memory:") or self.path.startswith("file:"):
+            return
+        for suffix in ("", "-wal", "-shm"):
+            restrict_mode(Path(self.path + suffix), PRIVATE_FILE_MODE)
 
     def _ensure_columns(self) -> None:
         for table, columns in ADDED_COLUMNS.items():
@@ -198,13 +232,20 @@ class Database:
         run_ids = [r["id"] for r in self.query("SELECT id FROM runs WHERE project_id = ?", [project_id])]
         for run_id in run_ids:
             self.delete_run(run_id)
-        for table in ("scenarios", "permissions", "heals", "issues", "knowledge", "baseline"):
+        for table in ("scenarios", "permissions", "heals", "issues", "knowledge", "baseline", "ai_usage"):
             self.execute(f"DELETE FROM {table} WHERE project_id = ?", [project_id])
+        # ai_usage rows are tied to a run too; one written without a project id still goes with its run
+        for run_id in run_ids:
+            self.execute("DELETE FROM ai_usage WHERE run_id = ?", [run_id])
+        logger.info("project %s deleted with %d run(s) and its ai_usage rows", project_id, len(run_ids))
         self.delete("projects", project_id)
 
     def delete_run(self, run_id: str) -> None:
         for table in ("results", "issues", "events", "questions"):
             self.execute(f"DELETE FROM {table} WHERE run_id = ?", [run_id])
+        # the run's AI spend goes with it, or the usage totals keep counting a run that no longer exists
+        gone = self.execute("DELETE FROM ai_usage WHERE run_id = ?", [run_id])
+        logger.info("run %s deleted with its %d ai_usage row(s)", run_id, gone.rowcount)
         self.delete("runs", run_id)
 
     def add_event(self, run_id: str, data: dict[str, Any]) -> None:

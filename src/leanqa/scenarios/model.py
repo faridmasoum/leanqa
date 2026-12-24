@@ -47,6 +47,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "back": (False, False),
     "forward": (False, False),
     "reload": (False, False),
+    "reload_keeps": (False, True),  # reload, then the named regions show what they showed before
     "viewport": (False, True),
     "screenshot": (False, True),
     "expect_text": (False, True),
@@ -60,6 +61,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "expect_value": (True, True),
     "expect_count": (True, True),
     "expect_status": (False, True),
+    "expect_no_failures": (False, True),  # no failed answer (400+, or none) from these addresses so far
     # HTTP and payments
     "request": (False, True),
     "stripe_test_pay": (False, True),
@@ -80,8 +82,12 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
 
 MAX_WAIT_MS = 120_000  # wait: a fixed pause
 MAX_WAIT_UNTIL_MS = 300_000  # wait_until and request retry_until: polling for something that becomes true later
+MAX_STABLE_MS = 10_000  # stable_ms: how long a waited-for state must hold
+# Steps that take stable_ms: the state must hold that long, not only be true once (a text the app clears for a
+# moment while it loads the next screen is not "gone").
+STABLE_STEPS = ("wait_until", "expect_no_text", "expect_hidden")
 MAX_COMMAND_MS = 600_000
-WAIT_UNTIL_KEYS = ("text", "no_text", "url", "target")
+WAIT_UNTIL_KEYS = ("text", "no_text", "url", "target", "settled")
 COMMAND_KEYS = {"run", "expect_exit", "timeout_ms", "save", "cwd"}
 RETRY_KEYS = {"status", "json", "timeout_ms", "every_ms", "resend"}
 
@@ -95,6 +101,29 @@ def did_you_mean(word: str, choices: Any) -> str:
     """' (did you mean css?)' when a close match exists, else ''."""
     close = difflib.get_close_matches(str(word).lower(), [str(c) for c in choices], n=1, cutoff=0.6)
     return f" (did you mean {close[0]}?)" if close else ""
+
+
+# Step names people write that LeanQA has under another form: checked before the closest-spelling guess, which
+# would pick a step that does something else (wait_for_url -> wait_for, which waits for an element).
+STEP_HINTS = (
+    (re.compile(r"^(assert|check|verify|expect)_?(url|path|location|address)"), "to check the address use expect_url: /part"),
+    (re.compile(r"(url|navigation|navigate|location|address|path)"),
+     "to wait for an address use wait_until: {url: /part}; to check it, expect_url: /part"),
+    (re.compile(r"^wait_?(for_?)?(text|message|reply)"), "to wait for a text use wait_until: {text: ...}"),
+    (re.compile(r"^wait_?(for_?)?(no_?text|text_?gone|hidden|gone|disappear)"),
+     "to wait for a text to go use wait_until: {no_text: ...}; for an element, expect_hidden: TARGET"),
+    (re.compile(r"^wait_?for_?(selector|element|locator|visible)"), "to wait for an element use wait_for: TARGET"),
+    (re.compile(r"^(wait_?for_?)?(network_?idle|load_?state|idle)"), "to wait until the page is quiet use wait_until: {settled: true}"),
+)
+
+
+def step_hint(action: str) -> str:
+    """' (use wait_until: {url: ...})' for a step name LeanQA has under another form, else ''."""
+    name = action.strip().lower()
+    for pattern, use in STEP_HINTS:
+        if pattern.search(name):
+            return f" ({use}; see get_scenario_format)"
+    return ""
 
 
 class ScenarioError(ValueError):
@@ -131,9 +160,11 @@ class Target(BaseModel):
             raw["css"] = raw.pop("selector")
         unknown = [key for key in raw if key not in TARGET_KEYS + TARGET_OPTIONS]
         if unknown:
+            url_hint = ("; to check the address use expect_url: /part, to wait for it wait_until: {url: /part}"
+                        if "url" in unknown else "")
             raise ValueError(f"target key {unknown[0]!r} is not known{did_you_mean(unknown[0], TARGET_KEYS + TARGET_OPTIONS + ('selector',))}; "
                              f"a target takes one of: {', '.join(TARGET_KEYS)} (selector = css), "
-                             f"plus {', '.join(TARGET_OPTIONS)}")
+                             f"plus {', '.join(TARGET_OPTIONS)}{url_hint}")
         return raw
 
     @model_validator(mode="after")
@@ -192,6 +223,7 @@ class Step(BaseModel):
     target: Target | None = None
     value: Any = None
     note: str | None = None
+    stable_ms: int | None = None  # expect_no_text / expect_hidden: the state must hold this long (wait_until: value)
 
     @classmethod
     def parse(cls, raw: Any) -> Step:
@@ -208,8 +240,15 @@ class Step(BaseModel):
             action, body = next(iter(raw.items()))
         else:
             raise ValueError(f"step has more than one action: {list(raw)}")
+        stable = None
+        if action in ("expect_no_text", "expect_hidden") and isinstance(body, dict) and "stable_ms" in body:
+            body = dict(body)
+            stable = _millis(action, body.pop("stable_ms"), MAX_STABLE_MS, "stable_ms ")
+            if action == "expect_no_text" and set(body) == {"text"}:
+                body = body["text"]
         if action not in ACTIONS:
-            hint = did_you_mean(action, ACTIONS) or did_you_mean(str(action).replace("assert", "expect"), ACTIONS)
+            hint = step_hint(str(action)) or did_you_mean(action, ACTIONS) \
+                or did_you_mean(str(action).replace("assert", "expect"), ACTIONS)
             if not hint and str(action).startswith("assert"):
                 hint = " (the checks are the expect_* steps and wait_for; see get_scenario_format)"
             raise ValueError(f"unknown action {action!r}{hint}")
@@ -218,9 +257,19 @@ class Step(BaseModel):
         target = value = None
         if takes_target and takes_value:
             if not isinstance(body, dict) or "target" not in body:
-                raise ValueError(f"{action} needs {{target: ..., value: ...}}")
+                loose = [k for k in body if k in TARGET_KEYS] if isinstance(body, dict) else []
+                hint = (f"; move {loose[0]} into target: {{target: {{{loose[0]}: {body[loose[0]]}}}, value: ...}}"
+                        if loose else "")
+                raise ValueError(f"{action} needs {{target: ..., value: ...}}{hint}")
             target, value = Target.parse(body["target"]), body.get("value")
         elif takes_target:
+            if action == "wait_for" and isinstance(body, dict) and "url" in body:
+                # wait_for: {url: /part} waits for the address, the same as wait_until: {url: /part}
+                extra = set(body) - {"url", "timeout_ms"}
+                if extra:
+                    raise ValueError(f"wait_for with url takes only url and timeout_ms, not {', '.join(sorted(extra))}")
+                return cls(action="wait_until", value=_check_value("wait_until", dict(body)),
+                           note=note or "wait_for: {url} is waited for as wait_until: {url}")
             if isinstance(body, dict) and "target" in body:
                 body = body["target"]
             target = Target.parse(body)
@@ -233,7 +282,7 @@ class Step(BaseModel):
         if target is not None and target.last is not None and action not in SCOPED_TEXT:
             raise ValueError(f"{action}: last is only for the within of expect_text and expect_no_text; to pick one "
                              "of several matches use nth (0 is the first)")
-        return cls(action=action, target=target, value=value, note=note)
+        return cls(action=action, target=target, value=value, note=note, stable_ms=stable or None)
 
     def to_raw(self) -> dict[str, Any]:
         takes_target, takes_value = ACTIONS[self.action]
@@ -246,6 +295,11 @@ class Step(BaseModel):
             body = {"text": self.value, "within": target}
         else:
             body = self.value
+        if self.stable_ms:
+            if self.action == "expect_hidden":
+                body = {"target": body, "stable_ms": self.stable_ms}
+            else:
+                body = {**(body if isinstance(body, dict) else {"text": body}), "stable_ms": self.stable_ms}
         raw = {self.action: body}
         if self.note:
             raw["note"] = self.note
@@ -352,22 +406,59 @@ def _check_value(action: str, value: Any) -> Any:
         if isinstance(value, str):
             value = {"text": value}
         if not isinstance(value, dict):
-            raise ValueError("wait_until takes {text: ..., timeout_ms: ...} (or no_text, url, target)")
-        unknown = set(value) - {*WAIT_UNTIL_KEYS, "timeout_ms", "every_ms"}
+            raise ValueError("wait_until takes {text: ..., timeout_ms: ...} (or no_text, url, target, settled)")
+        unknown = set(value) - {*WAIT_UNTIL_KEYS, "timeout_ms", "every_ms", "stable_ms"}
         if unknown:
             raise ValueError(f"wait_until does not know {', '.join(sorted(unknown))}; it takes one of "
-                             f"{', '.join(WAIT_UNTIL_KEYS)}, plus timeout_ms")
+                             f"{', '.join(WAIT_UNTIL_KEYS)}, plus timeout_ms and stable_ms")
         named = [k for k in WAIT_UNTIL_KEYS if value.get(k) not in (None, "")]
         if len(named) != 1:
-            raise ValueError("wait_until needs exactly one of text, no_text, url, target")
+            raise ValueError("wait_until needs exactly one of text, no_text, url, target, settled")
         value = dict(value)
         if named[0] == "target":
             value["target"] = Target.parse(value["target"]).model_dump(exclude_none=True, exclude_defaults=True)
+        elif named[0] == "settled":
+            if value["settled"] is not True:
+                raise ValueError("wait_until settled takes true: {settled: true} waits until the app's router stops "
+                                 "changing the address and the page is quiet")
         else:
             value[named[0]] = str(value[named[0]])
         if "timeout_ms" in value:
             value["timeout_ms"] = _millis("wait_until", value["timeout_ms"], MAX_WAIT_UNTIL_MS, "timeout_ms ")
+        if "stable_ms" in value:
+            value["stable_ms"] = _millis("wait_until", value["stable_ms"], MAX_STABLE_MS, "stable_ms ")
         return value
+    if action == "expect_no_failures":
+        # expect_no_failures: [/public/v1, /api/shop/*/live] or {paths: [...], since: scenario|step}
+        paths = value.get("paths") if isinstance(value, dict) else value
+        if isinstance(paths, str):
+            paths = [paths]
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+            raise ValueError("expect_no_failures needs the addresses to watch: expect_no_failures: [/public/v1, "
+                             "/api/shop/*/live] (a path is also a prefix; * matches one part)")
+        since = value.get("since", "scenario") if isinstance(value, dict) else "scenario"
+        if since not in ("scenario", "step"):
+            raise ValueError("expect_no_failures since takes scenario (default) or step")
+        return {"paths": [p.strip() for p in paths[:20]], "since": since}
+    if action == "reload_keeps":
+        # reload_keeps: [TARGET, ...] or {targets: [TARGET, ...], timeout_ms: N}
+        if isinstance(value, dict) and "targets" in value:
+            unknown = set(value) - {"targets", "timeout_ms"}
+            if unknown:
+                raise ValueError(f"reload_keeps takes targets and timeout_ms, not {', '.join(sorted(unknown))}")
+            targets, timeout = value["targets"], value.get("timeout_ms")
+        else:
+            targets, timeout = value, None
+        if isinstance(targets, (str, dict)):
+            targets = [targets]
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("reload_keeps needs the regions to compare: reload_keeps: [{css: '#summary'}, "
+                             "{testid: allergies}] (the page is reloaded and each must show what it showed before)")
+        out: dict[str, Any] = {"targets": [Target.parse(t).model_dump(exclude_none=True, exclude_defaults=True)
+                                           for t in targets[:10]]}
+        if timeout is not None:
+            out["timeout_ms"] = _millis("reload_keeps", timeout, MAX_WAIT_UNTIL_MS, "timeout_ms ")
+        return out
     if action == "command":
         if isinstance(value, str):
             value = {"run": value}
@@ -489,11 +580,14 @@ class Scenario(BaseModel):
     viewport: str = "desktop"
     role: str = ""  # a role declared in the project file (signin.roles); "" = signed out, or the only account
     signed_in: bool = True  # False: starts signed out, and nothing signs in for it (it tests the sign-in itself)
+    fresh: bool = False  # True: no storage or tab of earlier scenarios (a chat widget's saved conversation)
     steps: list[Step]
     setup: list[Step] = Field(default_factory=list)  # run first, like steps
     teardown: list[Step] = Field(default_factory=list)  # run last, also when a step failed
     variables: dict[str, Any] = Field(default_factory=dict)  # ${name} values from the start
     each: list[dict[str, Any]] = Field(default_factory=list)  # one run of the scenario per row (expand_rows)
+    # this scenario's client address (network.client_address): an address, or false for none; unset: the pool's
+    client_address: str | bool | None = None
 
     @property
     def run_steps(self) -> list[Step]:
@@ -550,6 +644,18 @@ class Scenario(BaseModel):
         if not isinstance(signed_in, bool):
             raise ScenarioError("signed_in is true or false (false: the scenario starts signed out and signs in "
                                 "itself, if it needs to)")
+        fresh = data.get("fresh", False)
+        if not isinstance(fresh, bool):
+            raise ScenarioError("fresh is true or false (true: the scenario starts with no storage left by earlier "
+                                "scenarios, in a new tab; a signed-in run stays signed in)")
+        client_address = data.get("client_address")
+        if client_address is not None and client_address is not False:
+            import ipaddress
+
+            try:
+                client_address = str(ipaddress.ip_address(str(client_address).strip()))
+            except ValueError:
+                raise ScenarioError("client_address is an IP address (10.77.0.5), or false to send none") from None
         if not signed_in and str(data.get("role") or "").strip():
             raise ScenarioError("a scenario with a role is signed in as that role; signed_in: false cannot go with it")
         return cls(
@@ -564,6 +670,8 @@ class Scenario(BaseModel):
             variables={str(k): v for k, v in variables.items()},
             each=[{str(k): v for k, v in row.items()} for row in each],
             signed_in=signed_in,
+            fresh=fresh,
+            client_address=client_address,
         )
 
     @classmethod
@@ -582,6 +690,10 @@ class Scenario(BaseModel):
             data["role"] = self.role
         if not self.signed_in:
             data["signed_in"] = False
+        if self.fresh:
+            data["fresh"] = True
+        if self.client_address is not None:
+            data["client_address"] = self.client_address
         if self.variables:
             data["variables"] = self.variables
         if self.each:
@@ -597,8 +709,8 @@ class Scenario(BaseModel):
         return yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True, width=100)
 
 
-SCENARIO_KEYS = {"name", "description", "tags", "viewport", "role", "signed_in", "auto_signin", "steps", "setup",
-                 "teardown", "variables", "each", "id", "enabled", "source", "origin"}
+SCENARIO_KEYS = {"name", "description", "tags", "viewport", "role", "signed_in", "auto_signin", "fresh", "steps", "setup",
+                 "teardown", "variables", "each", "client_address", "id", "enabled", "source", "origin"}
 
 
 def _steps(raw: Any, where: str) -> list[Step]:

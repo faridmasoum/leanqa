@@ -45,7 +45,7 @@ SIDE_EFFECTS = ("seed", "command")  # these change the app's data: the user's co
 
 STATES = ("running", "needs_agent", "needs_user", "paused", "interrupted", "done")
 # How a run ended, the one word used in every report and export.
-OUTCOMES = ("passed", "failed", "interrupted", "cancelled")
+OUTCOMES = ("passed", "failed", "incomplete", "interrupted", "cancelled")
 WAITING_FOR_USER = ("waiting_permission", "waiting_signin")
 WAITING = ("waiting_agent", *WAITING_FOR_USER)
 

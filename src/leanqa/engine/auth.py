@@ -458,6 +458,9 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
         if missing:
             guessing = bool(state.use_code_values(ctx, current, missing))
             missing = [k for k in current.kinds if not state.values.get(k)]
+        if missing and not state.role and _public_goal(ctx, page.url):
+            state.skipped = True
+            return False
         if missing:
             guessing = await _from_agent(ctx, state, current, missing, page.url) or guessing
             missing = [k for k in current.kinds if not state.values.get(k)]
@@ -770,6 +773,27 @@ async def _totp_code(ctx: RunContext, state: AuthState) -> None:
         return
     ctx.add_secret(state.values["otp"])
     ctx.log("using a verification code made from the authenticator secret (TOTP)")
+
+
+GOAL_NEEDS_SIGNIN = re.compile(r"sign ?(in|up)|log ?in|account|admin|dashboard|profile|password|member|role", re.I)
+
+
+def _public_goal(ctx: RunContext, url: str) -> bool:
+    """A goal-driven run on a public start page, with no account or role declared and a goal that says nothing of
+    signing in: a sign-in page met on the way is left alone, nobody is asked (round 14: a public storefront asked
+    for an account)."""
+    goal = str(ctx.options.get("goal") or "")
+    roles = ctx.spec is not None and bool(ctx.spec.signin.roles)
+    if not goal or not ctx.start_public or roles or GOAL_NEEDS_SIGNIN.search(goal):
+        return False
+    if ctx.options.get("given_only"):
+        return False  # only the agent's scenarios run: _not_asking says so with its own notice (R8)
+    ctx.log(f"not signing in at {url}: the start page is public and the goal does not need an account", "info")
+    ctx.notice("signin-not-needed", "A page asked to sign in; the goal is about public pages, so LeanQA did not "
+               "sign in", f"{url} asks to sign in. The start page opened without an account and the goal does not "
+               "mention one, so pages behind sign-in are reported as not tested. Declare a role in leanqa.yml "
+               "(signin.roles) or mention signing in in the goal to test them.", url=url, level="info")
+    return True
 
 
 def _not_asking(ctx: RunContext, url: str) -> bool:

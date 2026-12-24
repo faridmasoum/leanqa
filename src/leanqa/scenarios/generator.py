@@ -6,13 +6,24 @@ Everything here except :func:`plan_with_ai` is free: no model is involved.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 from urllib.parse import urlsplit
 
 from ..ai.router import AiRouter
-from .model import Scenario, ScenarioError
+from .model import Scenario, ScenarioError, Step
 from .reference import DSL_REFERENCE
+
+log = logging.getLogger("leanqa.generator")
+# Actions a planned journey must not end on: with no check after them the run calls the scenario incomplete.
+UNCHECKED_ENDINGS = ("click", "dblclick", "hover", "fill", "select", "check", "uncheck", "upload", "press")
+
+START_PAGE_ONLY: dict[str, Any] = {
+    "name": "Audit the start page", "tags": ["smart", "goal"],
+    "description": "The goal named no known check and no journey, so only the page it points at is audited.",
+    "steps": [{"crawl": {"max_pages": 1, "depth": 0}}],
+}
 
 SMART_PACKS: dict[str, dict[str, Any]] = {
     "explore": {
@@ -74,14 +85,14 @@ GOAL_KEYWORDS: list[tuple[str, list[str], list[str]]] = [
     (r"accessib|a11y|wcag|screen ?reader|contrast|aria", ["keyboard"], ["a11y"]),
     (r"perform|speed|slow|fast|load time|lighthouse|web vitals|lcp|cls", ["slow"], ["perf"]),
     (r"mobile|responsive|phone|tablet|small screen|viewport", ["mobile", "tablet"], []),
-    (r"\bforms?\b|validation|xss|inject|sanitiz|input", ["forms"], []),
+    (r"\bforms?\b|validation|xss|inject|sanitiz|input (fields?|validation)", ["forms"], []),
     (r"broken link|dead link|\blinks?\b|404|not found", ["not_found"], ["links", "images"]),
     (r"\bimages?\b|picture|photo|blurry", [], ["images"]),
     (r"\bseo\b|meta|search engine", [], ["seo"]),
     (r"security|header|cookie|https|csp", [], ["security"]),
     (r"visual|regression|screenshot|pixel|looks? (different|the same)", [], ["visual"]),
     (r"i18n|rtl|translat|locali[sz]|language|encoding|unicode", [], ["i18n"]),
-    (r"console|javascript error|js error|exception|network error|5\d\d", [], []),
+    (r"console|javascript error|js error|exception|network (error|request)|failed requests?|5\d\d", [], []),
     (r"keyboard|focus|tab order", ["keyboard"], []),
     (r"back button|reload|refresh|history", ["resilience"], []),
 ]
@@ -90,8 +101,12 @@ EVERYTHING = re.compile(r"everything|full|complete|whole|entire|all (the )?(test
 FLOW_HINT = re.compile(
     r"log ?in|sign ?(in|up)|register|check ?out|add to cart|purchase|\bclick|\bfill|\btype\b|should (see|show|be|go|redirect)"
     r"|verify that|make sure|\bthen\b|after (i|the user)|user can|can (i|the user)|workflow|\bflow\b|submit(s|ting)? the|creates? an?|"
-    r"search for|upload|delete an?|edit an?", re.I,
+    r"search for|upload|delete an?|edit an?"
+    # Round 14: "a dish can be opened and added to the cart, and the cart shows it" is a journey too.
+    r"|confirm (that|the)|add(s|ed|ing)? (it |them |one |an? \w+ )?to (the |a |my )?(cart|basket|bag|order)"
+    r"|can be (opened|added|bought|ordered|booked|saved|selected)|(cart|basket|bag|page|list) shows", re.I,
 )
+URL_TOKEN = re.compile(r"(?<![\w.])(/[A-Za-z0-9_\-.*{}]+(?:/[A-Za-z0-9_\-.*{}]+)*/?)")
 
 
 def localize_goto(step: dict[str, Any]) -> dict[str, Any]:
@@ -168,7 +183,7 @@ def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
             packs += [p for p in pack_names if p not in packs]
             audits += [a for a in audit_names if a not in audits]
     scenarios: list[Scenario] = []
-    if matched and (audits or not packs):
+    if matched and (audits or not packs) and not (needs_flow and not audits):
         crawl: dict[str, Any] = {"max_pages": 25, "depth": 3}
         if audits:
             crawl["audits"] = audits
@@ -176,9 +191,19 @@ def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
         scenarios.append(Scenario.from_dict({"name": f"Explore the site: {label}", "tags": ["smart", "goal"],
                                              "steps": [{"crawl": crawl}]}))
     scenarios += [Scenario.from_dict(SMART_PACKS[key]) for key in packs]
-    if not scenarios and not needs_flow:  # nothing recognised: do the broad, safe thing
-        scenarios = [Scenario.from_dict(SMART_PACKS["explore"])]
+    if not scenarios and not needs_flow:
+        # A goal that names nothing known audits the page it points at, not the whole site (round 14: a goal
+        # about one storefront became "Explore every page"). The full audit is for an empty goal.
+        log.info("goal names no known check or journey: auditing the start page only")
+        scenarios = [Scenario.from_dict(START_PAGE_ONLY)]
     return scenarios, needs_flow
+
+
+def goal_addresses(goal: str) -> list[str]:
+    """Addresses a goal names ("any failed request to /public/v1 or /api/shop/*/live"), to watch with
+    expect_no_failures."""
+    found = [m.rstrip("/.").replace("{id}", "*") or "/" for m in URL_TOKEN.findall(goal or "")]
+    return list(dict.fromkeys(p for p in found if len(p) > 1))
 
 
 def project_brief(project: dict[str, Any], limit: int = 2500) -> str:
@@ -226,22 +251,54 @@ def parse_plan(answer: Any) -> list[Scenario]:
     out: list[Scenario] = []
     for item in answer if isinstance(answer, list) else []:
         try:
-            out.append(Scenario.from_dict(item))
+            scenario = Scenario.from_dict(item)
         except ScenarioError:
             continue
+        last = scenario.steps[-1].action if scenario.steps else ""
+        if last in UNCHECKED_ENDINGS:
+            # A journey that ends on a click proves nothing: the run would call it incomplete. Left out, so the
+            # model is asked again (accept= in plan_with_ai) rather than such a plan being run.
+            log.info("planned scenario %r left out: it ends on %s, with no check after it", scenario.name, last)
+            continue
+        out.append(scenario)
     return out
 
 
+JOURNEY_SPLIT = re.compile(r"\s*(?:[,;]|(?<=[.!?])\s+|\bthen\b|\band then\b)\s*", re.I)
+
+
+def journey_stub(goal: str, start: str = "/") -> str:
+    """A scenario to fill in, written from the goal: open the start page, one commented line per part of the
+    journey the goal names, and a check to end on. For an agent when LeanQA has no model to plan the steps."""
+    parts = [p.strip(" .") for p in JOURNEY_SPLIT.split(goal or "") if p and p.strip(" .")]
+    journey = [p for p in parts if FLOW_HINT.search(p)] or parts[:1]
+    name = (journey[0] if journey else "Journey")[:60].replace(":", " -")
+    lines = [f"name: {name}", "steps:", f"  - goto: {start or '/'}"]
+    for part in journey[:8]:
+        lines.append(f"  # {part}: click: {{role: button, name: ...}}, fill: {{target: {{label: ...}}, value: ...}}")
+        lines.append("  #   then a check of what it leads to: expect_text: ..., expect_visible: {role: dialog}")
+    lines.append('  - expect_text: "..."   # what the journey should end on')
+    watched = goal_addresses(goal)
+    if watched:
+        lines.append(f"  - expect_no_failures: [{', '.join(watched)}]   # the addresses your goal names")
+    return "\n".join(lines)
+
+
 async def plan_with_ai(router: AiRouter, project: dict[str, Any], goal: str, *, run_id: str = "",
-                       max_scenarios: int = 5) -> list[Scenario]:
-    """Ask the cheapest capable model (then the next, then the requesting agent) for flow scenarios."""
+                       max_scenarios: int = 5, paths: list[str] | None = None) -> list[Scenario]:
+    """Ask the cheapest capable model (then the next, then the requesting agent) for flow scenarios. ``paths``:
+    the pages the caller limited the run to; every journey starts on one of them."""
+    within = (f"Start every scenario with goto to one of these pages and stay on them and the pages they lead to: "
+              f"{', '.join(paths)}.\n" if paths else "")
     prompt = (
         f"Write up to {max_scenarios} browser test scenarios for this web application.\n"
-        f"Goal: {goal or 'Cover the most valuable user journeys.'}\n\n"
+        f"Goal: {goal or 'Cover the most valuable user journeys.'}\n{within}\n"
         f"Application:\n{project_brief(project) or 'No details known; start at / and use visible text.'}\n\n"
         f"Scenario format:\n{DSL_REFERENCE}\n"
         "Rules: only user journeys (the crawl and audits already run separately); use targets that exist "
-        "in the application description when possible; 3-10 steps each; end with an assertion.\n"
+        "in the application description when possible; 3-10 steps each; end with an assertion; assert only text "
+        "the application description shows, and for an amount check the number and the name as separate "
+        "expect_text steps (the app may write “40 × Kebab” where you would write “Kebab x40”).\n"
         'Answer with JSON only: {"scenarios": [{"name": "...", "steps": [...]}]}'
     )
     answer = await router.ask_text(
@@ -249,9 +306,14 @@ async def plan_with_ai(router: AiRouter, project: dict[str, Any], goal: str, *, 
         accept=lambda text: bool(parse_plan(text)),
     )
     scenarios = parse_plan(answer) if answer else []
+    watched = goal_addresses(goal)
     for scenario in scenarios:
         if "ai" not in scenario.tags:
             scenario.tags.append("ai")
+        if watched and not any(step.action == "expect_no_failures" for step in scenario.steps):
+            # The addresses the goal names are checked at the end of each journey, not only in the crawl.
+            scenario.steps.append(Step.parse({"expect_no_failures": watched}))
+            log.info("planned scenario %r: watches %s for failed requests", scenario.name, watched)
     return scenarios[:max_scenarios]
 
 

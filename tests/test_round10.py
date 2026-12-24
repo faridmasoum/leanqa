@@ -213,7 +213,9 @@ async def test_a_fill_by_label_never_lands_on_a_link_that_mentions_the_label(cor
     started = await core.start_run(project_id, scenarios=[Scenario.from_yaml(text)])
     await core.wait_run(started["id"], timeout=120)
     assert "(no field labelled “Email preferences”" in failed_step(core.run_detail(started["id"]))["error"]
-    text = "name: Name\nsteps:\n  - goto: /profile\n  - fill: {target: {label: Full name}, value: Ada}\n"
+    # Changed in round 14: ends with a check, as a run with an unchecked last action is now incomplete (R14-10).
+    text = ("name: Name\nsteps:\n  - goto: /profile\n  - fill: {target: {label: Full name}, value: Ada}\n"
+            "  - expect_value: {target: {label: Full name}, value: Ada}\n")
     started = await core.start_run(project_id, scenarios=[Scenario.from_yaml(text)])
     await core.wait_run(started["id"], timeout=120)
     assert core.run_detail(started["id"])["status"] == "passed"

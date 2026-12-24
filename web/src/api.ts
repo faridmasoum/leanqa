@@ -3,18 +3,19 @@
 export type Severity = "critical" | "high" | "medium" | "low" | "info";
 export type IssueKind =
   | "console" | "network" | "a11y" | "layout" | "image" | "link" | "form" | "security" | "seo" | "perf"
-  | "i18n" | "visual" | "assertion" | "locator" | "coverage" | "overlay" | "interaction" | "load";
+  | "i18n" | "visual" | "assertion" | "locator" | "coverage" | "overlay" | "interaction" | "api" | "load"
+  | "environment" | "state";
 export type IssueStatus = "open" | "ignored" | "fixed";
 export type RunStatus =
   | "queued" | "starting" | "running" | "waiting_permission" | "waiting_agent" | "waiting_signin" | "paused"
-  | "passed" | "failed" | "cancelled" | "interrupted";
+  | "passed" | "failed" | "incomplete" | "cancelled" | "interrupted";
 export type StepStatus = "running" | "passed" | "healed" | "failed" | "skipped" | "not_reached";
 export type ScenarioSource = "project-test" | "smart" | "ai" | "agent" | "manual";
 
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low", "info"];
 export const ISSUE_KINDS: IssueKind[] = [
   "console", "network", "a11y", "layout", "image", "link", "form", "security", "seo", "perf", "i18n", "visual",
-  "assertion", "locator", "coverage", "overlay", "interaction",
+  "assertion", "locator", "coverage", "overlay", "interaction", "api", "load", "environment", "state",
 ];
 export const ACTIVE_STATUSES: RunStatus[] = [
   "queued", "starting", "running", "waiting_permission", "waiting_agent", "waiting_signin", "paused",
@@ -263,7 +264,7 @@ export interface Question {
   project_id: string;
   purpose: string;
   question: string;
-  status: "pending" | "answered" | "expired";
+  status: "pending" | "answered" | "declined" | "expired";
   answer: string;
   created_at: number;
 }
@@ -345,6 +346,24 @@ export interface LoadStats {
   changes?: LoadChange[];
   result?: LoadResult | null;
 }
+
+/** The kinds of load test, in the order the server lists them. */
+export type LoadKind = "smoke" | "load" | "stress" | "spike" | "soak" | "burst";
+
+/** Body of POST /api/projects/{id}/load. Empty users or duration_s: the kind's default. */
+export interface LoadStartBody {
+  kind: LoadKind;
+  users?: number;
+  duration_s?: number;
+  paths?: string[];
+  /** The person agreed to load a host that is not local, or to writes. */
+  user_confirmed: boolean;
+}
+
+export interface LoadKindInfo { kind: LoadKind; help: string; users: number; duration_s: number }
+
+/** GET /api/load/defaults: duration_s is 0 for a burst (it has rounds, not a duration). */
+export interface LoadDefaults { kinds: LoadKindInfo[]; max_users: number; max_duration_s: number }
 
 export interface LoadAdjust { users?: number; rps?: number; extend_s?: number; next_stage?: boolean }
 
@@ -496,6 +515,7 @@ export type LiveEvent = EventBase & (
   | { type: "permission.request"; project_id: string; permission: Permission }
   | { type: "permission.answered"; permission_id: string; allowed: boolean }
   | { type: "question"; project_id: string; question: Question }
+  | { type: "question.answered"; question_id: string; status: "answered" | "declined" | "expired" }
   | { type: "signin.request"; project_id: string; request: SignInRequest }
   | { type: "notice"; notice: Notice }
   | { type: "signin.answered"; request_id: string }
@@ -597,6 +617,9 @@ export const api = {
 
   startRun: (projectId: string, body: { scenario_ids?: string[]; ai_mode?: AiMode; headless?: boolean; auto_approve?: boolean } = {}) =>
     request<Run>("POST", `/api/projects/${enc(projectId)}/runs`, body),
+  startLoadTest: (projectId: string, body: LoadStartBody) =>
+    request<Run>("POST", `/api/projects/${enc(projectId)}/load`, body),
+  loadDefaults: () => request<LoadDefaults>("GET", "/api/load/defaults"),
   runs: (params: { project_id?: string; limit?: number } = {}) => request<Run[]>("GET", `/api/runs${q(params)}`),
   run: (id: string) => request<RunDetail>("GET", `/api/runs/${enc(id)}`),
   runEvents: (id: string) => request<LiveEvent[]>("GET", `/api/runs/${enc(id)}/events`),

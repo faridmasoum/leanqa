@@ -114,6 +114,12 @@ async def execute_load(ctx: RunContext, browser: Any) -> dict[str, Any]:
     test = LoadTest(spec, ctx.base_url, stages, targets=spec.targets, cookies=cookies,
                     max_users=ctx.settings.load_max_users, is_paused=lambda: ctx.paused is not None,
                     cancelled=ctx.cancelled, on_tick=on_tick, probe=probe)
+    address_spec = ctx.spec.network.client_address if ctx.spec is not None else None
+    if address_spec is not None:  # one client address per virtual visitor (network.client_address)
+        from ..engine.client_address import AddressPool
+
+        test.client_header, test.client_pool = address_spec.header, AddressPool(address_spec.pool, ctx.run_id)
+        ctx.log(f"load test: each visitor sends its own {address_spec.header} from {address_spec.pool}")
     ctx.load_test = test
     try:
         result = await test.run()

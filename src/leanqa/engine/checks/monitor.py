@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
 import re
 import time
 from dataclasses import dataclass, field
@@ -16,12 +17,23 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import ConsoleMessage, Page, Request, Response
 
-from ..context import RunContext, url_key
+from ..context import GATEWAY_STATUSES, RunContext, url_key
 from ..netwatch import NetWatch
 
 # A post to a sign-in or sign-out address starts or ends a session: listed with the writes, not a data change.
 SIGNIN_WRITE = re.compile(r"(^|/)(wp-login|log[-_]?in|log[-_]?out|sign[-_]?in|sign[-_]?out|signon|session|"
                           r"sanctum/csrf-cookie|otp|two[-_]?factor|2fa|mfa)(/|$|\.)", re.I)
+# A "session" inside a versioned API namespace (/wp-json/chat/v1/session: a visitor starting a chat) is the app's
+# own resource, not the account's sign-in.
+APP_SESSION = re.compile(r"(/wp-json/|[?&]rest_route=|/v\d+/).*(^|/)session(/|$)", re.I)
+
+
+def signin_write(path: str) -> bool:
+    """Does a write to this path start or end the account's session?"""
+    match = SIGNIN_WRITE.search(path)
+    if not match:
+        return False
+    return not (match.group(2).lower() == "session" and APP_SESSION.search(path))
 
 NOISE = ("favicon.ico",)
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -30,6 +42,9 @@ UNREACHABLE = ("ERR_CONNECTION_REFUSED", "ERR_NAME_NOT_RESOLVED", "ERR_ADDRESS_U
                "NS_ERROR_CONNECTION_REFUSED", "Could not connect")
 SIGNED_OUT = re.compile(r"unauthenticated|unauthori[sz]ed|not authenticated|\b401\b|token (is )?(missing|expired)", re.I)
 DOC_TYPES = {"document", "script", "stylesheet", "xhr", "fetch"}
+
+
+ENDPOINTS_HEAD = "Refused endpoints:\n"  # the list one refused-session issue keeps of the API's endpoints
 
 
 @dataclass
@@ -104,6 +119,14 @@ class PageMonitor:
             finding.details["third_party"] = True
             finding.details["source_root"] = root
             finding.rule = f"third-party:{finding.kind}:{root}"
+            inferred = self.ctx.inferred_scope
+            if inferred and plugin_folder(source):
+                # No scope.scripts: the plugin under test is known from its code, and this script is not in it.
+                finding.details["scope_inferred"] = inferred
+                finding.description += (f"\n\nscope.scripts is empty, so LeanQA took the plugin under test from its "
+                                        f"code ({inferred}); this script is outside it. Set scope.scripts in "
+                                        "leanqa.yml to decide yourself.")
+                self.ctx.log(f"third party by the inferred scope {inferred}: {root}")
         if self.ctx.action:
             finding.details.setdefault("after_action", self.ctx.action)
             if not finding.description.endswith(self.ctx.action):
@@ -121,8 +144,14 @@ class PageMonitor:
             entry = {"method": request.method, "url": request.url[:300], "path": urlsplit(request.url).path,
                      "status": None, "scenario": self.ctx.scenario, "role": self.ctx.role or "",
                      "action": self.ctx.action or self.ctx.current_step or "",
-                     "signin": bool(self.ctx.signing_in or SIGNIN_WRITE.search(urlsplit(request.url).path)),
+                     "signin": bool(self.ctx.signing_in or signin_write(urlsplit(request.url).path)),
                      "at": round(time.time(), 3)}
+            # An analytics beacon (sendBeacon, a ping, a keepalive post to /trail or /collect) records a visit,
+            # it changes no data: listed apart (round 14: /trail beacons were counted as writes).
+            entry["beacon"] = request.resource_type == "ping" or bool(BEACON_PATH.search(entry["path"]))
+            # Sent by a signed-out visitor (a chat started, a cart filled): public, nobody's account was used.
+            entry["public"] = (not entry["signin"] and not entry["beacon"] and not self.ctx.signed_in
+                               and not self.ctx.role)
             self.ctx.writes.append(entry)
             self._writes[request] = entry
 
@@ -223,6 +252,8 @@ class PageMonitor:
         if request.resource_type in ("document", "xhr", "fetch"):
             if status < 400:
                 self.ctx.answered_ok.add((request.method, urlsplit(response.url).path or "/"))
+                if (not self.ctx.signed_in or self.ctx.signed_out_scenario) and request.resource_type != "document":
+                    self.ctx.called_signed_out.add(urlsplit(response.url).path or "/")
             self.ctx.responses.append({"method": request.method, "url": response.url, "status": status,
                                        "path": urlsplit(response.url).path or "/", "t": time.time()})
         if status < 400 or any(noise in response.url for noise in NOISE):
@@ -235,6 +266,11 @@ class PageMonitor:
         if request.resource_type == "document" and request.frame == self.page.main_frame and \
                 status in self.ctx.expected_status.get(url_key(response.url), ()):
             return  # the scenario said this page must answer with this status (goto expect_status)
+        if self.ctx.opening and request.resource_type == "document" and request.frame == self.page.main_frame \
+                and status in GATEWAY_STATUSES:
+            self.ctx.log(f"HTTP {status} from a gateway on {_short(response.url)} while opening it: retried by the "
+                         "step, not an app issue")
+            return
         rtype = request.resource_type
         retry_after = None
         try:
@@ -313,7 +349,7 @@ class PageMonitor:
                 "network", "medium", f"The API refuses the signed-in session ({origin})",
                 f"{self._who_signed_in()} signed in, but requests to the API still get HTTP {status}. Usually the "
                 "session token is not sent, has expired, or belongs to an account without access. Pages that depend "
-                f"on this data were tested without it.\n\nRefused endpoints:\n{listing}",
+                f"on this data were tested without it.\n\n{ENDPOINTS_HEAD}{listing}",
                 self.page.url, {"resource": response.url, "status": status, "endpoints": self.denied[origin]},
                 fingerprint=f"denied-signed|{origin}",
             )
@@ -414,7 +450,7 @@ class PageMonitor:
                "origin, not *); " if cross else "the requests send the headers the API expects (Origin or Referer, "
                "X-XSRF-TOKEN); ")
             + "the session cookie's Domain, Secure and SameSite fit this address. Pages that depend on this data "
-            f"were tested without it.\n\nRefused endpoints:\n{listing}{kept}")
+            f"were tested without it.\n\n{ENDPOINTS_HEAD}{listing}{kept}")
 
     def _add_answer(self, request: Request, response: Response, finding: Finding) -> None:
         """Add a finding about a refused answer, with what the server said in it."""
@@ -477,6 +513,9 @@ class PageMonitor:
         if any(noise in request.url for noise in NOISE) or request.url.startswith(("data:", "blob:", "chrome-extension:")):
             return
         rtype = request.resource_type
+        # Kept for expect_no_failures: a request that got no answer at all is a failure of its address.
+        self.ctx.failed_requests.append({"method": request.method, "url": request.url, "reason": reason[:120],
+                                         "at": time.time()})
         first = request
         while first.redirected_from is not None:
             first = first.redirected_from
@@ -640,7 +679,33 @@ class PageMonitor:
                 rule=finding.rule,
             )
             added += issue is not None
+            if issue is None:
+                self._list_more_endpoints(finding)
         return added
+
+    def _list_more_endpoints(self, finding: Finding) -> None:
+        """A refused-session finding is one issue per API, with the endpoints listed. When the issue was stored
+        before every endpoint had answered (a check between two answers of the same page), the later finding is
+        a duplicate and was dropped whole, so the issue named only the endpoints seen first. Add the new ones."""
+        endpoints = finding.details.get("endpoints")
+        known = self.ctx.issues.get(hashlib.sha1((finding.fingerprint or "").encode()).hexdigest()[:16])
+        if not endpoints or not known or ENDPOINTS_HEAD not in known["description"]:
+            return
+        head, tail = known["description"].split(ENDPOINTS_HEAD, 1)
+        listed = []
+        for line in tail.splitlines():
+            if not line.startswith("- "):
+                break
+            listed.append(line)
+        rest = tail[len("\n".join(listed)):]
+        more = [line for line in (self.ctx.redact(f"- {e}") for e in endpoints[:40]) if line not in listed]
+        if not more:
+            return
+        known["description"] = (head + ENDPOINTS_HEAD + "\n".join(listed + more) + rest)[:4000]
+        known["details"]["endpoints"] = [line[2:] for line in listed + more]
+        self.ctx.db.update("issues", known["id"], {"description": known["description"], "details": known["details"]})
+        self.ctx.log(f"refused endpoints seen after the issue was stored were added to it: "
+                     f"{', '.join(line[2:] for line in more)}")
 
 
 def _is_json(response: Response) -> bool:
@@ -664,6 +729,10 @@ def request_keys(request: Request) -> list[str]:
     if isinstance(data, list) and data and isinstance(data[0], dict):
         return [str(k) for k in data[0]][:40]
     return []
+
+
+BEACON_PATH = re.compile(r"(^|/)(trail|track(ing|er)?|collect|analytics|beacon|telemetry|pixel|stats?|"
+                         r"metrics|event-log|rum|vitals)(/|$|\.)", re.I)
 
 
 def request_matches(expected: dict[str, Any], method: str, url: str, status: int | None) -> bool:

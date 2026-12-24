@@ -77,6 +77,7 @@ name: Click heals
 steps:
   - goto: /order
   - click: {role: button, name: "Edit order"}
+  - expect_url: /order
 """)
     results = by_name(detail)
     for name in ("Wait for", "Visible"):
@@ -212,7 +213,8 @@ async def test_the_audits_setting_narrows_the_checks_named_in_the_scope_line(cor
     assert not [i for i in detail["issues"] if i["kind"] in ("seo", "perf", "i18n")]
     scope = next(line for line in run_report(core, started["id"], "http://panel").splitlines()
                  if line.startswith("SCOPE:"))
-    assert "checks: a11y, layout, clicks" in scope and "seo" not in scope, scope
+    # the scenario given with the scope is named first (R12-2), then the checks the audits setting leaves
+    assert "checks: scenarios (1), a11y, layout, clicks" in scope and "seo" not in scope, scope
     assert scope.startswith("SCOPE: /login + pages the scenarios visited (") and "/order" in scope, scope
 
 

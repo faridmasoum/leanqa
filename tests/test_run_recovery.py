@@ -47,9 +47,12 @@ def test_one_server_per_data_folder(tmp_path):
 
 
 def test_a_restart_waits_for_the_server_that_is_stopping(tmp_path):
-    stopped = _listening()
+    # It no longer serves its port, but still holds the lock for a moment while it shuts down. The port stays bound
+    # (never listening) for the whole test: a closed one can be handed to another test's server, and the holder
+    # would then look like a server that still answers.
+    stopped = socket.socket()
+    stopped.bind(("127.0.0.1", 0))
     port = stopped.getsockname()[1]
-    stopped.close()  # it no longer serves its port, but still holds the lock for a moment while it shuts down
     first = ServerLock(tmp_path)
     first.acquire(port=port, host="127.0.0.1")
     threading.Timer(1.0, first.release).start()

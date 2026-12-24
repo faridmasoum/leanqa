@@ -22,7 +22,7 @@ Command-line options (`--port`, `--ai`, `--headed`, ...) apply to that command o
 | `LEANQA_PORT` | `7878` | Port of the panel, the API and the MCP endpoint. |
 | `LEANQA_HOME` | `~/.leanqa` | Data folder (database, screenshots, baselines). |
 | `LEANQA_ALLOWED_HOSTS` | (empty) | Extra host names allowed to reach the server, comma separated (for example a name you gave the machine on your LAN). `*` allows any host. |
-| `LEANQA_PROJECTS_ROOT` | (none) | Restricts the panel's folder picker to this folder (set to `/projects` in Docker). |
+| `LEANQA_PROJECTS_ROOT` | (none) | Restricts the panel's folder picker to this folder and refuses a project folder outside it, whether it comes from the panel, the API or an agent (set to `/projects` in Docker). |
 | `LEANQA_OPEN_BROWSER` | `true` | Open the panel in your browser when `leanqa up` starts. |
 | `LEANQA_NOTIFY` | `true` | Show a desktop notification (macOS, Linux, Windows) when a run waits for you: sign-in details, a permission, a question. The panel also opens the prompt by itself, puts the cursor in it, blinks its tab title and plays a short tone (switch off in the prompt). Runs a coding agent started stay quiet: their requests go to that agent, and the panel only lists them (under the bell and on the run's page), where you can still answer instead. |
 
@@ -35,6 +35,10 @@ Command-line options (`--port`, `--ai`, `--headed`, ...) apply to that command o
 | `LEANQA_SHOW_BAR` | `true` | **panel.** The testing bar in the tested page (progress, Pause / Cancel / Hide). `false`: progress only in the panel. |
 | `LEANQA_LOCK_INPUT` | `true` | **panel.** Keep the visible test window watch-only during a run: your mouse, wheel and keyboard do not reach its tab, so they cannot disturb the test (the page looks the same). Pausing the run gives the window back until it resumes; it is yours again when the run ends. While locked, the testing bar's buttons cannot be clicked either: pause or cancel in the panel. |
 | `LEANQA_MAX_PARALLEL` | `2` | **panel.** How many runs may use a browser at the same time. More runs wait in the queue. |
+| `LEANQA_WINDOW_IDLE_S` | `300` | A project's test window closes this many seconds after its last run ended; the next run opens it again. `0` keeps it open until the server stops. |
+| `LEANQA_RESUME_AFTER_RESTART_S` | `3600` | A run that a stop of the server interrupted (not a crash) runs on by itself when the server starts again, if it stopped within this many seconds. `0`: never; `leanqa resume RUN` does it by hand. |
+| `LEANQA_LOAD_MAX_USERS` | `200` | Hard limit on simulated visitors in one load test, whatever an agent or a project file asks. Set only in LeanQA's own environment. |
+| `LEANQA_LOAD_MAX_DURATION_S` | `1800` | Hard limit on the length of one load test, in seconds, whatever an agent or a project file asks. Set only in LeanQA's own environment. |
 | `LEANQA_STEP_TIMEOUT_MS` | `8000` | **panel.** How long a step waits for an element or an assertion. |
 | `LEANQA_NAV_TIMEOUT_MS` | `30000` | How long a page load may take. |
 | `LEANQA_PAGE_DELAY_MS` | `500` | Pause between pages and form submissions, so the app under test is not flooded. LeanQA doubles it by itself (up to 10 s) when the app answers HTTP 429. |
@@ -102,12 +106,13 @@ Each project has its own settings, edited in the panel (project page) or with
 | `field_wait_ms` | (global) | How long one form field may wait for the requests it starts, for this project only. |
 | `ai_mode`, `ai_budget_usd`, `agent_max_questions` | (global) | AI use for this project only. |
 | `headless`, `show_bar`, `lock_input`, `step_timeout_ms`, `nav_timeout_ms` | (global) | Browser behaviour for this project only. |
+| `signin_from_code` | `true` | On a local app (`localhost`, `127.0.0.1`, `*.test`, ...), try the accounts, fixed verification code and invite code found in the project's seeders, config and tests before asking. See [scenarios.md](scenarios.md#signing-in). |
+| `form_values` | (none) | Test values by field: a word of the field's name or label → the value to type. Used before anything generated. |
+| `testid_attribute` | (none) | The attribute the app writes its test ids in, for example `data-test` or `data-cy`. Unset: LeanQA tries `data-testid`, then `data-test`, `data-cy`, `data-qa` and `data-test-id`. |
 
 Values are checked when saved: an unknown key or a wrong value is refused with the allowed values.
 Coding agents read and change them with `get_settings` and `update_project_settings` (MCP); other
 projects keep their own.
-| `signin_from_code` | `true` | On a local app (`localhost`, `127.0.0.1`, `*.test`, ...), try the accounts, fixed verification code and invite code found in the project's seeders, config and tests before asking. See [scenarios.md](scenarios.md#signing-in). |
-| `form_values` | (none) | Test values by field: a word of the field's name or label → the value to type. Used before anything generated. |
 
 The project's URL and start command are fields of the project itself (also editable in the panel).
 

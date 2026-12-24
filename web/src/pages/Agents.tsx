@@ -5,11 +5,18 @@ import { CodeBlock, CopyButton, Loading, PageHeader, Section, Tabs } from "../co
 import { useApp } from "../context";
 import { useDocumentTitle } from "../lib/hooks";
 
-type Client = "cursor" | "windsurf" | "vscode" | "codex" | "gemini" | "stdio";
+type Client = "cli" | "cursor" | "windsurf" | "vscode" | "codex" | "gemini" | "stdio";
 
+// Keep in step with CLIENTS in src/leanqa/agents.py (tests/test_round15.py compares them).
 function snippets(mcpUrl: string): Record<Client, { file: string; code: string; note: string }> {
   const json = (value: unknown) => JSON.stringify(value, null, 2);
   return {
+    cli: {
+      file: ".mcp.json (in your project), or run: leanqa install-mcp",
+      code: json({ mcpServers: { leanqa: { type: "http", url: mcpUrl } } }),
+      note: "This client reads MCP servers when a session starts: restart the session (or run /mcp) after adding it. " +
+        "For every folder: leanqa install-mcp --scope user. Not visible? Run: leanqa doctor",
+    },
     cursor: {
       file: ".cursor/mcp.json (in your project) or ~/.cursor/mcp.json",
       code: json({ mcpServers: { leanqa: { url: mcpUrl } } }),
@@ -44,6 +51,7 @@ function snippets(mcpUrl: string): Record<Client, { file: string; code: string; 
 }
 
 const CLIENTS: { id: Client; label: string }[] = [
+  { id: "cli", label: "CLI agent (.mcp.json)" },
   { id: "cursor", label: "Cursor" },
   { id: "windsurf", label: "Windsurf" },
   { id: "vscode", label: "VS Code (Copilot)" },
@@ -55,7 +63,7 @@ const CLIENTS: { id: Client; label: string }[] = [
 export default function AgentsPage() {
   useDocumentTitle("Agents");
   const { meta, questions } = useApp();
-  const [client, setClient] = useState<Client>("cursor");
+  const [client, setClient] = useState<Client>("cli");
   if (!meta) return <Loading />;
   const s = snippets(meta.mcp_url)[client];
   const curl = `curl -s -X POST ${meta.panel_url}/api/agent/test \\

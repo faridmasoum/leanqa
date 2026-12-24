@@ -6,6 +6,7 @@ The web panel, the command line and the MCP server are thin layers over :class:`
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shlex
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,7 +26,7 @@ import httpx
 
 from . import launcher, notify, project_settings, projectfile, serverlock
 from .ai.router import AiRouter
-from .analyzer import analyze_project
+from .analyzer import analyze_project, code_changed_at
 from .analyzer.ai_resolve import resolve_with_ai
 from .analyzer.data_hints import find_data
 from .analyzer.detect import walk
@@ -49,6 +51,7 @@ EDITABLE_SETTINGS = {
 }
 NO_MODEL_AGENT_QUESTIONS = 20  # with no text model the agent is the only one who can decide: it may be asked more
 SIGNIN_KINDS = ("identifier", "password", "otp", "extra")
+SERVER_STOPPED = "the LeanQA server stopped during this run"  # a stop, not a crash: the next start runs it on
 ACTIVE = ("queued", "starting", "running", "waiting_permission", "waiting_agent", "waiting_signin", "paused")
 PERMISSION_TIMEOUT_S = 900
 # Tags of the scenarios LeanQA writes itself (smart packs and goal crawls, a scope's crawl, changed pages, journeys a
@@ -199,14 +202,92 @@ def _without_empty(item: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in item.items() if not (v is None or (isinstance(v, str | list | dict) and not v))}
 
 
+def _element_changes(issues: list[dict[str, Any]], known: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Issues seen before whose affected elements changed: which were fixed, which remain, which are new. Only for
+    issues that keep every element (accessibility issues since round 11)."""
+    out = []
+    for issue in issues:
+        before = known.get(issue["stable"] or issue["fingerprint"])
+        now_elements = (issue.get("details") or {}).get("all_elements")
+        then_elements = ((before or {}).get("details") or {}).get("all_elements")
+        if before is None or now_elements is None or then_elements is None:
+            continue
+        fixed = [e for e in then_elements if e not in now_elements]
+        added = [e for e in now_elements if e not in then_elements]
+        if fixed or added:
+            out.append({"ref": issue.get("ref") or "", "title": issue["title"], "url": issue["url"],
+                        "fixed_elements": fixed, "remaining": now_elements, "added": added,
+                        "since_run": before.get("run_id") or ""})
+    return out
+
+
+_TRUE_WORDS = {"true", "1", "yes", "on"}
+_FALSE_WORDS = {"false", "0", "no", "off"}
+
+
+def _as_bool(key: str, value: Any) -> bool:
+    """A boolean setting as the panel or an agent may send it. A non-empty string such as "false" is not truthy
+    here: it is read for what it says, and anything unclear is refused rather than guessed."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        word = "true" if value else "false"
+    elif isinstance(value, str) and value.strip().lower() in _TRUE_WORDS | _FALSE_WORDS:
+        word = value.strip().lower()
+    else:
+        raise ValueError(f"{key} must be true or false (also accepted: 1/0, yes/no, on/off), got {value!r}")
+    return word in _TRUE_WORDS
+
+
+class _RunGate:
+    """Lets at most ``limit()`` runs in at once. The limit is read every time a run asks to come in, and waiting runs
+    are woken by ``wake()`` when it changes, so a settings change never leaves two counters (the old and the new one)
+    that each allow the full number. A lowered limit takes effect as runs finish; no run is cancelled."""
+
+    def __init__(self, limit: Callable[[], int]) -> None:
+        self._limit = limit
+        self.active = 0
+        self._waiters: list[asyncio.Future[None]] = []
+
+    @property
+    def waiting(self) -> int:
+        return len(self._waiters)
+
+    def has_room(self) -> bool:
+        return self.active < max(1, int(self._limit()))
+
+    def wake(self) -> None:
+        for waiter in self._waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    async def __aenter__(self) -> None:
+        while not self.has_room():
+            waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiters.append(waiter)
+            try:
+                await waiter
+            except BaseException:
+                self.wake()  # a wake-up meant for this run must not be lost when it is cancelled
+                raise
+            finally:
+                self._waiters.remove(waiter)
+        self.active += 1
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.active -= 1
+        self.wake()
+
+
 class LeanQA:
     def __init__(self, settings: Settings | None = None, db: Database | None = None):
         self.base_settings = settings or get_settings()
         self.db = db or get_db()
+        self._site_locks: dict[str, asyncio.Lock] = {}  # shared.lock: runs against one address take turns
         self.hub = Hub()
         self.db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.browser = BrowserManager(self.settings)
-        self._gate: asyncio.Semaphore | None = None
+        self._gate = _RunGate(lambda: self.settings.max_parallel)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self.contexts: dict[str, RunContext] = {}
         self._waiters: dict[str, asyncio.Future[Any]] = {}
@@ -223,6 +304,7 @@ class LeanQA:
         self.api_url = ""  # where the panel and its API answer, once the server runs (the test bar's buttons use it)
         self._before_pause: dict[str, str] = {}  # run id -> its status when it was paused
         self._pauses_told: dict[str, float] = {}  # run id -> the pause the agent was last told about
+        self._requests_shown: dict[str, int] = {}  # request id -> how many reports showed it unanswered
         # run id -> secret values given for that run only (run_project/test_website ``secrets``): kept in memory,
         # never in the run's stored options, dropped when the run starts using them.
         self._run_secrets: dict[str, dict[str, str]] = {}
@@ -322,16 +404,38 @@ class LeanQA:
         return self.base_settings.model_copy(update=overrides) if overrides else self.base_settings
 
     def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        # Every value is checked and converted before the first one is stored: a call that is refused stores nothing.
+        pending: list[tuple[str, str]] = []
+        notes: list[str] = []
         for key, value in values.items():
             caster = EDITABLE_SETTINGS.get(key)
             if caster is None:
                 continue
-            if key == "ai_mode" and value not in ("off", "minimal", "full"):
-                raise ValueError("ai_mode must be off, minimal or full")
-            stored = ("true" if value else "false") if caster is bool else str(caster(value))
+            try:
+                if key == "ai_mode" and value not in ("off", "minimal", "full"):
+                    raise ValueError("ai_mode must be off, minimal or full")
+                if caster is bool:
+                    flag = _as_bool(key, value)
+                    if not isinstance(value, bool):  # a string or 0/1: say how it was read
+                        notes.append(f"settings: {key}={value!r} read as {str(flag).lower()}")
+                    stored = "true" if flag else "false"
+                else:
+                    stored = str(caster(value))
+            except ValueError as exc:
+                if pending:
+                    serverlock.log(self.settings.home, f"settings: {key} refused ({exc}); the {len(pending)} earlier "
+                                   f"value(s) of this call ({', '.join(k for k, _ in pending)}) were not stored")
+                raise
+            pending.append((key, stored))
+        for key, stored in pending:
             self.db.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", [key, stored])
+        for note in notes:
+            serverlock.log(self.settings.home, note)
         self.browser.settings = self.settings
-        self._gate = None
+        if "max_parallel" in values:  # runs already waiting see the new limit now, not at the next run
+            self._gate.wake()
+            serverlock.log(self.settings.home, f"settings: at most {max(1, self.settings.max_parallel)} runs at "
+                           f"once now ({self._gate.active} inside, {self._gate.waiting} waiting)")
         return self.settings.public_dict()
 
     def router(self, settings: Settings | None = None) -> AiRouter:
@@ -362,6 +466,7 @@ class LeanQA:
         path = str(Path(path).expanduser().resolve()) if path else ""
         if not path and not base_url:
             raise ValueError("give a project folder, a URL, or both")
+        self._inside_projects_root(path)
         if path and not Path(path).is_dir():
             raise ValueError(f"folder not found: {path}")
         analysis: dict[str, Any] = {}
@@ -395,9 +500,27 @@ class LeanQA:
 
     def find_project_by_url(self, base_url: str) -> dict[str, Any] | None:
         """The project served at this address that was tested last (several checkouts can share a port)."""
+        base = base_url.rstrip("/")
+        # A project stored with a path on the address (http://host/shop) is that address too.
         return self.db.one(
-            "SELECT p.* FROM projects p LEFT JOIN runs r ON r.project_id = p.id WHERE p.base_url = ? "
-            "GROUP BY p.id ORDER BY MAX(r.created_at) DESC, p.created_at DESC LIMIT 1", [base_url.rstrip("/")])
+            "SELECT p.* FROM projects p LEFT JOIN runs r ON r.project_id = p.id WHERE p.base_url = ? OR "
+            "p.base_url LIKE ? GROUP BY p.id ORDER BY p.base_url = ? DESC, MAX(r.created_at) DESC, p.created_at DESC "
+            "LIMIT 1", [base, base.replace("%", "") + "/%", base])
+
+    def _nested_project(self, folder: str, base: str) -> dict[str, Any] | None:
+        """A project at the same origin whose folder holds ``folder`` or lies inside it (the nearest one)."""
+        origin = _origin(base)
+        here = Path(folder)
+        found: list[tuple[int, dict[str, Any]]] = []
+        for row in self.db.query("SELECT * FROM projects WHERE path != ''"):
+            if _origin(row.get("base_url") or "") != origin:
+                continue
+            there = Path(row["path"])
+            if there == here:
+                continue
+            if here.is_relative_to(there) or there.is_relative_to(here):
+                found.append((abs(len(here.parts) - len(there.parts)), row))
+        return min(found, key=lambda item: item[0])[1] if found else None
 
     async def bind_project(self, *, path: str = "", base_url: str = "") -> tuple[dict[str, Any], str]:
         """The project for a folder and an address, the folder first. An address that belongs to another folder
@@ -407,11 +530,22 @@ class LeanQA:
         base = base_url.rstrip("/")
         project = self.find_project_by_path(folder) if folder else None
         note = ""
+        if project is None and folder and base:
+            nested = self._nested_project(folder, base)
+            if nested is not None:
+                # The plugin folder and the repository around it, tested at one address: one app, one project.
+                note = (f"{folder} is inside {nested['path']} (or holds it), whose project {nested['id']} "
+                        f"({nested['name']}) tests {base}: using that project rather than a second one")
+                serverlock.log(self.settings.home, f"bind_project: {note}")
+                project = nested
         if project is None and base:
             by_url = self.find_project_by_url(base)
             if by_url is not None and folder and by_url["path"] and by_url["path"] != folder:
-                note = (f"{base} was registered for {by_url['name']} ({by_url['path']}), another folder; "
-                        f"{Path(folder).name} is a new project, so its runs report its own build")
+                # Said so the agent does not read it as a mismatch: matching is by folder, and checkouts that
+                # take turns on one port are normal.
+                note = (f"{Path(folder).name} is a new project, matched by its folder ({folder}); {base} was "
+                        f"registered for {by_url['name']} ({by_url['path']}) before, which is normal when checkouts "
+                        "share a port. Each folder keeps its own project, history and build")
                 serverlock.log(self.settings.home, f"bind_project: {note}")
                 by_url = None
             if by_url is not None and folder and not by_url["path"]:
@@ -443,8 +577,40 @@ class LeanQA:
         self.reset_scenarios(project_id, keep_custom=True)
         return self.project(project_id)
 
+    async def _reanalyze_if_changed(self, ctx: RunContext, project: dict[str, Any]) -> dict[str, Any]:
+        """Read the folder again when a source file changed after the stored analysis (a REST route or a page
+        added since): routes, tests and the API checks come from it. The address the person set is kept."""
+        analysis = project.get("analysis") or {}
+        stored = float(analysis.get("code_changed_at") or 0)
+        try:
+            now = await asyncio.to_thread(code_changed_at, project["path"])
+        except Exception as exc:  # an unreadable folder: run with what is stored
+            ctx.log(f"could not tell whether the code changed since the analysis ({exc})", "warning")
+            return project
+        if not now or now <= stored:
+            return project
+        ctx.log("the code changed since the project was analysed" + (
+            f" ({time.strftime('%Y-%m-%d %H:%M', time.localtime(stored))})" if stored else "")
+            + ": reading its folder again")
+        keep_outline = bool((analysis.get("outline") or {}).get("available"))
+        return await self.reanalyze(project["id"], with_outline=keep_outline)
+
+    def _inside_projects_root(self, path: str) -> None:
+        """With LEANQA_PROJECTS_ROOT set, a project folder must be the root or inside it (symlinks and .. resolved);
+        the folder picker alone is not a fence, the API and the agent tools reach the same calls."""
+        root = self.base_settings.projects_root
+        if not path or root is None:
+            return
+        resolved, fence = Path(path).expanduser().resolve(), root.resolve()
+        if not resolved.is_relative_to(fence):
+            serverlock.log(self.settings.home, f"project folder {str(resolved)[:200]} refused: outside the projects "
+                           f"root {fence}")
+            raise ValueError(f"project folder {resolved} is outside the projects root {fence}; "
+                             "choose a folder inside it")
+
     def update_project(self, project_id: str, values: dict[str, Any]) -> dict[str, Any]:
         project = self.project(project_id)
+        self._inside_projects_root(str(values.get("path") or ""))  # a folder is not changed here, but never accepted
         allowed = {k: v for k, v in values.items() if k in ("name", "base_url", "start_command", "settings")}
         incoming = allowed.get("settings")
         if isinstance(incoming, dict):  # the keys LeanQA reads are checked; a wrong value is refused, not stored
@@ -574,6 +740,61 @@ class LeanQA:
             raise NotFound(f"run {run_id} does not exist")
         return run
 
+    def reclassify_failure(self, run_id: str, scenario: str, cause: str, note: str = "", step: int = 0
+                           ) -> dict[str, Any]:
+        """Move a finished run's failed scenario to another cause (set_failure_cause). Its step records the move,
+        its assertion issue takes the cause's severity, and the run's status is worked out again."""
+        from .engine.runner import HARNESS_CAUSES, result_cause
+
+        run = self.run(run_id)
+        if run["status"] in ACTIVE:
+            raise ValueError(f"run {run_id} is still {run['status']}; reclassify after it finished")
+        results = self.db.query("SELECT * FROM results WHERE run_id = ?", [run_id])
+        result = next((r for r in results if r["name"] == scenario and r["status"] == "failed"), None)
+        if result is None:
+            failed = [r["name"] for r in results if r["status"] == "failed"]
+            raise ValueError(f"no failed scenario named “{scenario}”" + (f"; failed: {', '.join(failed[:8])}"
+                                                                         if failed else "; nothing failed"))
+        steps = result.get("steps") or []
+        if isinstance(steps, str):
+            steps = json.loads(steps)
+        record = next((s for s in steps if (s.get("index") == step if step else s.get("status") == "failed")), None)
+        if record is None or record.get("status") != "failed":
+            raise ValueError(f"step {step} of “{scenario}” did not fail")
+        before = str(record.get("cause") or "unclear")
+        record["cause"] = cause
+        record["reclassified"] = {"from": before, "note": note[:500], "at": time.time()}
+        self.db.update("results", result["id"], {"steps": steps})
+        for issue in self.db.query("SELECT * FROM issues WHERE run_id = ? AND kind = 'assertion'", [run_id]):
+            if f"“{scenario}”" in issue["title"] and issue["severity"] in ("high", "medium") and \
+                    issue.get("details", {}).get("source") != "ai":
+                severity = "medium" if cause in HARNESS_CAUSES else "high"
+                self.db.update("issues", issue["id"], {"severity": severity,
+                                                        "details": {**(issue.get("details") or {}), "cause": cause}})
+        summary = dict(run.get("summary") or {})
+        status = run["status"]
+        if status in ("passed", "failed", "incomplete") and summary:
+            results = self.db.query("SELECT * FROM results WHERE run_id = ?", [run_id])
+            own = [r for r in results if r["status"] == "failed" and r.get("source") != "ai"]
+            app = [r for r in own if result_cause(r) not in HARNESS_CAUSES]
+            harness = [r["name"] for r in own if result_cause(r) in HARNESS_CAUSES]
+            verdicts = dict(summary.get("verdicts") or {})
+            blocking = self.db.one("SELECT COUNT(*) AS n FROM issues WHERE run_id = ? AND severity IN "
+                                   "('critical', 'high')", [run_id]) or {}
+            unchecked = verdicts.get("scenarios") == "incomplete" and not summary.get("harness_only")
+            status = ("failed" if app or summary.get("roles_failed") or int(blocking.get("n") or 0)
+                      and verdicts.get("audit") == "failed" else
+                      "incomplete" if harness or unchecked else "passed")
+            verdicts["scenarios"] = "failed" if app else "incomplete" if harness or unchecked else "passed"
+            summary.update(status=status, verdicts=verdicts)
+            summary.pop("harness_only", None)
+            if harness and not app:
+                summary["harness_only"] = harness
+            self.db.update("runs", run_id, {"status": status, "summary": summary})
+        serverlock.log(self.settings.home, f"reclassify {run_id} “{scenario}” step {record.get('index')}: "
+                                           f"{before} -> {cause}; run {status}")
+        return {"from": before, "step": record.get("index"), "status": status}
+
     def run_detail(self, run_id: str) -> dict[str, Any]:
         run = self.run(run_id)
         run["results"] = self.db.query("SELECT * FROM results WHERE run_id = ?", [run_id])
@@ -591,6 +812,33 @@ class LeanQA:
         ctx = self.contexts.get(run_id)
         run["paused"] = dict(ctx.paused) if ctx is not None and ctx.paused else None
         return run
+
+    def run_screenshots(self, run_id: str, run: dict[str, Any] | None = None) -> list[dict[str, str]]:
+        """Every image the run saved, each with what it shows and its full path: the step that took it (a
+        screenshot step, or a failure), else the issue it belongs to, else its file name. Steps first, in order."""
+        folder = self.settings.artifacts_dir / run_id
+        if not folder.is_dir():
+            return []
+        run = run or self.run_detail(run_id)
+        named: dict[str, tuple[str, str]] = {}  # file name -> (name, source)
+        for result in run.get("results") or []:
+            for step in result.get("steps") or []:
+                shot = isinstance(step, dict) and step.get("screenshot")
+                if shot:
+                    kind = "step" if step.get("status") != "failed" else "failure"
+                    named.setdefault(Path(shot).name, (f"{result['name']}, step {step.get('index')}: "
+                                                       f"{step.get('label', '')}"[:160], kind))
+        for issue in run.get("issues") or []:
+            if issue.get("screenshot"):
+                named.setdefault(Path(issue["screenshot"]).name, (issue["title"][:160], "issue"))
+        out, rest = [], []
+        for file in sorted(folder.iterdir(), key=lambda f: f.stat().st_mtime):
+            if file.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                continue
+            name, source = named.get(file.name, (file.stem, "file"))
+            (out if source in ("step", "failure") else rest).append({"name": name, "path": str(file),
+                                                                     "source": source})
+        return out + rest
 
     def run_issues(self, run_id: str, min_severity: str = "", role: str = "", origin: str = "") -> dict[str, Any]:
         """A run's issues in a stable, machine-readable shape (GET /api/runs/{id}/issues): ``id`` is the reference
@@ -634,9 +882,17 @@ class LeanQA:
                 "screenshot_file": str(self.settings.artifacts_dir / row["screenshot"]) if row.get("screenshot")
                 else "",
                 "evidence": _without_empty(evidence),
+                # Other plugins', the theme's or trackers' issues keep their severity, but never count toward
+                # the run's result: said on each, so a high from a tracker is not read as the project's.
+                **({"counted": False, "not_counted_because": "third party (not this project's code)"
+                    if item_origin == "third_party" else "the site as a whole (server, headers)"}
+                   if item_origin != "own" else {}),
             }))
-        out.sort(key=lambda i: order.index(i["severity"]))
-        return {"run_id": run_id, "status": run["status"], "count": len(out), "issues": out}
+        rank = {"own": 0, "site": 1, "third_party": 2}
+        out.sort(key=lambda i: (rank.get(i.get("origin") or "own", 0), order.index(i["severity"])))
+        by_origin = {o: sum(1 for i in out if (i.get("origin") or "own") == o) for o in rank}
+        return {"run_id": run_id, "status": run["status"], "count": len(out),
+                "by_origin": {o: n for o, n in by_origin.items() if n}, "issues": out}
 
     def progress(self, run_id: str, run: dict[str, Any] | None = None) -> dict[str, Any]:
         """How far a run is and how long it will still take (see engine.progress)."""
@@ -676,6 +932,11 @@ class LeanQA:
         for_file, for_run = projectfile.split_settings(options.pop("settings", None))
         if for_run:
             options["project_settings"] = for_run  # this run only, over the project's own values
+        stored = (project.get("settings") or {}).get("project_file") or {}
+        if stored:  # leanqa.yml blocks saved with update_project_settings: over the file, under the run's settings
+            serverlock.log(self.settings.home, f"run of {project_id}: project file blocks from the project's "
+                           f"settings: {', '.join(stored)}")
+            for_file = projectfile._merge(stored, for_file)
         spec = projectfile.resolve(project.get("path") or "", for_file or None)
         if spec is not None:
             options["spec"] = {**spec.model_dump(), "source": spec.source}
@@ -687,17 +948,34 @@ class LeanQA:
         if scope:
             from .scenarios import scope as scoping
 
-            scope = {"paths": scoping.clean_paths(scope.get("paths")),
-                     "checks": scoping.clean_checks(scope.get("checks")),
+            known, unknown = scoping.split_checks(scope.get("checks"))  # raises when no name is known
+            ignored = list(dict.fromkeys([*(scope.get("ignored") or []), *unknown]))
+            scope = {"paths": scoping.clean_paths(scope.get("paths")), "checks": known,
                      "selector": str(scope.get("selector") or "").strip(),
                      "follow_links": bool(scope.get("follow_links")),
-                     **({"start": str(scope["start"])} if scope.get("start") else {})}
+                     **({"start": str(scope["start"])} if scope.get("start") else {}),
+                     **({"ignored": ignored} if ignored else {})}
+            if unknown:
+                serverlock.log(self.settings.home, f"run of {project_id}: unknown checks left out: {unknown}")
             options["scope"] = scope
             if not scenarios and not scenario_ids and not scoping.scenarios_only(scope["checks"]):
                 # saved or given scenarios run as they are, kept inside the scope; checks "none" runs the saved ones
                 scenarios = scoping.scenarios_for_scope(scope["paths"], scope["checks"],
                                                         follow_links=scope["follow_links"],
                                                         selector=scope["selector"], start=scope.get("start", ""))
+            elif scenarios and any("scope" in s.tags for s in scenarios):
+                serverlock.log(self.settings.home, f"run of {project_id}: the scope's own scenarios came with the "
+                               "given ones (a journey planned inside the paths); nothing added beside them")
+            elif scenarios and not scoping.scenarios_only(scope["checks"]):
+                beside = scoping.checks_beside_scenarios(scope["paths"], scope["checks"],
+                                                         start=scope.get("start", ""), scenarios=scenarios)
+                if beside:
+                    serverlock.log(self.settings.home, f"run of {project_id}: added “{beside[0].name}” beside "
+                                   "the given scenarios (those checks only run as their own step)")
+                    for path, codes in scoping.expected_statuses(scenarios).items():
+                        serverlock.log(self.settings.home, f"run of {project_id}: “{beside[0].name}” opens {path} "
+                                       f"expecting HTTP {' or '.join(map(str, codes))}, as the given scenarios do")
+                    scenarios = [*scenarios, *beside]
         if scenarios:
             items = [("", "agent" if (options or {}).get("agent") else "adhoc", s) for s in scenarios]
         else:
@@ -714,6 +992,11 @@ class LeanQA:
         items = [(sid, source, row) for sid, source, s in items for row in s.expand_rows()]  # each: one per row
         items = expand_for_roles(items, spec)
         options["scenarios"] = [s.name for _, _, s in items]
+        if scope:  # the SCOPE line names the caller's own scenarios next to the checks
+            own = sum("scope" not in s.tags for _, _, s in items)
+            options["scope"]["scenarios"] = own
+            serverlock.log(self.settings.home, f"run of {project_id}: scope with {own} own scenario row(s), checks "
+                           f"{', '.join(options['scope']['checks'])}")
         # What LeanQA added (goal packs, a scope's crawl, changed pages) is counted apart from the caller's own.
         added = [s.name for _, _, s in items if ADDED_TAGS & set(s.tags)]
         if added and len(added) < len(items):
@@ -786,7 +1069,14 @@ class LeanQA:
         ctx = self.contexts.get(run_id)
         if ctx is None or ctx.load_test is None:
             raise ValueError(f"run {run_id} is not a load test that is running now")
-        change = ctx.load_test.controls.apply(max_users=self.settings.load_max_users, **changes)
+        settings = self.settings
+        planned_s = sum(stage.duration_s for stage in ctx.load_test.stages)
+        change = ctx.load_test.controls.apply(max_users=settings.load_max_users,
+                                              max_total_s=settings.load_max_duration_s, planned_s=planned_s, **changes)
+        if "extend_s_asked" in change:
+            ctx.log(f"load test: extension of {change['extend_s_asked']} s cut to {change['extend_s']} s, because "
+                    f"the plan ({round(planned_s)} s) and extensions together may not pass "
+                    f"load_max_duration_s ({round(settings.load_max_duration_s)} s)")
         detail = ", ".join(f"{k}={v}" for k, v in change.items() if k != "at")
         if by == "agent":
             ctx.log(f"the agent changed the load test: {detail}")
@@ -825,6 +1115,42 @@ class LeanQA:
         if ctx is None:
             raise NotFound(f"run {run_id} is not running")
         return ctx.request_pause(by, reason)
+
+    def active_runs(self) -> list[dict[str, Any]]:
+        """Runs that are not finished: what a restart of the server would interrupt."""
+        marks = ", ".join("?" for _ in ACTIVE)
+        return self.db.query(f"SELECT id, project_id, status FROM runs WHERE status IN ({marks})", list(ACTIVE))
+
+    def resume_after_restart(self) -> list[str]:
+        """Run on the runs this server's last stop interrupted (not a crash, not a load test), when they stopped
+        recently and need no secret that only the stopped process had. Returns the ids resumed."""
+        from . import serverlock
+
+        limit = int(getattr(self.settings, "resume_after_restart_s", 0) or 0)
+        if limit <= 0:
+            return []
+        resumed: list[str] = []
+        rows = self.db.query("SELECT id FROM runs WHERE status = 'interrupted' AND reason = ? AND finished_at > ?",
+                             [SERVER_STOPPED, time.time() - limit])
+        for row in rows:
+            run = self.run(row["id"])
+            if (run.get("options") or {}).get("kind") == "load":
+                continue
+            if any("${" in str(item.get("yaml") or "") for item in self.remaining(row["id"])):
+                serverlock.log(self.settings.home, f"run {row['id']} not resumed after the restart: its scenarios "
+                               "use secrets given at its start; resume_run(run_id, secrets=...) runs it on")
+                continue
+            try:
+                if self.resume_run(row["id"], by="server restart"):
+                    resumed.append(row["id"])
+                    self.db.add_event(row["id"], {"type": "log", "level": "warning", "ts": time.time(),
+                                                  "message": "the server restarted during this run: running on "
+                                                             "from where it stopped"})
+            except (NotFound, ValueError) as exc:
+                serverlock.log(self.settings.home, f"run {row['id']} not resumed after the restart: {exc}")
+        if resumed:
+            serverlock.log(self.settings.home, f"resumed after the restart: {', '.join(resumed)}")
+        return resumed
 
     def resume_run(self, run_id: str, by: str = "user", secrets: dict[str, str] | None = None) -> bool:
         """Continue a paused run, or run what is left of an interrupted one (in the same run, keeping what
@@ -884,6 +1210,12 @@ class LeanQA:
         actions = self.user_actions(run_id)
         if actions:
             self._actions_told[run_id] = max(a.get("n", 0) for a in actions)
+
+    def request_shown(self, request_id: str) -> int:
+        """Count one more report showing this request unanswered; the count so far (1 the first time). An answer
+        that failed the tool's own checks never reaches the run, so this is how the next report knows."""
+        self._requests_shown[request_id] = self._requests_shown.get(request_id, 0) + 1
+        return self._requests_shown[request_id]
 
     def pause_told(self, run_id: str, pause: dict[str, Any]) -> None:
         """The agent has been told about this pause (it is told once, not on every wait)."""
@@ -1008,8 +1340,6 @@ class LeanQA:
             overrides["agent_max_questions"] = max(settings.agent_max_questions, NO_MODEL_AGENT_QUESTIONS)
         if overrides:
             settings = settings.model_copy(update=overrides)
-        if self._gate is None:
-            self._gate = asyncio.Semaphore(max(1, settings.max_parallel))
         project_id = project["id"]
         router = self.router(settings)
         ctx = RunContext(
@@ -1042,6 +1372,9 @@ class LeanQA:
         try:
             ctx.spec = projectfile.from_options(options)
             ctx.secret_store = self._secrets_for(ctx, project, given)
+            if not self._gate.has_room():
+                ctx.log(f"waiting for a free slot: {self._gate.active} run(s) going, at most "
+                        f"{max(1, self.settings.max_parallel)} at once")
             async with self._gate:
                 self._set_status(run_id, project_id, "starting", started_at=time.time())
                 if ctx.spec is not None:
@@ -1055,28 +1388,37 @@ class LeanQA:
                     ctx.project = project = await self.reanalyze(project_id, with_outline=False)
                     ctx.log(f"the app is expected at {project['base_url']}"
                             + (f" (`{project['start_command']}`)" if project["start_command"] else ""))
+                elif project.get("path"):
+                    project = await self._reanalyze_if_changed(ctx, project)
+                    ctx.project = project
                 ctx.project = project = await self._refresh_data_hints(ctx, project)
                 if options.get("kind") != "load":  # a load test submits no form and signs in only as `role`
                     await self._decide_upfront(ctx)
                 started_app = await self._ensure_app(ctx)
                 started_app = await self._ensure_assets(ctx, started_app) or started_app
                 if ctx.spec is not None and ctx.spec.network.block_external:
-                    ctx.guard = NetworkGuard(ctx.base_url, ctx.spec.network.allow)
+                    # the app's other hosts (also_hosts) are the app too
+                    ctx.guard = NetworkGuard(ctx.base_url, [*ctx.spec.network.allow,
+                                                            *(urlsplit(u).hostname or "" for u in ctx.spec.also_hosts)])
                 self._set_status(run_id, project_id, "running")
                 if options.get("kind") == "load":
                     from .load.run import execute_load
 
                     summary = await execute_load(ctx, self.browser)
                 else:
+                    from .engine import shared
+
                     earlier = self._earlier_results(ctx) if options.get("resumed") else []
-                    summary = await execute_run(ctx, items, self.browser, earlier=earlier)
+                    summary = await shared.around_run(
+                        ctx, self._site_locks, lambda: execute_run(ctx, items, self.browser, earlier=earlier),
+                        _origin_of(ctx.base_url))
                 if self._stopping and summary["status"] == "cancelled":
-                    self._interrupted(ctx, "the LeanQA server stopped during this run")
+                    self._interrupted(ctx, SERVER_STOPPED)
                 else:
                     self._set_status(run_id, project_id, summary["status"], summary=summary, finished_at=time.time())
         except asyncio.CancelledError:
             if self._stopping:
-                self._interrupted(ctx, "the LeanQA server stopped during this run")
+                self._interrupted(ctx, SERVER_STOPPED)
             else:
                 self._set_status(run_id, project_id, "cancelled", finished_at=time.time(),
                                  summary=self._stored_summary(run_id, "cancelled"))
@@ -1359,8 +1701,14 @@ class LeanQA:
         if not command or not project.get("path"):
             if await self._ask_ai_for_target(ctx, f"nothing answers at {url} and no start command is known"):
                 return await self._ensure_app(ctx)
+            source = (project.get("settings") or {}).get("base_url_source") or "auto"
+            where = ("you set it" if source == "user" else
+                     "it was read from the project's code (.env, compose), not given by anyone")
+            serverlock.log(self.settings.home, f"run of {project['id']}: nothing answers at {url} ({source} address)")
             raise RuntimeError(
-                f"nothing answers at {url}. Start the application, or set a start command for this project."
+                f"nothing answers at {url}, the address stored for project {project['id']} ({where}). Start the "
+                "application, or test the address it really runs at: pass it as url to test_website or connect, "
+                "or set it with set_project_context(base_url=...)."
             )
         if launcher.is_compose_command(command):
             return await self._start_compose(ctx, command)
@@ -1972,7 +2320,13 @@ class LeanQA:
                     row["stable"] = row["stable"] or row["fingerprint"]
         visited = set(((run.get("summary") or {}).get("visited")) or [])
         current = {i["stable"] or i["fingerprint"] for i in issues}
-        new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline]
+        # Nothing accepted: an issue an earlier run of the project already found (a run of other paths too) is
+        # known, not new; its latest sighting is what its elements are compared with.
+        earlier = self._earlier_sightings(run, current)
+        accepted = bool(baseline) and previous is None  # a baseline someone accepted decides alone what is new
+        new = [i for i in issues if (i["stable"] or i["fingerprint"]) not in baseline
+               and (accepted or (i["stable"] or i["fingerprint"]) not in earlier)]
+        changed = _element_changes(issues, {**earlier, **baseline})
         # Other plugins', trackers' and CDNs' problems, and the site's own (scope): counted, never in the default
         # answer.
         third = [i for i in new if issue_origin(i) == "third_party"]
@@ -1985,7 +2339,22 @@ class LeanQA:
                 "previous": previous["id"] if previous is not None else None, "new": new, "shown": shown,
                 "below": len(own) - len(shown),
                 "open": len(issues) - len(new), "fixed": fixed, "min_severity": minimum, "third_party": len(third),
-                "site": len(site)}
+                "site": len(site), "changed": changed,
+                # list_issues groups by rule: the same count, so the headline and the list agree
+                "groups": len({i.get("rule") or i["fingerprint"] for i in shown}), "other": len(third) + len(site)}
+
+    def _earlier_sightings(self, run: dict[str, Any], stables: set[str]) -> dict[str, dict[str, Any]]:
+        """The latest row of each of ``stables`` in the project's earlier runs (whatever paths they tested)."""
+        if not stables:
+            return {}
+        marks = ", ".join("?" for _ in stables)
+        rows = self.db.query(
+            f"SELECT * FROM issues WHERE project_id = ? AND run_id != ? AND created_at < ? AND stable IN ({marks}) "
+            "ORDER BY created_at DESC", [run["project_id"], run["id"], run["created_at"], *stables])
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            out.setdefault(row["stable"], row)
+        return out
 
     def _previous_run(self, run: dict[str, Any]) -> dict[str, Any] | None:
         """The latest finished run of the same project before ``run`` that tested the same part of it (the same
@@ -2079,7 +2448,7 @@ class LeanQA:
         runs = self.db.query(
             f"SELECT id, project_id, status, summary, created_at, started_at, finished_at FROM runs {where} "
             "ORDER BY created_at DESC LIMIT 60", params)
-        finished = [r for r in runs if r["status"] in ("passed", "failed")]
+        finished = [r for r in runs if r["status"] in ("passed", "failed", "incomplete")]
         issues_where = "WHERE i.status = 'open'" + (" AND i.project_id = ?" if project_id else "")
         latest = {}
         for run in finished:  # "open issues" always means: as of each project's latest finished run
@@ -2144,3 +2513,8 @@ class LeanQA:
 def _origin_of(url: str) -> str:
     parts = urlsplit(url or "")
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url or "")
+    return f"{parts.scheme}://{parts.netloc}".lower() if parts.netloc else ""

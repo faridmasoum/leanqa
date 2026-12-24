@@ -42,8 +42,15 @@ returns the parsed steps or a readable error such as `step 1: unknown action 'ju
 | `teardown` | no | Steps run after `steps`, also when a step failed: put back what `setup` changed. |
 | `variables` | no | `${name}` values from the start: `variables: {mode: dark}`. |
 | `each` | no | A table: the scenario runs once per row, named `Name [key=value]`, with the row's values as `${name}`. |
+| `fresh` | no | `true`: start in a new tab with the storage of every site the run opened cleared (cookies, localStorage, sessionStorage). A signed-in run keeps only its sign-in. For a chat or wizard that remembers where the visitor left off. |
 
 A misspelt key (`setps`, `teardwon`) is refused with a suggestion; other extra keys are ignored.
+
+Every run starts clean: before the first scenario and after each one, LeanQA clears the site's cookies and
+storage, sessionStorage included. A signed-in run puts back only the keys it had right after signing in, not
+the ones a scenario wrote. Other origins the run opened (a widget's host, the app's other address) are not
+cleared between scenarios: when a scenario's first check fails and such keys were there when it started, the
+failure names them. `fresh: true` clears every origin for that scenario.
 
 A step can also carry a `note:` key (free text), and can be written in a long form:
 `{action: click, target: {text: Save}}`.
@@ -81,8 +88,8 @@ Paths are relative to the project URL. Every action below comes from the scenari
 
 | Step | Meaning |
 |---|---|
-| `goto: /path` | Open a page. Fails if the page answers with HTTP 400 or higher. A full URL also works. The query string and `#hash` are kept exactly. |
-| `goto: {path: /admin/settings, expect_status: 403}` | Open a page that must refuse: it passes only on that status (or one of a list, `[401, 403]`). The expected 4xx is not reported as an error and the page is not audited. |
+| `goto: /path` | Open a page. Fails if the page answers with HTTP 400 or higher. A full URL also works. The query string and `#hash` are kept exactly. A load that times out, or a gateway's error page (502, 503, 504, Cloudflare's 520-530), is tried once more after 2 s; a second failure is reported with the cause **environment** (a tunnel or proxy), not as an app defect. |
+| `goto: {path: /admin/settings, expect_status: 403}` | Open a page that must refuse: it passes only on that status (or one of a list, `[401, 403]`). The expected 4xx is not reported as an error and the page is not audited. Keyboard and slow-network passes LeanQA adds on the same page expect the same status. |
 | `back` / `forward` / `reload` | Browser history buttons. |
 | `viewport: mobile` | Switch to `desktop`, `tablet` or `mobile` in the middle of a journey (the page is audited again at the new size). |
 
@@ -90,7 +97,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 
 | Step | Meaning |
 |---|---|
-| `click: TARGET` | Click. |
+| `click: TARGET` | Click. When the click opens another page, LeanQA waits for it up to the navigation timeout (30 s), not the step timeout, so a slow sign-in POST does not fail the step; the note says how long it took. |
 | `dblclick: TARGET` | Double-click. |
 | `hover: TARGET` | Move the mouse over it. |
 | `check: TARGET` / `uncheck: TARGET` | Tick or untick a checkbox or radio. |
@@ -99,19 +106,21 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `upload: {target: TARGET, value: path/to/file}` | Set a file input. Relative paths are relative to the project folder. |
 | `press: Enter` | Press a key (Playwright key names: `Enter`, `Tab`, `Escape`, `Control+A`, ...). |
 | `wait: 500` | Wait this many milliseconds, 0 to 120000. A larger or non-numeric value is refused when the scenario is read, not clamped. |
-| `wait_until: {text: "Chat ended", timeout_ms: 90000}` | Poll until it is true: `text` shows, `no_text` is gone, `url` matches or `target` is visible (exactly one). `timeout_ms` goes up to 300000; the default is the step timeout. For what happens later: a timeout in the app, a cron job. |
-| `wait_for: TARGET` | Wait until the element is visible. |
+| `wait_until: {text: "Chat ended", timeout_ms: 90000}` | Poll until it is true: `text` shows, `no_text` is gone, `url` matches, `target` is visible, or `settled: true` (an SPA's router stopped changing the address and the page is quiet) (exactly one). Text is looked for in open shadow roots too. `timeout_ms` goes up to 300000; the default is the step timeout. `stable_ms` (up to 10000) requires the state to hold that long without a break. For what happens later: a timeout in the app, a cron job. |
+| `reload_keeps: [TARGET, ...]` | Read each region's text and field values, reload the page, and read them again. A region that changed (back to "Nothing yet", a reset field) fails the step and is reported as a high `state` issue: what the user chose was kept only in memory. Also `{targets: [...], timeout_ms: N}`. |
+| `expect_no_failures: [/public/v1, /api/shop/*/live]` | Fails when a request to one of these addresses answered 400 or more, or got no answer at all, since the scenario started, and lists them. A path also matches everything under it; `*` matches one part. `{paths: [...], since: step}` looks only since the step before. |
+| `wait_for: TARGET` | Wait until the element is visible. `wait_for: {url: /dashboard}` waits for the address instead (the same as `wait_until: {url: /dashboard}`). |
 | `screenshot: name` | Save a screenshot as an artifact of the run. |
 
 ### Assertions
 
 | Step | Passes when |
 |---|---|
-| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). |
-| `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. |
+| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). When the only match is a message the scenario itself typed (a chat that echoes the visitor's line), the step waits for the app to write it too; if it never does, the step passes as **weak evidence**, said in its note and as a run notice. Check for a text only the app writes, or use `within` and `last`. In a journey a model planned (tag `ai`), the same words and numbers in another order or format also pass (`Kebab x40` / `40 × Kebab`), said in the note; with nothing like it the check fails as an *unverified expectation*. |
+| `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. `{text: "words", stable_ms: 500}` requires it to stay gone for 500 ms (`expect_hidden` takes `stable_ms` too). |
 | `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. |
 | `expect_title: "words"` | The page title contains the words (`re:` works here too). |
-| `expect_visible: TARGET` | The element is visible. |
+| `expect_visible: TARGET` | The element is visible. A widget host of no size (`#chat-root` with a fixed launcher inside its shadow root) counts as visible when its content is shown. When an element exists but is not drawn, the failure says so and why. |
 | `expect_hidden: TARGET` | The element is hidden or absent. |
 | `expect_value: {target: TARGET, value: "x"}` | The field contains exactly `x`. |
 | `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
@@ -196,6 +205,37 @@ Commands run only when allowed: `commands: {allow: true}` in `leanqa.yml` (or in
 `approve_side_effects=true` on the call. Otherwise LeanQA asks once per command; an unattended run does not run
 it and the step fails, naming the setting.
 
+### Widgets in shadow roots
+
+Targets and text checks (`expect_text`, `expect_no_text`, `wait_until`) look into open shadow roots, so a chat
+widget or web component is tested like the rest of the page. A CSS selector may start at the shadow host:
+`click: {css: "#chatomatic-root .send"}` goes into its open root. A failed check quotes the text of each open shadow
+root next to the page's own. A closed shadow root (`attachShadow({mode: "closed"})`) cannot be reached by any test
+tool: a target aimed into one fails and says the root is closed.
+
+### Screens that blank while they load
+
+Many apps clear a header or a list while the request for the next screen is in flight. A check that something is
+gone (`wait_until: {no_text: ...}`, `expect_no_text`, `expect_hidden`) passes at that moment, before the next screen
+is there. When such a check passes while the page still has requests in flight, the step note and the run's
+notices say so. Add `stable_ms` to require the state to hold:
+
+```yaml
+- click: {role: button, name: Skip}
+- wait_until: {no_text: "Question 1 of", stable_ms: 500}
+- expect_text: "Question 2 of"
+```
+
+Checking for the next screen's own text (the last line above) is the firmest form. The `flicker` check
+(`checks: [scenarios, flicker]`) reports headings and status lines that go blank during a scenario click and then
+come back. What it cannot measure (an image or a colour that changes) needs `ask_vision`.
+
+### Scenarios that end on an action
+
+A scenario whose last click, fill, select or press is not followed by a check (`expect_*`, `wait_until`,
+`wait_for`) ends as **incomplete**: it ran, but nothing confirmed what that action should lead to. It does not fail
+the run; the report counts it apart ("1 incomplete"). Each result lists the checks that ran (`checks`).
+
 ### Fields inside iframes and Stripe test payments
 
 A target may name a frame: `fill: {target: {label: Card number, frame: js.stripe.com}, value: "4242..."}`
@@ -246,6 +286,10 @@ h2 “Change this order”, 86%") so you can see what was there instead.
 
 When an action's target is not found as written (after waiting for the step timeout), LeanQA tries, in order:
 
+0. **The same field as earlier in this run.** A field a `fill` step found is remembered for the run. When a
+   later `fill` with the same target misses because the app changed the field's placeholder or label
+   ("Type your message…", then "Search…"), the very same element is used if it is still shown and editable.
+   The step is shown as healed with the new placeholder. Another field is never guessed.
 1. **A heal remembered from an earlier run** of this project.
 2. **Fuzzy matching, locally.** The words of the target (name, label, text, placeholder, alt, title,
    test id) are compared with the visible interactive elements of the page (their text, ARIA label,
@@ -292,6 +336,41 @@ Where the details come from, first match wins:
    the prompt: the agent is asked, and the panel only lists the request. Answers are
    kept in memory for this run only unless *Remember* is ticked. *Continue without signing in* goes on
    and reports the pages that could not be tested. When nobody is watching the run, it does not wait.
+
+### Without a password
+
+A role declared in `leanqa.yml` can sign in with session cookies a command prints, instead of a password. For
+WordPress, `via: wp-cli` uses wp-cli's own `wp_generate_auth_cookie` for the account `cookie_user`:
+
+```yaml
+commands: {allow: true, wp: "ssh qa@site wp --path=/srv/www"}
+signin:
+  preset: wordpress
+  roles:
+    editor: {via: wp-cli, cookie_user: qa-editor}
+```
+
+Any other stack: `cookie_command` prints the cookies (JSON `[{name, value, path}]`, a Playwright storage state,
+or `Set-Cookie` lines); `{user}` in it is `cookie_user`. The cookies must open the role's `check_url`, else the
+sign-in form is used with the role's `*_env` values. The command runs under `commands.allow`, like a `command`
+step; its output is never logged, and the cookie values are masked everywhere.
+
+### One conversation, one address
+
+A chat widget that limits messages per IP throttles a whole test run when every conversation comes from the same
+gateway. `network.client_address` in `leanqa.yml` gives each scenario (`per: scenario`), each `each:` row
+(`per: row`) or the run (`per: run`) its own address from a pool, sent as `X-Forwarded-For` (or `header`) to the
+app's own origin only:
+
+```yaml
+network:
+  client_address: {pool: 10.77.0.0/16, per: row}
+```
+
+A scenario can set its own (`client_address: 10.77.0.5`) or none (`client_address: false`); `${client_address}`
+holds it. The rate-limit back-off is kept per address. It only works where the app trusts that header from your
+gateway, so it is for your own site. A request step the app answers with 429 (when the scenario did not expect
+429) is an environment problem, not an app defect.
 
 To protect real accounts, a refused sign-in is tried twice at most, sign-in forms are left out of form
 testing, and the values are never shown in steps, errors or logs. A sign-in page reached through a

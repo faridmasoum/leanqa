@@ -35,11 +35,15 @@ class Controls:
     users: int | None = None  # a fixed number of visitors, instead of the plan's
     rps: float | None = None  # requests per second for all visitors together
     extend_s: float = 0.0  # added to the stage in progress
+    extended_total_s: float = 0.0  # every extension granted so far; unlike extend_s it is not reset by a new stage
     skip: int = 0  # stages to skip ("next_stage")
     changes: list[dict[str, Any]] = field(default_factory=list)
 
     def apply(self, *, users: int | None = None, rps: float | None = None, extend_s: float | None = None,
-              next_stage: bool = False, max_users: int = 10**6) -> dict[str, Any]:
+              next_stage: bool = False, max_users: int = 10**6, max_total_s: float | None = None,
+              planned_s: float = 0.0) -> dict[str, Any]:
+        """``max_total_s`` is the server's limit on a whole test (planned time plus every extension); ``planned_s``
+        is what the plan already uses of it. An extension past the limit is cut to what is left."""
         change: dict[str, Any] = {"at": time.time()}
         if users is not None:
             self.users = None if users < 0 else min(users, max_users)
@@ -48,8 +52,18 @@ class Controls:
             self.rps = None if rps <= 0 else rps
             change["rps"] = self.rps or "no limit"
         if extend_s:
-            self.extend_s += max(0.0, float(extend_s))
-            change["extend_s"] = extend_s
+            asked = max(0.0, float(extend_s))
+            granted = asked
+            if max_total_s is not None:
+                # the limit covers the plan and all extensions together, so a stage reset does not give time back
+                granted = min(asked, max(0.0, max_total_s - planned_s - self.extended_total_s))
+            self.extend_s += granted
+            self.extended_total_s += granted
+            change["extend_s"] = round(granted, 3) if granted != asked else extend_s
+            if granted < asked:
+                change["extend_s_asked"] = extend_s
+                change["extend_note"] = (f"cut to {round(granted)} s: a load test may run {round(max_total_s or 0)} s "
+                                         "in total (the server's load_max_duration_s)")
         if next_stage:
             self.skip += 1
             change["next_stage"] = True
@@ -89,6 +103,9 @@ class LoadTest:
         self.weights = [t.weight for t in targets]
         self.cookies = cookies or []
         self.verify = verify
+        self.client_header = ""  # network.client_address: each visitor's own address in this header
+        self.client_pool: Any = None
+        self.visitors = 0
         self.max_users = max_users
         self.is_paused = is_paused
         self.cancelled = cancelled or asyncio.Event()
@@ -161,9 +178,13 @@ class LoadTest:
                         path=cookie.get("path") or "/")
             except Exception:
                 continue
-        return httpx.AsyncClient(cookies=jar, verify=self.verify, follow_redirects=False,
-                                 timeout=self.spec.timeout_s, headers={"User-Agent": self.user_agent},
-                                 limits=httpx.Limits(max_connections=2, max_keepalive_connections=1))
+        client = httpx.AsyncClient(cookies=jar, verify=self.verify, follow_redirects=False,
+                                   timeout=self.spec.timeout_s, headers={"User-Agent": self.user_agent},
+                                   limits=httpx.Limits(max_connections=2, max_keepalive_connections=1))
+        if self.client_pool is not None:
+            client.leanqa_address = self.client_pool.at(self.visitors)  # type: ignore[attr-defined]
+        self.visitors += 1
+        return client
 
     def _pick(self) -> Target:
         return self.rng.choices(self.targets, weights=self.weights, k=1)[0]
@@ -176,7 +197,11 @@ class LoadTest:
         began = time.perf_counter()
         status, error, headers = 0, "", None
         try:
-            response = await client.request(target.method, url, headers=target.headers or None, **body)
+            headers = dict(target.headers)
+            address = getattr(client, "leanqa_address", "")
+            if address and url.startswith(self.base_url.rstrip("/")):
+                headers.setdefault(self.client_header, address)
+            response = await client.request(target.method, url, headers=headers or None, **body)
             await response.aread()
             status, headers = response.status_code, response.headers
         except httpx.TimeoutException:

@@ -32,6 +32,10 @@ class TargetNotFound(Exception):
     pass
 
 
+class StepNotShown(TargetNotFound):
+    """The target is on a wizard step or panel that is not open yet: the scenario is a step too early."""
+
+
 @dataclass
 class Resolved:
     locator: Locator
@@ -156,8 +160,33 @@ async def kind_ok(candidate: Locator, kind: str) -> bool:
         return True  # cannot tell: the step itself says what went wrong
 
 
+NEAREST_JS = """(els, path) => {
+  const last = path && document.querySelector(path);
+  if (!last) return -1;
+  const depth = (el) => { let n = 0; for (let x = el; x; x = x.parentElement) n++; return n; };
+  let best = -1, bestDepth = -1;
+  els.forEach((el, i) => {
+    let a = el; while (a && !a.contains(last)) a = a.parentElement;  // the nearest common ancestor
+    const d = a ? depth(a) : 0;
+    if (d > bestDepth) { best = i; bestDepth = d; }
+  });
+  return best;
+}"""
+
+
+async def _nearest_of(locator: Locator, visible: list[int], near: str) -> int | None:
+    """Of several visible same-named controls, the one nearest the element the previous step acted on (the
+    "Add to cart" in the chat box just answered, not the product's own button). None: no way to tell."""
+    try:
+        index = await locator.evaluate_all(f"(els, path) => ({NEAREST_JS})(els.filter((e, i) => "
+                                           f"{visible!r}.includes(i)), path)", near)
+    except Exception:
+        return None
+    return visible[index] if isinstance(index, int) and 0 <= index < len(visible) else None
+
+
 async def _first_match(locators: list[Locator], nth: int | None, want_visible: bool,
-                       skip_inert: bool = False, kind: str = "") -> Locator | None:
+                       skip_inert: bool = False, kind: str = "", ctx: RunContext | None = None) -> Locator | None:
     for locator in locators:
         try:
             count = await locator.count()
@@ -172,19 +201,133 @@ async def _first_match(locators: list[Locator], nth: int | None, want_visible: b
             if await kind_ok(locator.first, kind):
                 return locator.first
             continue
+        visible: list[int] = []
         for index in range(min(count, 8)):  # prefer the first visible match
             candidate = locator.nth(index)
             try:
                 if (await candidate.is_visible() and not (skip_inert and await _inert(candidate))
                         and await kind_ok(candidate, kind)):
-                    return candidate
+                    visible.append(index)
+                    if not (skip_inert and ctx is not None and ctx.last_acted):
+                        break  # a check, or nothing acted on yet: the first visible one, as before
             except Exception:
                 continue
+        if len(visible) > 1 and ctx is not None:
+            chosen = await _nearest_of(locator, visible, ctx.last_acted)
+            if chosen is not None and chosen != visible[0]:
+                ctx.log(f"{len(visible)} visible matches; took number {chosen} (0 is the first), the one nearest "
+                        "the last element acted on; nth: N or a testid picks another")
+                ctx.pick_note = (f"{len(visible)} matches: took the one nearest the last step's element "
+                                 f"(nth: {chosen}); nth or a testid picks another")
+                return locator.nth(chosen)
+        if visible:
+            return locator.nth(visible[0])
+        if not skip_inert:  # a check: a host of no size whose widget is drawn is there for a person
+            for index in range(min(count, 8)):
+                candidate = locator.nth(index)
+                try:
+                    if await candidate.evaluate(js.DRAWN_HOST, timeout=1000):
+                        return candidate
+                except Exception:
+                    continue
     return None
+
+
+async def _hidden_reason(locators: list[Locator]) -> str:
+    """Why the first element that matches is not drawn ("has no size (0x0)", "display: none on ..."); "" when
+    nothing matches or it cannot be told."""
+    for locator in locators:
+        try:
+            if await locator.count():
+                return str(await locator.first.evaluate(js.HIDDEN_BY, timeout=1000) or "")
+        except Exception:
+            continue
+    return ""
+
+
+async def _hidden_step(locators: list[Locator]) -> dict | None:
+    """The step a hidden target is on and the control that shows it (js.STEP_OF); None when not on one."""
+    for locator in locators:
+        try:
+            if await locator.count():
+                found = await locator.first.evaluate(js.STEP_OF, timeout=1000)
+                return found if isinstance(found, dict) else None
+        except Exception:
+            continue
+    return None
+
+
+def _step_message(target: Target, hidden: str, step: dict) -> str:
+    title = f" “{step['name']}”" if step.get("name") else ""
+    reveal = step.get("reveal") or {}
+    example = (f" Open that step first, for example: - click: {{role: {reveal.get('role') or 'button'}, name: "
+               f"\"{reveal['name']}\"}}" if reveal.get("name") else
+               " Open that step first (a step before this one that shows it)")
+    return (f"could not find element: {target.describe()} as a visible element; it is in the page, but on a step "
+            f"that is not shown yet ({step.get('step')}{title}, {step.get('size') or hidden}).{example}")
+
+
+FIELD_MARK = "data-leanqa-field"
 
 
 async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: int | None = None,
                   want_visible: bool = True, heal: bool = True, acting: bool = False, kind: str = "") -> Resolved:
+    found = await _resolve(page, target, ctx, timeout_ms=timeout_ms, want_visible=want_visible, heal=heal,
+                           acting=acting, kind=kind)
+    if (acting or kind == "field") and not found.frame:
+        try:  # where this step acts: the next step's same-named controls are told apart by nearness to it
+            ctx.last_acted = str(await found.locator.evaluate(
+                "e => window.__leanqa && window.__leanqa.path ? window.__leanqa.path(e) : ''", timeout=1000) or "")
+        except Exception:
+            pass
+    if kind == "field" and not found.frame and not found.healed.startswith("the same field"):
+        # Marked, so the same field is found again in this run when the app changes its placeholder or label
+        # (a chat box that says "Type your message…", then "Search…").
+        try:
+            path = await found.locator.evaluate(
+                f"(e, v) => {{ e.setAttribute('{FIELD_MARK}', v); "
+                "return window.__leanqa && window.__leanqa.path ? window.__leanqa.path(e) : ''; }",
+                _field_key(target), timeout=1000)
+            if path:  # the mark goes with a reload; where the field was is kept for the rest of the run
+                ctx.field_paths[_field_key(target)] = str(path)
+        except Exception:
+            pass
+    return found
+
+
+def _field_key(target: Target) -> str:
+    import hashlib
+
+    return hashlib.sha1(target.key().encode()).hexdigest()[:12]
+
+
+async def _same_field(page: Page, target: Target, ctx: RunContext) -> Resolved | None:
+    """The field this target found earlier in the run, still on the page and editable, though its placeholder or
+    label changed. Only that very element: never a guess at another field."""
+    locator = page.locator(f"[{FIELD_MARK}='{_field_key(target)}']")
+    try:
+        if not await locator.count() and ctx.field_paths.get(_field_key(target)):
+            # Opened again (a new scenario, a reload): the field where this target found it earlier in the run.
+            locator = page.locator(ctx.field_paths[_field_key(target)])
+            if await locator.count() != 1 or not await locator.first.evaluate(
+                    "e => e.matches('input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea, "
+                    "[contenteditable=true], [contenteditable=\"\"]')"):
+                return None
+            ctx.log(f"{target.describe()}: looking where its field was earlier in this run "
+                    f"({ctx.field_paths[_field_key(target)][:80]})")
+        if not await locator.count() or not await locator.first.is_visible() or not await locator.first.is_editable():
+            return None
+        now = await locator.first.evaluate("e => e.getAttribute('placeholder') || e.getAttribute('aria-label') || "
+                                           "(e.labels && e.labels[0] ? e.labels[0].innerText : '') || ''")
+    except Exception:
+        return None
+    what = f"its placeholder or label is now “{now.strip()[:60]}”" if now.strip() else "it no longer has that name"
+    ctx.log(f"{target.describe()}: the same field as earlier in this run, though {what}")
+    return Resolved(locator.first, healed=f"the same field as earlier in this run; {what}")
+
+
+async def _resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: int | None = None,
+                   want_visible: bool = True, heal: bool = True, acting: bool = False, kind: str = "") -> Resolved:
     timeout_ms = timeout_ms if timeout_ms is not None else ctx.settings.step_timeout_ms
     deadline = time.monotonic() + timeout_ms / 1000
     testid_attr = testid_attribute(ctx)
@@ -225,7 +368,7 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             if found is not None and not await kind_ok(found, kind):
                 found = None
             if found is None:
-                found = await _first_match(locators, target.nth, want_visible, live, kind)
+                found = await _first_match(locators, target.nth, want_visible, live, kind, ctx if acting else None)
             if found is not None:
                 return Resolved(found)
             # Not in the page itself: fields of a payment form or an embedded widget live in iframes.
@@ -259,12 +402,35 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             raise TargetNotFound(f"no such enabled control: {target.describe()} is inside an inert region ({region}), "
                                  "so nobody can click, focus or type into it until the app opens that region. "
                                  "Open it first (a step before this one), or target the control that is in use")
+    if not heal and want_visible and not target.frame:
+        hidden = await _hidden_reason(locators)
+        if hidden:  # it is there, only not drawn: say so instead of "not found"
+            step = await _hidden_step(locators)
+            if step:  # on a wizard step not opened yet (round 16): name the step and what opens it
+                reveal = (step.get("reveal") or {}).get("name") or "no control found"
+                ctx.log(f"{target.describe()} is on a step not shown yet: {step.get('step')}; revealed by {reveal}")
+                raise StepNotShown(_step_message(target, hidden, step))
+            ctx.log(f"{target.describe()} is in the page but not drawn: {hidden}")
+            raise TargetNotFound(f"could not find element: {target.describe()} as a visible element; it is in the "
+                                 f"page, but not drawn where a person sees it ({hidden})")
+    if kind == "field" and heal and not target.frame and modal is None:
+        same = await _same_field(page, target, ctx)
+        if same is not None:
+            return same
     if heal and target.words() and not target.frame:
         healed = await _heal(page, target, ctx, kind)
         if healed is not None:
             return healed
     tried = (f" (looked for the test id in {', '.join(testid_attributes(testid_attr))}; set testid_attribute "
              "when the app uses another attribute)") if target.testid else ""
+    closed = await _closed_roots(page, target) if not target.frame else {}
+    if closed.get("first"):
+        ctx.log(f"{target.describe()} starts at {closed['first']}, whose shadow root is closed")
+        raise TargetNotFound(f"could not find element: {target.describe()} ({closed['first']} has a closed shadow "
+                             "root: its page code chose mode \"closed\", so no test tool can look inside it. Selectors "
+                             "reach into open shadow roots only)")
+    tried += (f" (the page also has closed shadow roots, which no test tool can look into: "
+              f"{', '.join(closed['hosts'])})") if closed.get("hosts") else ""
     if kind and not target.frame:
         what = target.label or target.placeholder or target.name or target.text or target.describe()
         how = "labelled" if target.label else "named"
@@ -277,6 +443,14 @@ async def resolve(page: Page, target: Target, ctx: RunContext, *, timeout_ms: in
             raise TargetNotFound(f"could not find element: {target.describe()} (closest on the page: {closest}; "
                                  f"checks are never matched by similarity){tried}")
     raise TargetNotFound(f"could not find element: {target.describe()}{tried}" + await _what_is_there(page, target))
+
+
+async def _closed_roots(page: Page, target: Target) -> dict[str, Any]:
+    """Closed shadow roots on the page; ``first`` when the target's selector starts at one of their hosts."""
+    try:
+        return await page.evaluate(js.CLOSED_ROOTS, target.css or "") or {}
+    except Exception:
+        return {}
 
 
 MODAL = '[aria-modal="true"], dialog:modal'
@@ -566,9 +740,18 @@ async def _heal(page: Page, target: Target, ctx: RunContext, kind: str = "") -> 
     how = ""
     if top_score >= HEAL_SCORE and top_score - runner_up >= HEAL_MARGIN:
         chosen, how = top, f"fuzzy match {top_score:.0f}%"
-    elif ctx.ai is not None and ctx.ai.can_ask_text(ctx.run_id):
+    else:
+        chosen, how = _one_sharing_a_word(target, candidates, ctx)
+    if chosen is None and ctx.ai is not None and ctx.ai.can_ask_text(ctx.run_id):
         chosen = await _heal_with_ai(target, [cand for _, cand in ranked[:40]], ctx)
         how = "text model"
+        score = next((sc for sc, cand in ranked if cand is chosen), 0.0) if chosen is not None else 0.0
+        if chosen is not None and kind == "field" and score < FIELD_MODEL_FLOOR:
+            # A field the model picked that shares almost nothing with the target (a chat box for "Search…"):
+            # typing into the wrong field passes steps that test nothing.
+            ctx.log(f"the text model picked a field for {target.describe()} that scores {score:.0f}% "
+                    f"(under {FIELD_MODEL_FLOOR:.0f}%); not used")
+            chosen = None
     if chosen is None:
         return None
 
@@ -580,6 +763,40 @@ async def _heal(page: Page, target: Target, ctx: RunContext, kind: str = "") -> 
         })
     label = chosen.get("text") or chosen.get("aria") or chosen.get("label") or chosen.get("placeholder") or chosen["tag"]
     return Resolved(page.locator(f'[data-leanqa-id="{chosen["id"]}"]'), healed=f"{how}: {chosen['tag']} “{label}”")
+
+
+FIELD_MODEL_FLOOR = 60.0
+COMMON_WORDS = frozenset("a an and as at by for from go here in into is it me more my new now of on open or our "
+                         "see show the this to up us view we with you your click tap close start get".split())
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]{3,}", text.lower()) if w not in COMMON_WORDS}
+
+
+def _one_sharing_a_word(target: Target, candidates: list[dict[str, Any]],
+                        ctx: RunContext) -> tuple[dict[str, Any] | None, str]:
+    """A control that was renamed ("Chat with us" -> "Open chat"): the only candidate of the same role that shares
+    a word that names something (not "with", "open", "us") with the target. Two such candidates: no guess."""
+    wanted = _words(target.words())
+    if not wanted:
+        return None, ""
+    role = target.role or ""
+    sharing = []
+    for cand in candidates:
+        if role and cand.get("role") != role:
+            continue
+        label = " ".join(str(cand.get(k) or "") for k in ("text", "aria", "label", "placeholder", "title"))
+        common = wanted & _words(label)
+        if common:
+            sharing.append((cand, sorted(common)))
+    if len(sharing) != 1:
+        if len(sharing) > 1:
+            ctx.log(f"{target.describe()}: {len(sharing)} controls share a word with it; not matched by a word")
+        return None, ""
+    cand, common = sharing[0]
+    ctx.log(f"{target.describe()}: the only {role or 'control'} that shares the word “{common[0]}” stands in for it")
+    return cand, f"the only {role or 'control'} sharing the word “{common[0]}”"
 
 
 async def _heal_with_ai(target: Target, candidates: list[dict[str, Any]], ctx: RunContext) -> dict[str, Any] | None:

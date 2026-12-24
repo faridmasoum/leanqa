@@ -1,4 +1,4 @@
-"""Secret values for a run (passwords, codes, tokens) that are never written anywhere.
+"""Secret values for a run (passwords, codes, tokens): looked up and filled in here.
 
 Three sources, looked up in this order by name:
 
@@ -8,8 +8,8 @@ Three sources, looked up in this order by name:
 3. the environment of the LeanQA server.
 
 Scenarios name them as ``${NAME}`` (``fill: {target: ..., value: "${QA_ADMIN_PASSWORD}"}``) and the project file's
-``*_env`` keys name them too. The text with ``${NAME}`` is what is saved; the value is filled in at the moment it is
-typed, and every value is redacted from events, issues, results and reports.
+``*_env`` keys name them too. This module writes no file and no database row itself. Each value it hands out is
+passed to the caller's ``on_use`` hook, so the caller can redact it; the text with ``${NAME}`` is what is saved.
 """
 
 from __future__ import annotations

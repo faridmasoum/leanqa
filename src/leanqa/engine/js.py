@@ -6,6 +6,33 @@ HELPERS = r"""
   if (window.__leanqa) return;
   const q = {};
   q.xss = 0;
+  // Hosts whose shadow root is closed: nothing outside the page's own code can look in, so a failed lookup there
+  // says so instead of "not found". Wrapped before the page's scripts run.
+  q.closed = new WeakSet();
+  q.closedHosts = [];
+  try {
+    const attach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+      const root = attach.call(this, init);
+      if (init && init.mode === 'closed') { q.closed.add(this); q.closedHosts.push(this); }
+      return root;
+    };
+  } catch (e) {}
+  // The open shadow roots in the page (a chat widget, a web component), nested ones included.
+  q.roots = () => {
+    const out = [];
+    const walk = (root) => { for (const el of root.querySelectorAll('*')) if (el.shadowRoot) { out.push(el.shadowRoot); walk(el.shadowRoot); } };
+    if (document.documentElement) walk(document);
+    return out;
+  };
+  // querySelectorAll in the page and in every open shadow root.
+  q.deepAll = (sel) => {
+    const out = Array.from(document.querySelectorAll(sel));
+    for (const root of q.roots()) out.push(...root.querySelectorAll(sel));
+    return out;
+  };
+  // The parent of a node, from the top of a shadow tree to its host.
+  q.up = (node) => node.parentElement || (node.parentNode && node.parentNode.host) || null;
   q.visible = (el) => {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -18,7 +45,7 @@ HELPERS = r"""
   q.hiddenTree = (el) => {
     if (!el || !el.closest) return true;
     if (el.closest('[inert], [aria-hidden=true], [hidden], dialog:not([open]), details:not([open]) > :not(summary)')) return true;
-    for (let node = el.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+    for (let node = q.up(el); node && node !== document.documentElement; node = q.up(node)) {
       const s = getComputedStyle(node);
       if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) < 0.05) return true;
     }
@@ -39,6 +66,14 @@ HELPERS = r"""
       if (right - left < 1 || bottom - top < 1) return true;
     }
     return false;
+  };
+  // Really in view as a box: visible, not hidden by a parent, not cut off, and at least ``min`` of the window on
+  // screen. A closed drawer moved off-screen or hidden from assistive technology is not an open dialog.
+  q.inView = (el, min = 0.01) => {
+    if (!q.visible(el) || q.hiddenTree(el) || q.clipped(el)) return false;
+    const r = el.getBoundingClientRect(), vw = window.innerWidth, vh = window.innerHeight;
+    const w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)), h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    return w * h >= min * vw * vh;
   };
   // Visually hidden on purpose, for screen readers only (a "Skip to content" link): a box of a pixel or two, or
   // a clip that leaves nothing.
@@ -77,11 +112,13 @@ HELPERS = r"""
     if (r.right + scrollX <= 0 || r.bottom + scrollY <= 0 || r.left + scrollX >= Math.max(doc.scrollWidth, innerWidth))
       return 'placed outside the page (at ' + Math.round(r.left + scrollX) + ', ' + Math.round(r.top + scrollY) + ')';
     let left = r.left, top = r.top, right = r.right, bottom = r.bottom, opacity = 1;
-    for (let node = el; node && node.nodeType === 1 && node !== doc; node = node.parentElement) {
+    for (let node = el; node && node.nodeType === 1 && node !== doc; node = q.up(node)) {
       const s = node === el ? own : getComputedStyle(node);
       if (s.display === 'none') return 'display: none on ' + q.name(node);
       opacity *= parseFloat(s.opacity || '1');
       if (opacity < 0.05) return 'faded out (opacity ' + s.opacity + ' on ' + q.name(node) + ')';
+      // A shadow host is often a box of no size whose widget is drawn fixed on screen: it hides nothing.
+      if (node !== el && node.shadowRoot) continue;
       if (q.srOnly(node)) return 'for screen readers only (' + q.name(node) + ')';
       if (node === el || node === document.body) continue;
       const b = node.getBoundingClientRect();
@@ -102,6 +139,43 @@ HELPERS = r"""
     return '';
   };
   q.shown = (el) => !q.hiddenBy(el);
+  // The wizard step or panel a hidden element sits on, and the control that would show it: an element on a step
+  // not opened yet is not a defect, only a step too early. null when it is hidden for another reason.
+  q.stepOf = (el) => {
+    const STEPWORD = /step|wizard|pane|panel|stage|slide|tab|page|screen/i;
+    const closedBox = (n) => { const s = getComputedStyle(n), r = n.getBoundingClientRect();
+      return s.display === 'none' || s.visibility === 'hidden' || n.hidden || r.width < 1 || r.height < 1; };
+    let step = null;
+    for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (!closedBox(n)) continue;
+      const cls = typeof n.className === 'string' ? n.className : '';
+      const looks = n.matches('[role=tabpanel], fieldset, section, [data-step], [aria-labelledby]') || STEPWORD.test(cls) || STEPWORD.test(n.id || '');
+      const shownSibling = n.parentElement && Array.from(n.parentElement.children).some((c) => c !== n && c.tagName === n.tagName && !closedBox(c));
+      if (looks || shownSibling) step = n;
+      if (looks && shownSibling) break;
+    }
+    if (!step) return null;
+    const lab = step.getAttribute('aria-labelledby');
+    const titleEl = (lab && document.getElementById(lab.split(/\s+/)[0])) || step.querySelector('legend, h1, h2, h3, h4, [class*=title i]');
+    const name = ((step.getAttribute('aria-label') || (titleEl && titleEl.textContent) || '').replace(/\s+/g, ' ').trim()).slice(0, 60);
+    const label = (c) => ((c.getAttribute('aria-label') || c.innerText || c.value || '').replace(/\s+/g, ' ').trim()).slice(0, 60);
+    let reveal = null;
+    if (step.id) {
+      const opener = [...document.querySelectorAll(`[aria-controls="${CSS.escape(step.id)}"], a[href="#${CSS.escape(step.id)}"]`)].find(q.shown);
+      if (opener) reveal = {role: opener.getAttribute('role') || (opener.tagName === 'A' ? 'link' : 'button'), name: label(opener)};
+    }
+    if (!reveal) {
+      const NEXT = /^\s*(next|continue|proceed|forward|go on|next step)\b/i;
+      for (let scope = step.parentElement; scope && !reveal; scope = scope.parentElement) {
+        const buttons = [...scope.querySelectorAll('button, [role=button], input[type=button], input[type=submit], a')].filter(q.shown);
+        const next = buttons.find((b) => NEXT.test(label(b))) || (name && buttons.find((b) => label(b).toLowerCase() === name.toLowerCase()));
+        if (next) reveal = {role: next.tagName === 'A' && !next.getAttribute('role') ? 'link' : 'button', name: label(next)};
+        if (scope.tagName === 'FORM' || scope === document.body) break;
+      }
+    }
+    const r = step.getBoundingClientRect();
+    return {step: q.name(step), name, size: Math.round(r.width) + 'x' + Math.round(r.height), reveal};
+  };
   // What a failed check shows about an element: its box and the styles that decide whether it is seen.
   q.box = (el) => {
     if (!el || !el.getBoundingClientRect) return null;
@@ -112,20 +186,42 @@ HELPERS = r"""
   };
   // The deepest elements whose text contains the needle (whitespace and case are not compared), up to 300; null
   // when the page's text does not contain it at all.
+  // Open shadow roots are searched too: a widget's text is not in the page's own innerText.
   q.textLeaves = (needle) => {
     const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase();
     needle = norm(needle).trim();
     if (!document.body || !needle) return null;
-    const has = (el) => norm(el.innerText).includes(needle);
-    if (!has(document.body)) return null;
-    const stack = [document.body], out = [];
-    while (stack.length && out.length < 300) {
-      const el = stack.pop();
-      const kids = Array.from(el.children).filter(has);
-      if (kids.length) { stack.push(...kids.reverse()); continue; }
-      out.push(el);
+    const has = (el) => !/^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT)$/.test(el.tagName) && norm(el.innerText).includes(needle);
+    const out = [];
+    const leaves = (stack) => {
+      while (stack.length && out.length < 300) {
+        const el = stack.pop();
+        const kids = Array.from(el.children).filter(has);
+        if (kids.length) { stack.push(...kids.reverse()); continue; }
+        out.push(el);
+      }
+    };
+    if (has(document.body)) leaves([document.body]);
+    for (const root of q.roots()) leaves(Array.from(root.children).filter(has).reverse());
+    return out.length ? out : null;
+  };
+  // The text a person can read under a root (the page, or one shadow root), up to max characters: text that is
+  // hidden, for screen readers only or inside a shadow root of its own is left out.
+  q.shownText = (root, max) => {
+    const parts = [];
+    let size = 0;
+    const seen = new Map();
+    const ok = (el) => { if (!seen.has(el)) seen.set(el, q.shown(el)); return seen.get(el); };
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node && size < max; node = walker.nextNode()) {
+      const text = node.textContent.replace(/\s+/g, ' ').trim();
+      const parent = node.parentElement;
+      if (!text || !parent || /^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT)$/.test(parent.tagName)) continue;
+      if (parent.closest('[data-leanqa-hud]') || !ok(parent)) continue;
+      parts.push(text);
+      size += text.length + 1;
     }
-    return out;
+    return parts.join(' ').slice(0, max);
   };
   q.path = (el) => {
     if (!el || el.nodeType !== 1) return '';
@@ -172,7 +268,7 @@ HEAL_CANDIDATES = r"""
   const testAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa', 'data-test-id'];
   const out = [];
   let i = 0;
-  for (const el of document.querySelectorAll(sel)) {
+  for (const el of q.deepAll(sel)) {  // widget controls in open shadow roots too
     if (!q.visible(el) || el.closest('[inert]')) continue;  // nobody can use a control in an inert region
     const tag = el.tagName.toLowerCase();
     if (tag === 'input' && el.type === 'hidden') continue;
@@ -581,7 +677,7 @@ VISIBLE_ERRORS = r"""
     if (text.length >= 3 && text.length <= 200 && !out.includes(text) && !out.some((t) => t.includes(text)))
       out.push(text);
   };
-  for (const el of document.querySelectorAll(sel)) {
+  for (const el of q.deepAll(sel)) {
     if (el.closest('[data-leanqa-hud]') || !q.visible(el)) continue;
     if (el.matches('input,select,textarea,[aria-invalid=true]')) {
       for (const id of (el.getAttribute('aria-errormessage') || el.getAttribute('aria-describedby') || '').split(/\s+/)) {
@@ -606,7 +702,7 @@ OVERLAY_PROBE = r"""
   const out = [];
   const area = (r) => Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
   const consider = (el, how) => {
-    if (!el || seen.has(el) || !q.visible(el)) return;
+    if (!el || seen.has(el) || !q.inView(el)) return;
     for (const s of seen) if (s.contains(el)) return;
     const r = el.getBoundingClientRect();
     const share = area(r) / (vw * vh);
@@ -866,7 +962,7 @@ VISIBLE_STATUS = r"""
   const q = window.__leanqa;
   const out = [];
   const promo = /banner|promo|cta|call-to-action|announce|marketing|upsell|upgrade/i;
-  for (const el of document.querySelectorAll('[role=status],[aria-live=polite]')) {
+  for (const el of q.deepAll('[role=status],[aria-live=polite]')) {
     if (el.closest('[data-leanqa-hud]') || !q.shown(el)) continue;
     if (el.querySelector('form, main, nav, input, select, textarea')) continue;
     if (el.closest('a, button')) continue;
@@ -892,6 +988,68 @@ TEXT_SHOWN = r"""
   const leaves = q.textLeaves(needle);
   if (leaves === null) return 'absent';
   return leaves.some(q.shown) ? 'shown' : 'hidden';
+}
+"""
+
+# The smallest shown element that holds every word and number of a text in any order and format: "Chicken Kebab
+# x40" is found in "40 × Chicken Kebab". Quantity marks (x40, 40x, ×, *) count as the number alone. Needs two
+# words or more; the element's text may not be much longer than the wanted one. "" when none.
+TEXT_LOOSE = r"""
+(wanted) => {
+  const q = window.__leanqa;
+  const tokens = (t) => (t || '').toLowerCase().replace(/(\d)\s*[x×*](?!\p{L})/gu, '$1 ')
+    .replace(/(^|[^\p{L}])[x×*]\s*(?=\d)/gu, '$1 ').split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const want = [...new Set(tokens(wanted))];
+  if (want.length < 2 || !document.body) return '';
+  const limit = Math.max(80, 3 * wanted.length);
+  let best = '';
+  for (const el of document.body.querySelectorAll('*')) {
+    if (/^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT)$/.test(el.tagName)) continue;
+    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > limit || (best && text.length >= best.length)) continue;
+    const have = new Set(tokens(text));
+    if (want.every((t) => have.has(t)) && q.shown(el)) best = text;
+  }
+  return best;
+}
+"""
+
+# A box of no size whose content is drawn (a chat widget's shadow host, a wrapper of fixed children): a person
+# sees the widget, so a check that waits for the host is satisfied. Playwright's is_visible says no.
+DRAWN_HOST = r"""
+(el) => {
+  const q = window.__leanqa;
+  const r = el.getBoundingClientRect();
+  if (r.width >= 1 && r.height >= 1) return false;
+  if (getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden') return false;
+  let seen = 0;
+  for (const root of [el.shadowRoot, el].filter(Boolean)) {
+    for (const child of root.querySelectorAll('*')) {
+      if (++seen > 400) return false;
+      const b = child.getBoundingClientRect();
+      if (b.width >= 1 && b.height >= 1 && (!q || q.shown(child))) return true;
+    }
+  }
+  return false;
+}
+"""
+# Why an element that is in the page is not visible ("" when it is), for a check that waited for it.
+HIDDEN_BY = r"""(el) => { const q = window.__leanqa; return q ? q.hiddenBy(el) : ''; }"""
+# The wizard step a hidden element is on, and what shows it (see q.stepOf); null when not on such a step.
+STEP_OF = r"""(el) => { const q = window.__leanqa; return q && q.stepOf ? q.stepOf(el) : null; }"""
+
+# Whether a shown text is anything more than what the scenario typed, echoed back (a chat bubble with the
+# visitor's own message). "app": a shown place whose text is not one of the typed values; "echo": shown only in
+# places whose text is a typed value (give or take a short label); "none": not shown at all.
+TEXT_BEYOND_TYPED = r"""
+([needle, typed]) => {
+  const q = window.__leanqa;
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const leaves = (q.textLeaves(needle) || []).filter(q.shown);
+  if (!leaves.length) return 'none';
+  const mine = typed.map(norm).filter(Boolean);
+  const echo = (el) => { const t = norm(el.innerText || el.textContent); return mine.some((m) => t.includes(m) && t.length <= m.length + 24); };
+  return leaves.some((el) => !echo(el)) ? 'app' : 'echo';
 }
 """
 
@@ -955,7 +1113,7 @@ OPEN_MODAL = r"""
 () => {
   const q = window.__leanqa;
   for (const d of document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')) {
-    if (!q.visible(d) || q.hiddenTree(d)) continue;
+    if (!q.inView(d)) continue;
     let modal = d.getAttribute('aria-modal') === 'true';
     try { modal = modal || d.matches(':modal'); } catch (e) {}
     if (!modal) {  // a role=dialog box over a full-screen backdrop
@@ -990,7 +1148,7 @@ COVERER = r"""
   // A dialog that is open on purpose and lies over the page: the page behind it is not reachable, by design.
   let modal = '';
   for (const d of document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')) {
-    if (!q || !q.visible(d) || d.contains(el)) continue;
+    if (!q || !q.inView(d) || d.contains(el)) continue;
     const backdrop = d.parentElement && d.parentElement !== document.body ? d.parentElement : d;
     if (d.contains(top) || backdrop.contains(top) || d.matches('dialog[open]:modal') || d.getAttribute('aria-modal') === 'true') {
       const named = d.getAttribute('aria-labelledby') && document.getElementById(d.getAttribute('aria-labelledby'));
@@ -1708,5 +1866,105 @@ NEUTRAL_POINT = r"""
     }
   }
   return null;
+}
+"""
+
+# Closed shadow roots a failed lookup may have been aimed into: the host the selector starts at, when it has a
+# closed root, and the other closed hosts on the page (LeanQA's own bar is left out).
+CLOSED_ROOTS = r"""
+(css) => {
+  const q = window.__leanqa;
+  if (!q || !q.closedHosts) return { first: '', hosts: [] };
+  const hosts = q.closedHosts.filter((h) => h.isConnected && !h.closest('[data-leanqa-hud], leanqa-hud')
+    && h.tagName.toLowerCase() !== 'leanqa-hud');
+  let first = '';
+  const lead = (css || '').trim().split(/\s*[\s>+~]\s*/)[0];
+  if (lead) { try { const el = document.querySelector(lead); if (el && q.closed.has(el)) first = q.name(el); } catch (e) {} }
+  return { first, hosts: hosts.slice(0, 3).map(q.name) };
+}
+"""
+
+# A large panel or dialog on screen that shows only its header (a chat panel opened with an empty body), in the page
+# or an open shadow root. {loading: true} while it says it is loading, {empty, heading} when empty, null otherwise.
+# Only panels with a header of their own are judged: a plain backdrop or overlay is not a panel.
+EMPTY_PANEL = r"""
+() => {
+  const q = window.__leanqa;
+  if (!q) return null;
+  const vw = innerWidth, vh = innerHeight;
+  const HEAD = 'header, h1, h2, h3, [class*=header i], [class*=title i], [aria-label*=close i], [class*=close i], style, script';
+  const sel = 'dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true], [class*=panel i], [class*=drawer i], [class*=modal i], [class*=chat i]';
+  let loading = false;
+  for (const el of q.deepAll(sel)) {
+    if (el.closest('[data-leanqa-hud]') || !q.visible(el) || q.hiddenTree(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height < vw * vh * 0.2) continue;
+    const dialog = el.matches('dialog, [role=dialog], [role=alertdialog], [aria-modal=true]');
+    if (!dialog && getComputedStyle(el).position !== 'fixed') continue;
+    const head = el.querySelector('header, h1, h2, h3, [class*=header i]');
+    if (!head) continue;
+    const said = q.text(el, 200);
+    if (el.getAttribute('aria-busy') === 'true' || /loading|please wait|connecting|one moment|\u2026\s*$|\.\.\.\s*$/i.test(said)
+        || el.querySelector('[aria-busy=true], [role=progressbar], [class*=spinner i], [class*=loader i], [class*=loading i], [class*=typing i], [class*=skeleton i]')) {
+      loading = true;
+      continue;
+    }
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll(HEAD).forEach((n) => n.remove());
+    const text = (copy.textContent || '').replace(/\s+/g, ' ').trim();
+    const things = copy.querySelectorAll('img, svg, canvas, video, iframe, input, button, select, textarea, a[href], li, p, [role=button]').length;
+    if (text || things) continue;
+    return { empty: q.name(el) + (el.getRootNode() !== document ? ' inside ' + q.name(el.getRootNode().host) : ''),
+             heading: q.text(head, 60) };
+  }
+  return loading ? { loading: true } : null;
+}
+"""
+
+
+# The flicker check (checks: [flicker]): headings and status lines that go blank while a click's requests are in
+# flight, then come back. FLICKER_START notes up to 40 of them with their text and samples each animation frame
+# (and every 16 ms as a fallback); FLICKER_STOP returns, per element, its text before and after and the longest
+# time it was blank (empty, hidden or out of the page). An element replaced by the app is followed by its path.
+FLICKER_START = r"""
+() => {
+  const q = window.__leanqa;
+  if (q.flicker) clearInterval(q.flicker.timer);
+  const sel = 'h1, h2, h3, [role=heading], header, [role=status], [aria-live], [role=progressbar]';
+  const text = (el) => (el && el.isConnected && q.shown(el)) ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  const cands = (q.deepAll(sel) || []).filter((el) => !el.closest('[data-leanqa-hud]'))
+    .map((el) => ({ el, t: text(el) })).filter((c) => c.t && c.t.length <= 300);
+  // The innermost ones: a <header> whose heading blanks while its menu stays is still caught by the heading.
+  const found = cands.filter((c) => !cands.some((o) => o !== c && c.el.contains(o.el))).slice(0, 40)
+    .map((c) => ({ el: c.el, path: q.path(c.el), before: c.t.slice(0, 160), blankFrom: 0, longest: 0 }));
+  const now = () => performance.now();
+  const sample = () => {
+    const t0 = now();
+    for (const f of found) {
+      if (!f.el.isConnected && f.path) { try { f.el = document.querySelector(f.path) || f.el; } catch (e) {} }
+      const blank = !text(f.el);
+      if (blank && !f.blankFrom) f.blankFrom = t0;
+      if (!blank && f.blankFrom) { f.longest = Math.max(f.longest, t0 - f.blankFrom); f.blankFrom = 0; }
+    }
+  };
+  const state = { found, timer: setInterval(sample, 16), on: true };
+  const frame = () => { if (!state.on) return; sample(); requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
+  q.flicker = state;
+  return found.length;
+}
+"""
+FLICKER_STOP = r"""
+() => {
+  const q = window.__leanqa;
+  const state = q.flicker;
+  if (!state) return [];
+  state.on = false;
+  clearInterval(state.timer);
+  q.flicker = null;
+  const text = (el) => (el && el.isConnected && q.shown(el)) ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  return state.found.map((f) => ({ path: f.path, before: f.before, after: text(f.el).slice(0, 160),
+    blank_ms: Math.round(f.blankFrom ? Math.max(f.longest, performance.now() - f.blankFrom) : f.longest),
+    still_blank: !!f.blankFrom }));
 }
 """

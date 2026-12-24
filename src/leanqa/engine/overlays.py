@@ -189,6 +189,8 @@ async def _handle_one(page: Page, ctx: RunContext, overlay: dict[str, Any], mode
             note = f"left the dialog «{_quote(overlay, 60)}» open ({decision['purpose'] or kind}): it may be what the address opened"
             if note not in ctx.page_actions:
                 ctx.page_actions.append(note)
+            if kind == "unknown":
+                await _open_on_load(page, ctx, overlay, key)
         return False
     decision["seen"] += 1
     if kind == "signin":
@@ -219,6 +221,29 @@ async def _handle_one(page: Page, ctx: RunContext, overlay: dict[str, Any], mode
         "expected in tests, add a `click` step that closes it to the sign-in steps or a scenario.", url=page.url,
     )
     return False
+
+
+async def _open_on_load(page: Page, ctx: RunContext, overlay: dict[str, Any], key: str) -> None:
+    """A dialog LeanQA cannot name, open as soon as an address loads (a shop's "Your cart is empty" on the home
+    page): once per run, an info issue and a notice, since it changes the page for the next step of every
+    scenario that opens it. It is left open: it may be what the address is for."""
+    if ctx.overlays.get(key, {}).get("reported_on_load"):
+        return
+    ctx.overlays[key]["reported_on_load"] = True
+    text = _quote(overlay, 300)
+    ctx.log(f"a dialog is open when {page.url} loads: «{_quote(overlay, 80)}»; left open", "warning")
+    ctx.notice(f"overlay-on-load-{key}", "A dialog is open as soon as the page loads",
+               f"«{text}» covers {page.url} right after it loads, so the next step of every scenario that opens it "
+               "starts with that dialog on top. If it is not meant to open there, it is a bug; if it is, add a step "
+               "that closes it.", url=page.url, level="attention")
+    await ctx.add_issue(
+        "overlay", "info", "A dialog is open when the page loads",
+        f"«{text}» covers about {int(overlay.get('share', 0) * 100)}% of the screen as soon as {page.url} loads. "
+        "LeanQA left it open (it may be what the address opens); steps after it act with it on top.",
+        page=page, highlight=overlay.get("selector") or None,
+        details={"overlay_kind": "unknown", "text": overlay.get("text"), "on_load": True},
+        fingerprint=f"overlay|on-load|{key}",
+    )
 
 
 async def _report_first_sighting(page: Page, ctx: RunContext, overlay: dict[str, Any], decision: dict[str, Any]) -> None:

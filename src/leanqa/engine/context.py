@@ -109,6 +109,9 @@ class RunContext:
     throttle_url: str = ""
     extra_delay_ms: int = 0  # added after the app rate-limited the test
     calm_pages: int = 0  # pages in a row without being rate-limited: the extra delay is halved every few
+    client_address: str = ""  # the current conversation's address (network.client_address), "" = none
+    client_pool: Any = None  # engine.client_address.AddressPool, made on first use
+    client_throttle: dict[str, dict[str, Any]] = field(default_factory=dict)  # address -> its rate-limit back-off
     form_started: float = 0.0  # when the form under test started; throttled after that: stop testing it
     acted: set[str] = field(default_factory=set)  # controls already clicked in this run (see engine.interact)
     actions: dict[str, int] = field(default_factory=dict)  # what clicking did: clicked, dialogs, forms, skipped...
@@ -152,6 +155,7 @@ class RunContext:
     # the address was opened): a failed check says it, so a dialog LeanQA closed is never mistaken for an app bug.
     page_actions: list[str] = field(default_factory=list)
     last_goto: str = ""  # the address the scenario's last goto asked for (a failure says if the app moved)
+    moved: dict[str, str] = field(default_factory=dict)  # path the app moved a goto to -> the path the goto asked for
     private_paths: set[str] = field(default_factory=set)  # paths that sent a signed-out visitor to the sign-in page
     data_names: set[str] = field(default_factory=set)  # names of people and records seen in the app's API answers
     idle_click: str = ""  # the last click step that changed nothing (no request, navigation or page change)
@@ -160,6 +164,7 @@ class RunContext:
     signed_out_scenario: bool = False  # a scenario with signed_in: false runs: nothing signs in for it
     # the box and styles of the element a failed step was about (js q.box), attached to its issue
     failure_element: dict[str, Any] | None = None
+    scenario_source: str = ""  # the running scenario's source ("ai": written by a model, its guesses unverified)
     scenario_moved: bool = False  # the running scenario opened or changed the page itself (see crawl)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     command_answers: dict[str, bool] = field(default_factory=dict)  # command step -> allowed, asked once a run
@@ -168,12 +173,32 @@ class RunContext:
     expected_requests: list[dict[str, Any]] = field(default_factory=list)
     # The page's answers since the scenario started (method, path, status, time), for expect_request.
     responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
+    failed_requests: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))  # no answer at all
+    writing_controls: set[str] = field(default_factory=set)  # sigs of controls whose click sent data
+    start_public: bool = False  # the start page opened without signing in (round 14)
+    scenario_began: float = 0.0  # when the running scenario started (expect_no_failures since: scenario)
+    step_began: float = 0.0  # when the step before the running one started (since: step)
+    # Paths of the app the page itself called successfully while not signed in (a guest cart, a chat session):
+    # evidence that the route is meant to be public (api_access).
+    called_signed_out: set[str] = field(default_factory=set)
+    # The address a goto step is opening: a gateway status on that load is the runner's to judge (it tries once
+    # more, then names the environment), not an app issue.
+    opening: str = ""
+    # localStorage keys of the site that earlier scenarios left when this one started (not the sign-in's)
+    start_keys: list[str] = field(default_factory=list)
     # (method, url) -> the first 2 KB a refused request answered, to show in a failed expect_response
     response_bodies: dict[tuple[Any, str], str] = field(default_factory=dict)
     answered_ok: set[tuple[str, str]] = field(default_factory=set)  # (method, path) answered < 400 in this run
     opened: set[str] = field(default_factory=set)  # paths the scenarios opened (also when not audited)
     concurrent: int = 0  # other runs that tested the same address while this one ran
     password_filled: bool = False  # a scenario step typed into a password field (it may be signing in itself)
+    # What this scenario's fill steps typed (not secrets): a text check that finds only the scenario's own
+    # message echoed on the page (a chat bubble) has not seen the app answer.
+    typed: list[str] = field(default_factory=list)
+    pick_note: str = ""  # set by the locator when it chose one of several same-named controls
+    last_acted: str = ""  # where the last click or fill acted (a DOM path): picks between same-named controls
+    field_paths: dict[str, str] = field(default_factory=dict)  # a fill target's key -> where its field was found
+    password_page: str = ""  # the address the password was typed on (a sign-in path counts when it is left)
     scenario_signed_in: bool = False  # ... and the password field went away after: the scenario signed in
     current_step: str = ""  # 'step 3 (click Save)' while a scenario step runs: the page state a finding was taken in
     expected_error: bool = False  # the step expected an error page: no crash check, no audit of it
@@ -191,6 +216,9 @@ class RunContext:
     # url key -> check -> {"status": "done" | "skipped", "reason": ...}: what was checked on each page, and what
     # was not and why. Reported to the agent (get_coverage), so silence never reads as "fine".
     coverage: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
+    # check -> why a step that would have run it was never reached ("“Scenario” stopped at step 3"): the reason a
+    # check asked for ran nowhere.
+    not_reached_checks: dict[str, str] = field(default_factory=dict)
     # What a person did during the run (pause, resume, cancel, closed the window, answered in the panel, ...),
     # in order. Told to the agent that started the run, each once (see LeanQA.user_actions_since).
     user_actions: list[dict[str, Any]] = field(default_factory=list)
@@ -226,7 +254,12 @@ class RunContext:
         from ..projectfile import path_matches
 
         path = urlsplit(url).path or "/"
-        return any(path_matches(pattern.split("?")[0], path) for pattern in paths)
+        if any(path_matches(pattern.split("?")[0], path) for pattern in paths):
+            return True
+        # The app moved an address in scope to this one (an SPA router: /orders -> /main?tab=list): it is the page
+        # that was asked for.
+        source = self.moved.get(path.rstrip("/") or "/")
+        return bool(source) and any(path_matches(pattern.split("?")[0], source) for pattern in paths)
 
     def wants(self, check: str) -> bool:
         """Was this kind of check asked for? Always, unless the run was asked for some checks only."""
@@ -245,9 +278,13 @@ class RunContext:
 
     def user_action(self, kind: str, by: str, detail: str = "", effect: str = "") -> dict[str, Any]:
         """A person did something to this run. Kept in order, logged, and reported to the agent."""
-        item = {"n": len(self.user_actions) + 1, "kind": kind, "by": by, "detail": detail[:300],
-                "effect": effect[:300], "at": time.time(), "progress": self.progress.snapshot(),
+        # Redacted where it is kept (before the cut, so a secret is never left half-shown): the run summary and
+        # the reports read this list, not the event stream.
+        item = {"n": len(self.user_actions) + 1, "kind": kind, "by": by, "detail": self.redact(detail)[:300],
+                "effect": self.redact(effect)[:300], "at": time.time(), "progress": self.progress.snapshot(),
                 "scenario": self.scenario}
+        if item["detail"] != detail[:300] or item["effect"] != effect[:300]:
+            self.log(f"user action {kind}: a secret value was masked in the stored text", "info")
         self.user_actions.append(item)
         self.log(f"{_who(by)}: {kind.replace('_', ' ')}" + (f" ({detail})" if detail else ""), "warning")
         self.event({"type": "user_action", "action": item})
@@ -312,6 +349,17 @@ class RunContext:
             return not any(not self.third_party(url) for url in urls)
         return self.third_party(urls[0]) if urls else False
 
+    @property
+    def inferred_scope(self) -> str:
+        """Without scope.scripts, the folder of the WordPress plugin or theme under test (from its code): scripts
+        of other plugins are then someone else's. "" when the project is not one."""
+        if self.scope_scripts:
+            return ""
+        from ..analyzer.wordpress import assets_prefix
+
+        info = (self.project.get("analysis") or {}).get("wordpress") or {}
+        return assets_prefix(info) if isinstance(info, dict) else ""
+
     def third_party(self, source: str) -> bool:
         """Is ``source`` (a script or request address) outside what is under test? With ``scope.scripts`` declared,
         only addresses matching one of them are under test; otherwise everything on the app's own host is."""
@@ -330,7 +378,12 @@ class RunContext:
                 elif path.startswith("/" + pattern.lstrip("/")) or pattern in source:
                     return False
             return True
-        return not self.same_origin(source)
+        if not self.same_origin(source):
+            return True
+        own = self.inferred_scope
+        if own and re.match(r"/wp-content/(plugins|themes|mu-plugins)/[^/]+/", urlsplit(source).path):
+            return not urlsplit(source).path.startswith(own)  # another plugin's script on the same site
+        return False
 
     def mark_untested(self, url_or_path: str, reason: str) -> None:
         """Record why an address was not tested (the first reason wins; a later visit removes it)."""
@@ -497,14 +550,21 @@ class RunContext:
 
         ``level``: "attention" (the default: listed under "Needs your attention") or "info" (expected behaviour
         worth knowing, listed apart as a note)."""
+        url = self.redact(url)  # a stored address can carry a token in its query
         known = self.notices.get(code)
         if known is not None:
             known["count"] += 1
             if url and url not in known["pages"] and len(known["pages"]) < 20:
                 known["pages"].append(url)
             return known
-        item = {"code": code, "title": title[:200], "detail": detail[:2000], "needs_model": needs_model or "",
-                "url": url, "pages": [url] if url else [], "screenshot": screenshot, "count": 1,
+        # Redacted where it is kept (before the cut, so a secret is never left half-shown): the run summary and
+        # the reports read self.notices, not the event stream.
+        safe_title, safe_detail = self.redact(title), self.redact(detail)
+        if safe_title != title or safe_detail != detail:
+            self.log(f"notice {code}: a secret value was masked in the stored text", "info")
+        item = {"code": code, "title": safe_title[:200], "detail": safe_detail[:2000],
+                "needs_model": needs_model or "", "url": url, "pages": [url] if url else [],
+                "screenshot": screenshot, "count": 1,
                 "level": level if level in ("attention", "info") else "attention",
                 "scenario": self.scenario, "ts": time.time()}
         self.notices[code] = item
@@ -703,6 +763,13 @@ class RunContext:
         details.setdefault("viewport", self.viewport)
         if self._step_label():
             details.setdefault("after_step", self._step_label())
+        if self.action and "after_click" not in details and "after_action" not in details:
+            # Found in a state a click of the crawl produced (a drawer, a menu): say which click, so it is not
+            # taken for how the page looks when it opens.
+            details["after_click"] = self.action
+            description = (description + f"\n\nSeen after LeanQA clicked {self.action}; the page does not show "
+                           "this state when it opens.")[:4000]
+            self.log(f"issue “{title[:80]}” is from the state after clicking {self.action}")
         if self.role:
             details["roles"] = [self.role]
         rule = rule or (f"{kind}:{details['rule']}" if details.get("rule") else f"{kind}:{rule_of(title)}")
@@ -739,6 +806,9 @@ def issue_origin(issue: dict[str, Any]) -> str:
         return details["origin"]
     return "third_party" if details.get("third_party") else "own"
 
+
+# A proxy's or tunnel's error pages (Cloudflare answers 52x): they come and go, the app's code is not behind them.
+GATEWAY_STATUSES = {502, 503, 504, *range(520, 531)}
 
 SITE_KINDS = {"security", "seo", "perf"}  # about the site as a whole: its server, headers, cookies, speed
 ELEMENT_KINDS = {"a11y", "layout", "image", "link", "form", "interaction", "i18n", "visual"}

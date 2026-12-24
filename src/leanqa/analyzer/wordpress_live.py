@@ -84,17 +84,41 @@ def parse_index(data: Any) -> list[dict[str, Any]]:
 
 
 def read_index(base_url: str, *, cookies: dict[str, str] | None = None, nonce: str = "",
-               timeout: float = 10.0) -> list[dict[str, Any]] | None:
-    """Every route the site's REST index lists, or None when no index answered."""
+               timeout: float = 10.0, tries: int = 3, why: list[str] | None = None) -> list[dict[str, Any]] | None:
+    """Every route the site's REST index lists, or None when no index answered. A tunnel or proxy in front of the
+    site sometimes answers with an error page or a cut-off body: each address is tried ``tries`` times. ``why``
+    collects what each failed try got."""
+    import time
+
     headers = {"Accept": "application/json", **({"X-WP-Nonce": nonce} if nonce else {})}
-    for url in _index_urls(base_url):
-        try:
-            response = httpx.get(url, headers=headers, cookies=cookies or {}, timeout=timeout, follow_redirects=True)
-            data = response.json()
-        except (httpx.HTTPError, ValueError):
-            continue
-        if isinstance(data, dict) and isinstance(data.get("routes"), dict):
-            return parse_index(data)
+    refused = False
+    for attempt in range(max(1, tries)):
+        if attempt and refused:  # nothing listens there: waiting will not change that
+            break
+        if attempt:
+            time.sleep(1.5 * attempt)
+        refused = False
+        for url in _index_urls(base_url):
+            try:
+                response = httpx.get(url, headers=headers, cookies=cookies or {}, timeout=timeout,
+                                     follow_redirects=True)
+            except httpx.HTTPError as exc:
+                if why is not None:
+                    why.append(f"{url}: {type(exc).__name__}")
+                refused = isinstance(exc, httpx.ConnectError)
+                continue
+            refused = False  # something answered: a later try may get the index
+            try:
+                data = response.json()
+            except ValueError:
+                if why is not None:
+                    kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
+                    why.append(f"{url}: HTTP {response.status_code}, {kind}, not JSON")
+                continue
+            if isinstance(data, dict) and isinstance(data.get("routes"), dict):
+                return parse_index(data)
+            if why is not None:
+                why.append(f"{url}: HTTP {response.status_code}, JSON without routes")
     return None
 
 
@@ -108,15 +132,25 @@ def plugin_routes(routes: list[dict[str, Any]], namespaces: set[str]) -> list[di
 def rest_routes(base_url: str, analysis: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
     """The plugin's REST routes and where they came from ("the live REST index" or "the code")."""
     namespaces = code_namespaces(analysis)
-    live = read_index(base_url) if base_url else None
+    why: list[str] = []
+    live = read_index(base_url, why=why) if base_url else None
+    index = urljoin(base_url.rstrip('/') + '/', 'wp-json/') if base_url else ""
     if live is not None:
         found = plugin_routes(live, namespaces)
         if found or not namespaces:
-            return found, f"the live REST index ({urljoin(base_url.rstrip('/') + '/', 'wp-json/')})"
+            return found, f"the live REST index ({index})"
+        unused = f"the live REST index ({index}) lists none of the code's namespaces ({', '.join(sorted(namespaces))})"
+    else:
+        unused = (f"the live REST index ({index}) could not be read ({'; '.join(dict.fromkeys(why))[:300]})"
+                  if base_url else "")
+    public = {r["path"] for r in analysis.get("routes") or [] if isinstance(r, dict) and r.get("public")}
     code = [{"path": r["path"], "namespace": namespace_of(r["path"]), "methods": list(r.get("methods") or ["GET"]),
-             "required": {}, "params": re.findall(r":(\w+)", r["path"]), "pattern": ""}
+             "required": {}, "params": re.findall(r":(\w+)", r["path"]), "pattern": "",
+             **({"public": True} if r["path"] in public else {})}
             for r in analysis.get("routes") or [] if isinstance(r, dict) and r.get("method") == "REST"]
-    return code, "the code (register_rest_route calls written out literally; routes registered in loops are missed)"
+    found_in = ("the code (register_rest_route calls; computed namespaces and routes in loops over anything but a "
+                "literal list are missed)")
+    return code, found_in + (f"; {unused}" if unused else "")
 
 
 ADMIN_MENU_JS = """() => [...document.querySelectorAll('#adminmenu a[href]')].map(a => ({

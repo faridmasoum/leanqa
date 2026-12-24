@@ -192,8 +192,10 @@ async def test_a_form_whose_limit_is_announced_is_paced_instead_of_hitting_it(co
     refused = module.LIMITER.refused
     detail = await _chatomatic(core, url)
     _form_titles(detail)
-    assert module.LIMITER.refused == refused  # X-RateLimit-Remaining: 0 was waited out, never answered 429
-    logs = " ".join(e.get("message", "") for e in core.db.run_events(detail["id"]) if e.get("type") == "log")
+    events = [e for e in core.db.run_events(detail["id"]) if e.get("type") == "log"]
+    logs = " ".join(e.get("message", "") for e in events)
+    # X-RateLimit-Remaining: 0 was waited out, never answered 429 (on failure: what the run logged, with times)
+    assert module.LIMITER.refused == refused, [(round(e["ts"] % 1000, 2), e.get("message", "")[:110]) for e in events]
     assert "limits how often it may be sent" in logs
 
 

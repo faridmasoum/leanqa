@@ -2,10 +2,16 @@
 
 DSL_REFERENCE = """\
 A scenario is YAML: {name, steps: [...], viewport?: desktop|tablet|mobile, tags?: [...], role?: ROLE,
-setup?: [...], teardown?: [...], variables?: {name: value}, each?: [{name: value}, ...]}.
+setup?: [...], teardown?: [...], variables?: {name: value}, each?: [{name: value}, ...], fresh?: true,
+client_address?: 10.77.0.5 | false}.
 setup steps run first; teardown steps run last, also after a failed step (put back what setup changed).
 variables are ${name} values from the start. each runs the scenario once per row, named "Name [k=v]", with the
 row's values as ${name}: e.g. each: [{mode: dark}, {mode: light}] with command: "wp option update x ${mode}".
+fresh: true starts the scenario in a new tab with every opened site's storage cleared (a chat that remembers the
+last conversation); a signed-in run keeps only its sign-in. Each run already starts clean, and sessionStorage is
+cleared between scenarios.
+client_address: the address this scenario sends to the app (X-Forwarded-For, or network.client_address.header),
+over the pool network.client_address gives each conversation; false sends none. ${client_address} holds it.
 role names an account declared in the project file (signin.roles, see get_project_file_format): the scenario runs
 signed in as that role. Without a role it runs signed out (and crawls run once more for every declared role).
 When LeanQA signed in before the scenarios (the start page asked for it), every scenario starts with that session:
@@ -18,11 +24,16 @@ dialog first. An action that finds several elements with different names uses th
 candidates listed (add exact: true or nth: N); a control repeated on every row uses the first. selector is accepted as another name for css. Paths are relative to the project URL.
 A TARGET may add frame: "part of the frame's address or name" (e.g. {label: Card number, frame: js.stripe.com})
 to look only inside that iframe; without it, a field not found on the page is looked for in every iframe.
+Open shadow roots (a chat widget, a web component) are searched by every target and text check: css: "#host
+.send" starts at the shadow host and goes into its open root. A closed shadow root cannot be reached by any tool;
+a target aimed into one fails saying so.
 
 Navigation   - goto: /path          - back / forward / reload        - viewport: mobile
              - goto: {path: /wp-admin/options.php, expect_status: 403}   (or [401, 403]): the page must answer
                that status; the 4xx is then the expected result, not an error, and the page is not audited
-             goto keeps the query string and #hash exactly. After it, only consent-type popups are closed (cookie
+             goto keeps the query string and #hash exactly, and waits for an app's router to stop changing the
+             address; when the app moved to another path its note says "the app moved to ..." (and a run's paths
+             include the page it moved to). After it, only consent-type popups are closed (cookie
              banners, newsletter, install prompts); a product tour, confirm or error dialog stays open so the
              scenario can check it. Every dialog LeanQA closed is in the step's note and in a failed check's
              message ("Before this check LeanQA ...").
@@ -34,8 +45,14 @@ Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - che
              - upload: {target: TARGET, value: path/to/file}                - press: Enter
              - wait: 500 (ms, 0 to 120000)  - wait_for: TARGET   - screenshot: name
              - wait_until: {text: "Chat ended", timeout_ms: 90000}   polls until it is true (also no_text, url,
-               target); timeout_ms up to 300000, default the step timeout. For what happens later (a timeout in
-               the app, a cron job). There is no time limit for a whole run.
+               target, or settled: true for an SPA route that stopped changing); timeout_ms up to 300000, default
+               the step timeout. For what happens later (a timeout in the app, a cron job). There is no time limit
+               for a whole run.
+             - stable_ms: N (wait_until, expect_no_text, expect_hidden; up to 10000): the state must hold N ms
+               without a break. An app that clears a header while it loads the next screen passes a plain "gone"
+               check at once: {no_text: "Question 1 of", stable_ms: 500} waits until the next screen is there.
+             A scenario whose last click, fill, select or press is not followed by a check (expect_*, wait_until,
+             wait_for) is reported as incomplete, not passed: end each path with what it should lead to.
 Assertions   Each waits up to the step timeout for the page to match, then fails. A check passes only on what it
              names: it is never matched by similarity (a failed one names the closest element on the page instead).
              - expect_text: "words"     the page's visible text contains the words (case-insensitive substring;
@@ -46,8 +63,14 @@ Assertions   Each waits up to the step timeout for the page to match, then fails
                expect_no_text: {text: "Saturday", within: {css: .message}, last: 1}
              - expect_url: /part        the address contains /part; re:REGEX matches a regular expression
              - expect_title: "words"    the title contains the words; re:REGEX allowed
-             - wait_for: TARGET         an element is visible (e.g. wait_for: {text: "Order received"})
+             - wait_for: TARGET         an element is visible (e.g. wait_for: {text: "Order received"});
+                                        wait_for: {url: /dashboard} waits for the address (= wait_until url)
              - expect_visible: TARGET   - expect_hidden: TARGET
+             - reload_keeps: [TARGET, ...]  reload, then each region shows the same text and field values as
+                                        before (state kept only in memory resets: a high `state` issue)
+             - expect_no_failures: [/public/v1, /api/*/live]  no request to these addresses answered 400+
+                                        or went unanswered since the scenario started (a path is also a
+                                        prefix; {paths: [...], since: step} looks only since the step before)
              - expect_value: {target: TARGET, value: "x"}   a field's value equals x
              - expect_count: {target: TARGET, value: 3}     exactly that many matching elements
              - expect_status: 403 (or [401, 403])   the status of the last page opened or request sent
