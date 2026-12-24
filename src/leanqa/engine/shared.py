@@ -372,15 +372,22 @@ async def around_run(ctx: Any, locks: dict[str, asyncio.Lock], body: Callable[[]
     log = ctx.log
     try:
         if local is not None:
-            if local.locked():
+            if not local.locked():
+                # Free: taken here and now. acquire() on a free lock does not give way to other runs, while
+                # wait_for() may (Python 3.11 runs it in a task of its own): a run starting in that gap saw the
+                # lock free, said nothing, and then waited behind this one without a word in its log.
+                await local.acquire()
+                LOCAL_HOLDERS[origin] = ctx.run_id
+                log(f"shared site: this run has {origin} to itself among the runs of this server", "info")
+            else:
                 log(f"shared site: run {LOCAL_HOLDERS.get(origin, '?')} of this server is testing {origin}; "
                     "waiting for it", "info")
-            try:
-                await asyncio.wait_for(local.acquire(), spec.wait_s or None)
-            except TimeoutError:
-                raise LockTimeout(f"run {LOCAL_HOLDERS.get(origin, '?')} kept {origin} for {spec.wait_s}s "
-                                  "(shared.wait_s)") from None
-            LOCAL_HOLDERS[origin] = ctx.run_id
+                try:
+                    await asyncio.wait_for(local.acquire(), spec.wait_s or None)
+                except TimeoutError:
+                    raise LockTimeout(f"run {LOCAL_HOLDERS.get(origin, '?')} kept {origin} for {spec.wait_s}s "
+                                      "(shared.wait_s)") from None
+                LOCAL_HOLDERS[origin] = ctx.run_id
         if allowed and spec.lock in ("wp-option", "command"):
             await site.acquire(ctx.run_id, holder, log)
             site_locked = True
