@@ -35,9 +35,10 @@ documentation at the time of writing; if one does not work, check your agent's M
 Run it in the folder your agent sessions start in:
 
 ```sh
-leanqa install-mcp                                  # Claude Code, this folder (.mcp.json)
-leanqa install-mcp --scope user                     # Claude Code, every folder (runs `claude mcp add`)
-leanqa install-mcp --client cursor                  # or windsurf, vscode, codex, gemini
+leanqa install-mcp --list                           # the supported clients: id and name
+leanqa install-mcp                                  # the first client listed, this folder (its project file)
+leanqa install-mcp --scope user                     # the same client, every folder (runs its own `mcp add`)
+leanqa install-mcp --client ID                      # any other client, with ID taken from the list
 leanqa install-mcp --stdio                          # the agent starts LeanQA itself
 leanqa install-mcp --print                          # show the entry, change nothing
 ```
@@ -52,25 +53,26 @@ afterwards.
 
 - whether LeanQA answers on its port, or another program holds the port;
 - whether `POST /mcp` answers `initialize`;
-- every agent config that names `leanqa` for sessions in that folder (Claude Code's `.mcp.json` and
-  `~/.claude.json`, Cursor, VS Code, Windsurf, Codex, Gemini), the port it points at, and a stdio command that
+- every agent config that names `leanqa` for sessions in that folder (the CLI agent's `.mcp.json` and
+  its user config file, Cursor, VS Code, Windsurf, Codex, Gemini), the port it points at, and a stdio command that
   is not on `PATH`;
-- for Claude Code, whether the project's `.mcp.json` entry was approved, declined
-  (`claude mcp reset-project-choices`) or not yet asked.
+- for the CLI agent, whether the project's `.mcp.json` entry was approved, declined
+  (the doctor prints the client's own command that resets it) or not yet asked.
 
 Each fault comes with the line that fixes it. The MCP tool `doctor(project_path?)` and `GET /api/doctor` give
 the same checks.
 
-### Claude Code
+### CLI agent
 
-`.mcp.json` in your project (`leanqa install-mcp` writes it), or for every folder
-`claude mcp add --transport http --scope user leanqa http://127.0.0.1:7878/mcp`:
+`.mcp.json` in your project (`leanqa install-mcp` writes it), or for every folder the client's own
+`mcp add --transport http --scope user leanqa http://127.0.0.1:7878/mcp` (`leanqa install-mcp --scope user
+--print` shows the full command):
 
 ```json
 {"mcpServers": {"leanqa": {"type": "http", "url": "http://127.0.0.1:7878/mcp"}}}
 ```
 
-`claude mcp list` shows what a session in that folder sees.
+The client's own `mcp list` shows what a session in that folder sees.
 
 ### Cursor
 
@@ -138,7 +140,7 @@ installed only in a project's virtual environment, run it through that environme
 | Tool | What it does |
 |---|---|
 | `connect(project_path?, url?, capabilities?, context?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
-| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. |
+| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. A `start_command` that is not an ordinary dev-server command is kept only with `user_confirmed=true`. |
 | `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?, save_scenarios?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
 | `validate_scenarios(scenarios)` | Check scenarios (YAML, step names, values) without opening a browser. |
 | `get_run_summary(run_id)` | A finished run as JSON: verdicts for scenarios and audit, failed scenarios, new findings on the changed pages and elsewhere. |
@@ -172,10 +174,10 @@ installed only in a project's virtual environment, run it through that environme
 | `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. For WordPress: REST routes left out as public (by code, or called by the visitor page) and `register_rest_route` calls LeanQA could not read. |
 | `get_user_actions(run_id)` | Everything a person did during the run, with where the run was and the effect. |
 | `get_settings(project_id)` | Every project setting with its value and where it comes from (project, global, default). |
-| `update_project_settings(project_id, changes, user_confirmed?)` | Change settings of one project only. `allow_destructive` needs `user_confirmed=true`. |
+| `update_project_settings(project_id, changes, user_confirmed?)` | Change settings of one project only. `allow_destructive` needs `user_confirmed=true`, and so does a project-file block that turns on or gives a shell command (`commands.allow`, `app.start`, a role's `cookie_command`, a shared-site lock command). |
 | `get_ai_status()` | Models configured (cheapest first), and what having none means for the agent's tokens. |
 | `set_failure_cause(run_id, scenario, cause, note?, step?)` | Move a failed scenario to `app`, `scenario`, `tool` or `environment` after checking it; the run's status follows. |
-| `doctor(project_path?)` | Why an agent does or does not see LeanQA: the server on the port, `/mcp`, every agent config naming it, Claude Code approval; each fault with its fix. |
+| `doctor(project_path?)` | Why an agent does or does not see LeanQA: the server on the port, `/mcp`, every agent config naming it, the CLI agent's approval; each fault with its fix. |
 | `find_app_url(project_id)` | Ask the configured model where the app runs and store the answer. |
 | `suggest_scenarios(project_id, goal?)` | Ask the configured model for journey scenarios and save them. |
 | `update_scenario(scenario_id, scenario_yaml?, enabled?)` / `delete_scenario(scenario_id)` | Change, turn off or delete a saved scenario. |

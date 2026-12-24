@@ -54,7 +54,7 @@ Write-Host ""
 Write-Host "Start the panel:     leanqa up          (then open http://localhost:7878)"
 Write-Host "Test a running app:  leanqa run http://localhost:3000"
 Write-Host "Check the setup:     leanqa doctor"
-Write-Host "Connect your agent:  leanqa install-mcp   (Claude Code; --client cursor, vscode, codex, gemini, windsurf)"
+Write-Host "Connect your agent:  leanqa install-mcp   (leanqa install-mcp --list shows the supported agents)"
 
 # 4. Start
 if ($env:LEANQA_NO_START -ne "1") {

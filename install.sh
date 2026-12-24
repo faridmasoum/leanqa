@@ -80,7 +80,7 @@ say ""
 say "Start the panel:     $RUN up          (then open http://localhost:7878)"
 say "Test a running app:  $RUN run http://localhost:3000"
 say "Check the setup:     $RUN doctor"
-say "Connect your agent:  $RUN install-mcp   (Claude Code; --client cursor, vscode, codex, gemini, windsurf)"
+say "Connect your agent:  $RUN install-mcp   ($RUN install-mcp --list shows the supported agents)"
 
 # --- 4. Start -------------------------------------------------------------------------
 if [ "${LEANQA_NO_START:-0}" = "1" ]; then

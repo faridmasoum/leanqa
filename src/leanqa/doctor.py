@@ -90,8 +90,8 @@ def agent_checks(host: str, port: int, project: Path, home: Path | None = None, 
     found = agents.find_entries(project, home)
     if not found:
         checks.append((False, f"No agent config on this machine names {agents.NAME!r} for sessions in {project}",
-                       "Register it: leanqa install-mcp (Claude Code: .mcp.json in this folder; add --scope user "
-                       "for every folder), then restart the agent session."))
+                       "Register it: leanqa install-mcp (the default client writes .mcp.json in this folder; add "
+                       "--scope user for every folder), then restart the agent session."))
     for item in found:
         where = f"{item.client.label} ({item.scope}, {item.path})"
         if item.url:
@@ -111,18 +111,19 @@ def agent_checks(host: str, port: int, project: Path, home: Path | None = None, 
             checks.append((False, f"{where} has neither an address nor a command",
                            f"Rewrite it: leanqa install-mcp --client {item.client.id}"))
         if item.approval == "declined":
-            checks.append((False, f"Claude Code was told not to load {agents.NAME!r} from {item.path}",
-                           "Run `claude mcp reset-project-choices` in this folder, then restart the session and "
-                           "approve it."))
+            checks.append((False, f"{item.client.label} was told not to load {agents.NAME!r} from {item.path}",
+                           f"Run `{agents.CLI_AGENT_BINARY} mcp reset-project-choices` in this folder, then restart the session "
+                           "and approve it."))
         elif item.approval == "pending":
-            checks.append((None, f"Claude Code asks to approve {agents.NAME!r} from {item.path} when a session "
+            checks.append((None, f"{item.client.label} asks to approve {agents.NAME!r} from {item.path} when a session "
                                  "starts in this folder",
                            "Approve it when asked (or run /mcp in the session)."))
-    if found and not any(f.client.id == "claude-code" for f in found) and shutil.which("claude"):
-        checks.append((None, "Claude Code is installed but has no LeanQA entry for this folder",
-                       "leanqa install-mcp --client claude-code"))
+    cli_agent = agents.BY_ID[agents.CLI_AGENT_ID]
+    if found and not any(f.client.id == cli_agent.id for f in found) and shutil.which(agents.CLI_AGENT_BINARY):
+        checks.append((None, f"{cli_agent.label} is installed but has no LeanQA entry for this folder",
+                       f"leanqa install-mcp --client {cli_agent.id}"))
     checks.append((None, "Agents read MCP servers when a session starts: after any change here, start a new session "
-                         "(Claude Code: `claude mcp list` shows what it sees)", ""))
+                         f"({cli_agent.label}: `{agents.CLI_AGENT_BINARY} mcp list` shows what it sees)", ""))
     return checks
 
 

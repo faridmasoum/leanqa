@@ -57,15 +57,15 @@ def test_install_merges_into_an_existing_mcp_json_and_backs_it_up_once(tmp_path)
     project.mkdir()
     (project / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "other-server"}}}))
     url = agents.mcp_url("127.0.0.1", 7878)
-    done = agents.install("claude-code", "project", project, home, url)
+    done = agents.install(agents.CLI_AGENT_ID, "project", project, home, url)
     assert done["action"] == "added"
     data = json.loads((project / ".mcp.json").read_text())
     assert data["mcpServers"]["other"] == {"command": "other-server"}
     assert data["mcpServers"]["leanqa"] == {"type": "http", "url": "http://127.0.0.1:7878/mcp"}
     backup = project / (".mcp.json" + agents.BACKUP_SUFFIX)
     assert json.loads(backup.read_text()) == {"mcpServers": {"other": {"command": "other-server"}}}
-    assert agents.install("claude-code", "project", project, home, url)["action"] == "unchanged"
-    done = agents.install("claude-code", "project", project, home, agents.mcp_url("0.0.0.0", 7900))
+    assert agents.install(agents.CLI_AGENT_ID, "project", project, home, url)["action"] == "unchanged"
+    done = agents.install(agents.CLI_AGENT_ID, "project", project, home, agents.mcp_url("0.0.0.0", 7900))
     assert done["action"] == "updated"
     assert json.loads(backup.read_text()) == {"mcpServers": {"other": {"command": "other-server"}}}  # first copy kept
 
@@ -85,12 +85,12 @@ def test_codex_toml_entry_is_replaced_and_other_tables_are_kept(tmp_path):
     assert data["mcp_servers"]["other"] == {"command": "o"}
 
 
-def test_claude_user_scope_without_the_claude_command_prints_the_line(tmp_path, monkeypatch):
+def test_cli_agent_user_scope_without_its_command_prints_the_line(tmp_path, monkeypatch):
     monkeypatch.setattr(agents.shutil, "which", lambda name: None)
-    done = agents.install("claude-code", "user", tmp_path, tmp_path, "http://127.0.0.1:7878/mcp")
+    done = agents.install(agents.CLI_AGENT_ID, "user", tmp_path, tmp_path, "http://127.0.0.1:7878/mcp")
     assert done["action"] == "run this command"
-    assert done["command"] == ["claude", "mcp", "add", "--transport", "http", "--scope", "user", "leanqa",
-                               "http://127.0.0.1:7878/mcp"]
+    assert done["command"] == [agents.CLI_AGENT_BINARY, "mcp", "add", "--transport", "http", "--scope", "user",
+                               "leanqa", "http://127.0.0.1:7878/mcp"]
 
 
 def test_a_client_without_that_scope_says_which_one_it_has(tmp_path):
@@ -122,22 +122,24 @@ def test_doctor_names_a_wrong_port_a_declined_approval_and_a_missing_stdio_comma
     home.mkdir()
     (project / ".mcp.json").write_text(json.dumps({"mcpServers": {"leanqa": {"type": "http",
                                                                              "url": "http://127.0.0.1:7999/mcp"}}}))
-    (home / ".claude.json").write_text(json.dumps({"projects": {str(project.resolve()): {
+    (home / agents.CLI_AGENT_USER_FILE).write_text(json.dumps({"projects": {str(project.resolve()): {
         "disabledMcpjsonServers": ["leanqa"],
         "mcpServers": {"leanqa": {"type": "stdio", "command": "/nowhere/leanqa", "args": ["mcp"]}}}}}))
     text = render(agent_checks("127.0.0.1", 7878, project, home, in_server=True))
-    assert "Claude Code (project" in text and "http://127.0.0.1:7999/mcp: LeanQA is on port 7878" in text
-    assert "Claude Code was told not to load 'leanqa'" in text and "claude mcp reset-project-choices" in text
-    assert "Claude Code (local" in text and "/nowhere/leanqa mcp (not found)" in text
+    label = agents.BY_ID[agents.CLI_AGENT_ID].label
+    assert f"{label} (project" in text and "http://127.0.0.1:7999/mcp: LeanQA is on port 7878" in text
+    assert f"{label} was told not to load 'leanqa'" in text
+    assert f"{agents.CLI_AGENT_BINARY} mcp reset-project-choices" in text
+    assert f"{label} (local" in text and "/nowhere/leanqa mcp (not found)" in text
 
 
 def test_doctor_sees_a_pending_approval_and_an_approved_one(tmp_path):
     project, home = tmp_path / "app", tmp_path / "home"
-    (project / ".claude").mkdir(parents=True)
+    (project / agents.CLI_AGENT_SETTINGS_DIR).mkdir(parents=True)
     home.mkdir()
-    agents.install("claude-code", "project", project, home, "http://127.0.0.1:7878/mcp")
+    agents.install(agents.CLI_AGENT_ID, "project", project, home, "http://127.0.0.1:7878/mcp")
     assert [f.approval for f in agents.find_entries(project, home)] == ["pending"]
-    (project / ".claude" / "settings.local.json").write_text(json.dumps({"enabledMcpjsonServers": ["leanqa"]}))
+    (project / agents.CLI_AGENT_SETTINGS_DIR / "settings.local.json").write_text(json.dumps({"enabledMcpjsonServers": ["leanqa"]}))
     assert [f.approval for f in agents.find_entries(project, home)] == ["approved"]
 
 
@@ -154,9 +156,15 @@ def test_install_mcp_and_doctor_on_the_command_line(tmp_path, monkeypatch):
     done = runner.invoke(cli_app, ["install-mcp", "--project", str(project)])
     assert done.exit_code == 0, done.output
     assert "leanqa" in json.loads((project / ".mcp.json").read_text())["mcpServers"]
-    assert "install-mcp: Claude Code project added" in (home / ".leanqa" / "server.log").read_text()
+    assert f"install-mcp: {agents.BY_ID[agents.CLI_AGENT_ID].label} project added" in (home / ".leanqa" / "server.log").read_text()
     wrong = runner.invoke(cli_app, ["install-mcp", "--client", "nope"])
     assert wrong.exit_code == 2 and "Unknown client" in wrong.output
+
+
+def test_install_mcp_lists_the_client_ids_and_names():
+    listed = CliRunner().invoke(cli_app, ["install-mcp", "--list"])
+    assert listed.exit_code == 0, listed.output
+    assert listed.output.splitlines() == [f"{item.id}  {item.label}" for item in agents.CLIENTS]
 
 
 def test_the_doctor_tool_is_listed_and_answers(client, tmp_path):
@@ -170,14 +178,15 @@ def test_the_doctor_tool_is_listed_and_answers(client, tmp_path):
 def test_the_panel_agents_page_matches_the_client_table():
     page = (ROOT / "web" / "src" / "pages" / "Agents.tsx").read_text()
     for item in agents.CLIENTS:
-        assert re.search(rf'"?{re.escape(item.id)}"?: \{{', page), item.id
-        block = page.split(f"{item.id}" + ('": {' if "-" in item.id else ": {"), 1)[1].split("},\n    ", 1)[0]
+        key = "cli" if item.id == agents.CLI_AGENT_ID else item.id  # the page keys that entry without the id
+        assert re.search(rf'"?{re.escape(key)}"?: \{{', page), item.id
+        block = page.split(f"{key}" + ('": {' if "-" in key else ": {"), 1)[1].split("},\n    ", 1)[0]
         if item.servers_key:
             assert item.servers_key in block and item.url_key in block, (item.id, block)
         for key, value in item.extra.items():
             assert f'{key}: "{value}"' in block, (item.id, key)
     docs = (ROOT / "docs" / "agents.md").read_text()
-    assert "leanqa install-mcp" in docs and "`doctor(project_path?)`" in docs and "### Claude Code" in docs
+    assert "leanqa install-mcp" in docs and "`doctor(project_path?)`" in docs and "### CLI agent" in docs
 
 
 # --- 2. sign-in without a password ----------------------------------------------------------------------------------
@@ -416,7 +425,9 @@ async def test_runs_of_one_server_against_one_site_take_turns(core, demo_url, tm
     events = {run["id"]: core.db.run_events(run["id"]) for run in (one, two)}
     waiting = [rid for rid, items in events.items()
                if any("is testing" in e.get("message", "") and "waiting for it" in e.get("message", "") for e in items)]
-    assert len(waiting) == 1, waiting  # whichever reached the lock second waited for the other
+    # whichever reached the lock second waited for the other (on failure: what each run logged, with times)
+    assert len(waiting) == 1, {rid: [(round(e["ts"] % 1000, 2), e.get("message", "")[:90]) for e in items]
+                               for rid, items in events.items()}
     holder = next(rid for rid in events if rid not in waiting)
 
     def ready(rid: str) -> float:

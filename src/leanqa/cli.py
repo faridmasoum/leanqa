@@ -18,6 +18,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from . import __version__
+from .agents import CLI_AGENT_ID
 from .config import get_settings
 
 app = typer.Typer(add_completion=False, no_args_is_help=True,
@@ -684,17 +685,23 @@ def restore(run_id: str = typer.Argument(..., help="The run whose site changes t
 
 @app.command("install-mcp")
 def install_mcp(
-    client: str = typer.Option("claude-code", help="claude-code, cursor, windsurf, vscode, codex or gemini."),
+    client: str = typer.Option(CLI_AGENT_ID, show_default=False,
+                               help="A client id from --list (the first one listed when left out)."),
     scope: str = typer.Option("project", help="project (a file in the project folder) or user (every folder)."),
     project: Path = typer.Option(Path("."), help="The folder agent sessions start in."),
     stdio: bool = typer.Option(False, "--stdio", help="Have the agent start LeanQA itself instead of connecting "
                                                       "to the running server."),
     print_only: bool = typer.Option(False, "--print", help="Show the entry and where it goes; change nothing."),
+    list_clients: bool = typer.Option(False, "--list", help="List the client ids and names, then stop."),
 ) -> None:
-    """Register LeanQA's MCP server with a coding agent in one line, e.g. `leanqa install-mcp` for Claude Code."""
+    """Register LeanQA's MCP server with a coding agent in one line: `leanqa install-mcp --list` shows the clients."""
     from . import agents
     from .serverlock import log as server_log
 
+    if list_clients:
+        for known_client in agents.CLIENTS:
+            print(f"{known_client.id}  {known_client.label}")
+        return
     settings = get_settings()
     url = agents.mcp_url(settings.host, settings.port)
     known = agents.BY_ID.get(client)
@@ -706,8 +713,8 @@ def install_mcp(
         raise typer.Exit(2)
     if print_only:
         value = agents.entry(known, url, stdio)
-        if known.id == "claude-code" and scope == "user":
-            print(" ".join(agents.claude_add_command(url, scope, stdio)))
+        if known.id == agents.CLI_AGENT_ID and scope == "user":
+            print(" ".join(agents.cli_agent_add_command(url, scope, stdio)))
         else:
             try:
                 where = agents.config_path(known, scope, project.resolve(), Path.home())
@@ -725,7 +732,7 @@ def install_mcp(
     target = done.get("path") or " ".join(done.get("command") or [])
     server_log(settings.home, f"install-mcp: {done['client']} {scope} {done['action']}: {target}")
     if done["action"] == "run this command":
-        console.print(f"`claude` is not on PATH. Run this where it is:\n  {escape(target)}")
+        console.print(f"`{agents.CLI_AGENT_BINARY}` is not on PATH. Run this where it is:\n  {escape(target)}")
     else:
         console.print(f"[green]✓[/] {done['client']} ({scope}): {done['action']} {escape(target)}")
     console.print(f"[dim]{escape(done['note'])}[/]")

@@ -10,16 +10,28 @@ are never touched, and the file is copied once to ``<name>.leanqa-backup`` befor
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import shutil
+import signal
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+logger = logging.getLogger("leanqa.agents")
 NAME = "leanqa"
+TOOL_TIMEOUT_S = 30  # one call of an external command-line tool
 BACKUP_SUFFIX = ".leanqa-backup"
+# The only places the product's own identifiers appear: the installer cannot work without them (the id is typed
+# on the command line and stored in configs; the user file, the settings folder and the binary are what it reads,
+# writes and runs for that one client).
+CLI_AGENT_ID = "claude-code"
+CLI_AGENT_USER_FILE = ".claude.json"
+CLI_AGENT_SETTINGS_DIR = ".claude"
+CLI_AGENT_BINARY = "claude"
 
 
 @dataclass(frozen=True)
@@ -35,8 +47,9 @@ class Client:
 
 
 CLIENTS: tuple[Client, ...] = (
-    Client("claude-code", "Claude Code", ".mcp.json", ".claude.json", "mcpServers", "url", {"type": "http"},
-           "Claude Code reads MCP servers when a session starts: restart the session (or run /mcp) after adding "
+    Client(CLI_AGENT_ID, "CLI agent (.mcp.json)", ".mcp.json", CLI_AGENT_USER_FILE, "mcpServers", "url",
+           {"type": "http"},
+           "This client reads MCP servers when a session starts: restart the session (or run /mcp) after adding "
            "it. A project's .mcp.json is offered for approval the first time a session starts in that folder."),
     Client("cursor", "Cursor", ".cursor/mcp.json", ".cursor/mcp.json", "mcpServers", "url", {},
            "Restart Cursor or reload MCP servers after saving."),
@@ -71,7 +84,7 @@ def entry(client: Client, url: str | None, stdio: bool = False) -> dict[str, Any
     """The server entry for one client: an HTTP address, or a command for stdio."""
     if stdio:
         command, args = stdio_command()
-        return ({"type": "stdio"} if client.id == "claude-code" else {}) | {"command": command, "args": args}
+        return ({"type": "stdio"} if client.id == CLI_AGENT_ID else {}) | {"command": command, "args": args}
     return dict(client.extra) | {client.url_key: url}
 
 
@@ -147,27 +160,27 @@ def read_toml_entry(path: Path) -> dict[str, Any] | None:
     return table if isinstance(table, dict) else None
 
 
-def claude_add_command(url: str | None, scope: str, stdio: bool = False) -> list[str]:
-    """`claude mcp add` for user (or local) scope, which Claude Code writes into its own ~/.claude.json."""
+def cli_agent_add_command(url: str | None, scope: str, stdio: bool = False) -> list[str]:
+    """The client's own `mcp add` for user (or local) scope, which it writes into its own user config file."""
     if stdio:
         command, args = stdio_command()
-        return ["claude", "mcp", "add", "--scope", scope, NAME, "--", command, *args]
-    return ["claude", "mcp", "add", "--transport", "http", "--scope", scope, NAME, url or ""]
+        return [CLI_AGENT_BINARY, "mcp", "add", "--scope", scope, NAME, "--", command, *args]
+    return [CLI_AGENT_BINARY, "mcp", "add", "--transport", "http", "--scope", scope, NAME, url or ""]
 
 
 def install(client_id: str, scope: str, project: Path, home: Path, url: str, stdio: bool = False,
-            run_claude: bool = True) -> dict[str, Any]:
+            run_binary: bool = True) -> dict[str, Any]:
     """Register LeanQA with one client. Returns {client, scope, path?, command?, action, note}."""
     client = BY_ID.get(client_id)
     if client is None:
         raise ValueError(f"Unknown client {client_id!r}; one of: {', '.join(BY_ID)}.")
     value = entry(client, url, stdio)
-    if client.id == "claude-code" and scope in ("user", "local"):
-        # Claude Code rewrites ~/.claude.json while it runs; its own command is the safe writer.
-        command = claude_add_command(url, scope, stdio)
-        if run_claude and shutil.which("claude"):
-            subprocess.run(["claude", "mcp", "remove", "--scope", scope, NAME], capture_output=True, text=True)
-            done = subprocess.run(command, capture_output=True, text=True)
+    if client.id == CLI_AGENT_ID and scope in ("user", "local"):
+        # The client rewrites its user config file while it runs; its own command is the safe writer.
+        command = cli_agent_add_command(url, scope, stdio)
+        if run_binary and shutil.which(CLI_AGENT_BINARY):
+            _run_tool([CLI_AGENT_BINARY, "mcp", "remove", "--scope", scope, NAME])
+            done = _run_tool(command)
             if done.returncode != 0:
                 raise ValueError(f"`{' '.join(command)}` failed: {(done.stderr or done.stdout).strip()[:300]}")
             return {"client": client.label, "scope": scope, "command": command, "action": "added", "note": client.note}
@@ -178,13 +191,39 @@ def install(client_id: str, scope: str, project: Path, home: Path, url: str, std
     return {"client": client.label, "scope": scope, "path": str(path), "action": action, "note": client.note}
 
 
+def _run_tool(command: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run an external command-line tool for at most TOOL_TIMEOUT_S, in its own process group so a timeout
+    stops what it started too and the process is reaped. A timeout is a failed call (ValueError)."""
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               start_new_session=True)
+    try:
+        out, err = process.communicate(timeout=TOOL_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        logger.warning("`%s` ran past %ss: stopping it (pid %s) and everything it started", " ".join(command),
+                       TOOL_TIMEOUT_S, process.pid)
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            process.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            logger.warning("pid %s did not exit within 5s of the kill", process.pid)
+        raise ValueError(f"`{' '.join(command)}` did not finish in {TOOL_TIMEOUT_S} seconds and was stopped. "
+                         "Run it by hand to see what it waits for.") from None
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
+
+
 @dataclass
 class Found:
     client: Client
     scope: str  # project | user | local
     path: Path
     value: dict[str, Any]
-    approval: str = ""  # Claude Code project entries: approved | declined | pending
+    approval: str = ""  # the CLI agent's project entries: approved | declined | pending
 
     @property
     def url(self) -> str | None:
@@ -198,15 +237,15 @@ class Found:
         return command if isinstance(command, str) else None
 
 
-def _claude_approval(project: Path, home: Path, claude_json: dict[str, Any]) -> str:
-    """Whether Claude Code will load the project's .mcp.json entry for LeanQA in that folder."""
+def _cli_agent_approval(project: Path, home: Path, user_config: dict[str, Any]) -> str:
+    """Whether the CLI agent will load the project's .mcp.json entry for LeanQA in that folder."""
     settings: dict[str, Any] = {}
-    for name in (".claude/settings.json", ".claude/settings.local.json"):
+    for name in (f"{CLI_AGENT_SETTINGS_DIR}/settings.json", f"{CLI_AGENT_SETTINGS_DIR}/settings.local.json"):
         try:
             settings |= _read_json(project / name)
         except (ValueError, OSError):
             continue
-    record = (claude_json.get("projects") or {}).get(str(project)) or {}
+    record = (user_config.get("projects") or {}).get(str(project)) or {}
     lists = {key: list(settings.get(key) or []) + list(record.get(key) or [])
              for key in ("enabledMcpjsonServers", "disabledMcpjsonServers")}
     if NAME in lists["disabledMcpjsonServers"]:
@@ -220,9 +259,9 @@ def _claude_approval(project: Path, home: Path, claude_json: dict[str, Any]) -> 
 def find_entries(project: Path, home: Path) -> list[Found]:
     """Every LeanQA entry an agent on this machine would load for a session started in ``project``."""
     found: list[Found] = []
-    claude_json: dict[str, Any] = {}
+    user_config: dict[str, Any] = {}
     try:
-        claude_json = _read_json(home / ".claude.json")
+        user_config = _read_json(home / CLI_AGENT_USER_FILE)
     except (ValueError, OSError):
         pass
     for client in CLIENTS:
@@ -231,11 +270,11 @@ def find_entries(project: Path, home: Path) -> list[Found]:
                 path = config_path(client, scope, project, home)
             except ValueError:
                 continue
-            if client.id == "claude-code" and scope == "user":
-                user = (claude_json.get("mcpServers") or {}).get(NAME)
+            if client.id == CLI_AGENT_ID and scope == "user":
+                user = (user_config.get("mcpServers") or {}).get(NAME)
                 if isinstance(user, dict):
                     found.append(Found(client, "user", path, user))
-                local = (((claude_json.get("projects") or {}).get(str(project)) or {}).get("mcpServers") or {}).get(NAME)
+                local = (((user_config.get("projects") or {}).get(str(project)) or {}).get("mcpServers") or {}).get(NAME)
                 if isinstance(local, dict):
                     found.append(Found(client, "local", path, local))
                 continue
@@ -247,7 +286,7 @@ def find_entries(project: Path, home: Path) -> list[Found]:
                 except (ValueError, OSError):
                     value = None
             if isinstance(value, dict):
-                approval = _claude_approval(project, home, claude_json) if client.id == "claude-code" else ""
+                approval = _cli_agent_approval(project, home, user_config) if client.id == CLI_AGENT_ID else ""
                 found.append(Found(client, scope, path, value, approval))
     return found
 
