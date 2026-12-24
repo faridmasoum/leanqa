@@ -289,7 +289,19 @@ const PAUSED_BY: Record<string, string> = {
   user: "a person",
 };
 
-export default function RunViewPage() {
+// One page per run: the key remounts it when the address moves to another run, so the pending flags and the error
+// text of cancel, pause and resume (useAction) and everything else the page holds never carry over to the next run.
+// The origin filter is the reader's own choice, so it lives here and stays when the run changes.
+export default function RunViewRoute() {
+  const { id = "" } = useParams();
+  const [originFilter, setOriginFilter] = useState<IssueOrigin | "all">("own");
+  return <RunViewPage key={id} originFilter={originFilter} setOriginFilter={setOriginFilter} />;
+}
+
+function RunViewPage({ originFilter, setOriginFilter }: {
+  originFilter: IssueOrigin | "all";
+  setOriginFilter: (filter: IssueOrigin | "all") => void;
+}) {
   const { id = "" } = useParams();
   const navigate = useNavigate();
   const now = useNow();
@@ -302,7 +314,6 @@ export default function RunViewPage() {
   const [signins, setSignins] = useState<SignInRequest[]>([]);
   const [newIssueIds, setNewIssueIds] = useState<Set<string>>(new Set());
   const [selectedIssue, setSelectedIssue] = useState<Issue | null>(null);
-  const [originFilter, setOriginFilter] = useState<IssueOrigin | "all">("own");
   const shownIssues = originFilter === "all" ? issues : issues.filter((i) => issueOrigin(i) === originFilter);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -356,19 +367,7 @@ export default function RunViewPage() {
   }, [id, applyDetail]);
 
   useEffect(() => {
-    // Everything that belongs to a run goes when the run changes; the origin filter is the reader's own choice.
-    setRun(null);
-    setLoadError(null);
-    setEvents([]);
-    setIssues([]);
-    setNewIssueIds(new Set());
-    setPermissions([]);
-    setQuestions([]);
-    setSignins([]);
-    setSelectedIssue(null);
-    setToggled({});
-    setConfirmDelete(false);
-    setLiveProgress(null);
+    // The page is remounted per run (RunViewRoute), so its state starts empty for every run.
     void loadAll();
   }, [loadAll]);
 

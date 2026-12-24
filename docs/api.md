@@ -106,6 +106,8 @@ rule, kind, title, url, selector, selectors, role, roles, origin, status, scenar
 | PATCH | `/api/scenarios/{id}` | `{yaml?, enabled?}` | Scenario |
 | DELETE | `/api/scenarios/{id}` | | `{ok}` |
 | POST | `/api/projects/{id}/runs` | `{scenario_ids?, ai_mode?, headless?, auto_approve?}` | Run |
+| POST | `/api/projects/{id}/load` | `{kind?, users?, duration_s?, paths?, user_confirmed?}`: `kind` is `smoke` (default) `\| load \| stress \| spike \| soak \| burst`; `users` and `duration_s` empty: the kind's defaults; `paths`: pages to request (GET), empty: the app's public pages; `user_confirmed`: the person agreed to load a host that is not this machine or a private network, or to writes. An unknown field or kind is refused with 422 | Run (`options.kind` is `load`; watch it with `GET /api/runs/{id}/load`). What the load rules refuse (a host that is not local without `user_confirmed`, a bad setting, a target that is not allowed) answers 400 with the reason in `detail`; an unknown project 404 |
+| GET | `/api/load/defaults` | | `{kinds: [{kind, help, users, duration_s}], max_users, max_duration_s}`: each kind with one line on what it does and its default visitors and duration (`duration_s` 0 for `burst`), and the server's hard limits (`LEANQA_LOAD_MAX_USERS`, `LEANQA_LOAD_MAX_DURATION_S`) |
 | GET | `/api/runs?project_id=&limit=` | | Run[] newest first |
 | GET | `/api/runs/{id}` | | Run with results and issues |
 | GET | `/api/runs/{id}/events` | | Event[] (history, for reconnecting) |
@@ -118,7 +120,7 @@ rule, kind, title, url, selector, selectors, role, roles, origin, status, scenar
 | GET | `/api/runs/{id}/issues` | `?min_severity=&role=&origin=` | `{run_id, status, count, by_origin, issues: [RunIssue]}`: the project's own issues first, then the site's, then third parties' (404 for an unknown run) |
 | POST | `/api/runs/{id}/baseline` | `{issue_ids?}` | `{accepted}` (later runs report only new issues) |
 | POST | `/api/runs/{id}/setup` | `{start_app?, submit_forms?, signin?}` | answers the run's `run_setup` permission |
-| GET | `/api/issues?project_id=&run_id=&severity=&kind=&status=` | | Issue[] (without `run_id`: each project's latest finished run) |
+| GET | `/api/issues?project_id=&run_id=&severity=&kind=&status=&origin=&limit=` | | Issue[] (without `run_id`: each project's latest finished run; `origin`: own, third_party or site; `limit` up to 2000, default 500, applied after the origin filter) |
 | PATCH | `/api/issues/{id}` | `{status: open\|ignored\|fixed}` | Issue |
 | POST | `/api/issues/{id}/accept-baseline` | | `{ok}` (visual issues: accept the new look) |
 | GET | `/api/permissions?status=pending` | | Permission[] |

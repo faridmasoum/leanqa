@@ -347,6 +347,24 @@ export interface LoadStats {
   result?: LoadResult | null;
 }
 
+/** The kinds of load test, in the order the server lists them. */
+export type LoadKind = "smoke" | "load" | "stress" | "spike" | "soak" | "burst";
+
+/** Body of POST /api/projects/{id}/load. Empty users or duration_s: the kind's default. */
+export interface LoadStartBody {
+  kind: LoadKind;
+  users?: number;
+  duration_s?: number;
+  paths?: string[];
+  /** The person agreed to load a host that is not local, or to writes. */
+  user_confirmed: boolean;
+}
+
+export interface LoadKindInfo { kind: LoadKind; help: string; users: number; duration_s: number }
+
+/** GET /api/load/defaults: duration_s is 0 for a burst (it has rounds, not a duration). */
+export interface LoadDefaults { kinds: LoadKindInfo[]; max_users: number; max_duration_s: number }
+
 export interface LoadAdjust { users?: number; rps?: number; extend_s?: number; next_stage?: boolean }
 
 /** Who paused a run: "user:bar" (the bar in the page), "user:panel", "user:window_closed", "agent". */
@@ -599,6 +617,9 @@ export const api = {
 
   startRun: (projectId: string, body: { scenario_ids?: string[]; ai_mode?: AiMode; headless?: boolean; auto_approve?: boolean } = {}) =>
     request<Run>("POST", `/api/projects/${enc(projectId)}/runs`, body),
+  startLoadTest: (projectId: string, body: LoadStartBody) =>
+    request<Run>("POST", `/api/projects/${enc(projectId)}/load`, body),
+  loadDefaults: () => request<LoadDefaults>("GET", "/api/load/defaults"),
   runs: (params: { project_id?: string; limit?: number } = {}) => request<Run[]>("GET", `/api/runs${q(params)}`),
   run: (id: string) => request<RunDetail>("GET", `/api/runs/${enc(id)}`),
   runEvents: (id: string) => request<LiveEvent[]>("GET", `/api/runs/${enc(id)}/events`),

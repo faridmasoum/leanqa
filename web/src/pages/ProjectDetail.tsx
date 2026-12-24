@@ -1,8 +1,9 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Check, Pencil, Play, RefreshCw, Sparkles, X } from "lucide-react";
+import { ArrowLeft, Check, Gauge, Pencil, Play, RefreshCw, Sparkles, X } from "lucide-react";
 import { api, type Project, type ProjectSettings } from "../api";
 import { IssuesBrowser } from "../components/Issues";
+import LoadTestDialog from "../components/LoadTestDialog";
 import RunsTable from "../components/RunsTable";
 import ScenariosTab, { ValidationView, useYamlValidation } from "../components/Scenarios";
 import {
@@ -606,6 +607,7 @@ export default function ProjectDetailPage() {
   const current: Tab = (TABS.some((t) => t.id === tab) ? tab : "overview") as Tab;
   const project = useAsync(() => api.project(id), [id]);
   useDocumentTitle(project.data?.name ?? "Project");
+  const [loadOpen, setLoadOpen] = useState(false);
   const start = useAction(async () => {
     const run = await api.startRun(id);
     navigate(`/runs/${run.id}`);
@@ -631,10 +633,16 @@ export default function ProjectDetailPage() {
           <h1 className="truncate text-xl font-semibold tracking-tight" dir="auto">{p.name}</h1>
           <div className="mt-0.5 text-sm text-muted" dir="ltr">{p.base_url || "No base URL yet"}</div>
         </div>
-        <button type="button" className="btn-primary" onClick={() => start.run()} disabled={start.pending || !p.base_url}>
-          {start.pending ? <Spinner /> : <Play className="h-4 w-4" aria-hidden="true" />} Run tests
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="btn-secondary" onClick={() => setLoadOpen(true)} disabled={!p.base_url}>
+            <Gauge className="h-4 w-4" aria-hidden="true" /> Load test
+          </button>
+          <button type="button" className="btn-primary" onClick={() => start.run()} disabled={start.pending || !p.base_url}>
+            {start.pending ? <Spinner /> : <Play className="h-4 w-4" aria-hidden="true" />} Run tests
+          </button>
+        </div>
       </div>
+      {loadOpen && <LoadTestDialog projectId={p.id} onClose={() => setLoadOpen(false)} />}
       <ErrorBox message={start.error} />
       <Tabs label="Project sections" tabs={TABS} value={current} onChange={(t) => navigate(t === "overview" ? `/projects/${id}` : `/projects/${id}/${t}`)} />
       <div role="tabpanel" aria-label={TABS.find((t) => t.id === current)?.label}>

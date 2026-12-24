@@ -29,6 +29,7 @@ from ..ai.client import normalize_base_url
 from ..config import Settings, mask_secret
 from ..core import ACTIVE, EDITABLE_SETTINGS, LeanQA, NotFound
 from ..engine.context import issue_origin
+from ..load.model import DEFAULT_DURATION, DEFAULT_USERS, KIND_HELP, KINDS, Kind
 from ..mcp import protocol
 from ..mcp.server import INSTRUCTIONS, agent_connect, build_mcp, delegate_test, set_context
 from ..scenarios.model import ACTIONS, AUDITS, VIEWPORTS, Scenario, ScenarioError
@@ -68,6 +69,17 @@ class RunIn(BaseModel):
     ai_mode: str | None = None
     headless: bool | None = None
     auto_approve: bool = False
+
+
+class LoadIn(BaseModel):
+    # An unknown field is refused (422 naming it), not dropped: a dropped one would run a different test than asked.
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Kind = "smoke"
+    users: int | None = None  # peak simultaneous visitors; empty: the kind's default
+    duration_s: float | None = None  # total time in seconds; empty: the kind's default
+    paths: list[str] = Field(default_factory=list)  # pages to request (GET); empty: the app's public pages
+    user_confirmed: bool = False  # the person agreed to load a host that is not local, or to writes
 
 
 class Decision(BaseModel):
@@ -161,6 +173,7 @@ async def _quiet_stream(request: Request):
         yield b": ping\n\n"
 
 
+ORIGIN_PAGE = 500  # rows read at a time when the issue list is filtered by origin
 SHUTDOWN_S = 20.0  # how long stopping runs, apps and the browser may take when the server stops
 
 
@@ -501,6 +514,34 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
             "ai_mode": body.ai_mode, "headless": body.headless, "auto_approve": body.auto_approve,
         })
 
+    @app.get("/api/load/defaults")
+    async def load_defaults() -> dict[str, Any]:
+        """What the panel's load-test form needs: each kind with a line on what it does and its default users and
+        duration, and the server's hard limits."""
+        return {
+            "kinds": [{"kind": kind, "help": KIND_HELP[kind], "users": DEFAULT_USERS[kind],
+                       "duration_s": DEFAULT_DURATION[kind]} for kind in KINDS],
+            "max_users": core.settings.load_max_users,
+            "max_duration_s": core.settings.load_max_duration_s,
+        }
+
+    @app.post("/api/projects/{project_id}/load")
+    async def start_load(project_id: str, body: LoadIn | None = None) -> dict[str, Any]:
+        """Start a load test as a run. What start_load_test refuses (a host that is not local without
+        user_confirmed, writes, a bad setting) answers 400 with its message; an unknown project 404."""
+        body = body or LoadIn()
+        paths = [p.strip() for p in body.paths if p.strip()]
+        load: dict[str, Any] = {"kind": body.kind, "users": body.users, "duration_s": body.duration_s}
+        if paths:
+            load["targets"] = [{"path": p} for p in paths]
+        run = await core.start_load_test(project_id, {k: v for k, v in load.items() if v is not None},
+                                         user_confirmed=body.user_confirmed)
+        serverlock.log(core.settings.home, f"load test started from the panel: run {run['id']}, project {project_id}, "
+                       f"kind {body.kind}, users {body.users or 'default'}, "
+                       f"duration {f'{body.duration_s:g} s' if body.duration_s else 'default'}, "
+                       f"{len(paths) or 'default'} path(s), confirmed {'yes' if body.user_confirmed else 'no'}")
+        return run
+
     @app.get("/api/runs")
     async def list_runs(project_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         where, params = ("WHERE r.project_id = ?", [project_id]) if project_id else ("", [])
@@ -626,13 +667,36 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
             clauses.append(f"run_id IN ({', '.join('?' for _ in ids)})")
             params.extend(ids)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = core.db.query(
-            f"SELECT * FROM issues {where} ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
-            "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT ?", [*params, max(1, min(limit, 2000))])
-        for row in rows:  # own | third_party | site: what is not the project's is marked, so it can be told apart
-            row["origin"] = issue_origin(row)
-            row["third_party"] = row["origin"] == "third_party"
-        return [r for r in rows if r["origin"] == origin] if origin in ("own", "third_party", "site") else rows
+        cap = max(1, min(limit, 2000))
+        order = ("ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 "
+                 "WHEN 'low' THEN 3 ELSE 4 END, created_at DESC")
+
+        def mark(rows: list[dict[str, Any]]) -> None:
+            for row in rows:  # own | third_party | site: what is not the project's is marked, so it can be told apart
+                row["origin"] = issue_origin(row)
+                row["third_party"] = row["origin"] == "third_party"
+
+        if origin not in ("own", "third_party", "site"):
+            rows = core.db.query(f"SELECT * FROM issues {where} {order} LIMIT ?", [*params, cap])
+            mark(rows)
+            return rows
+        # The origin is worked out in Python, so the limit comes after it: read the rows in pages (id breaks ties
+        # between equal timestamps, so no page repeats or skips a row) until `cap` of this origin are found.
+        found: list[dict[str, Any]] = []
+        offset, pages = 0, 0
+        while len(found) < cap:
+            page = core.db.query(f"SELECT * FROM issues {where} {order}, id LIMIT ? OFFSET ?",
+                                 [*params, ORIGIN_PAGE, offset])
+            mark(page)
+            found.extend(r for r in page if r["origin"] == origin)
+            pages += 1
+            offset += ORIGIN_PAGE
+            if len(page) < ORIGIN_PAGE:
+                break
+        if pages > 1:
+            serverlock.log(core.settings.home, f"GET /api/issues origin={origin}: read {pages} pages to find "
+                           f"{min(len(found), cap)} of {cap} wanted issue(s), the limit applies after the filter")
+        return found[:cap]
 
     @app.patch("/api/issues/{issue_id}")
     async def patch_issue(issue_id: str, values: dict[str, Any]) -> dict[str, Any]:

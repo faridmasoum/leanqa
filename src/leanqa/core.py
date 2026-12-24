@@ -404,20 +404,33 @@ class LeanQA:
         return self.base_settings.model_copy(update=overrides) if overrides else self.base_settings
 
     def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        # Every value is checked and converted before the first one is stored: a call that is refused stores nothing.
+        pending: list[tuple[str, str]] = []
+        notes: list[str] = []
         for key, value in values.items():
             caster = EDITABLE_SETTINGS.get(key)
             if caster is None:
                 continue
-            if key == "ai_mode" and value not in ("off", "minimal", "full"):
-                raise ValueError("ai_mode must be off, minimal or full")
-            if caster is bool:
-                flag = _as_bool(key, value)
-                if not isinstance(value, bool):  # a string or 0/1: say how it was read
-                    serverlock.log(self.settings.home, f"settings: {key}={value!r} read as {str(flag).lower()}")
-                stored = "true" if flag else "false"
-            else:
-                stored = str(caster(value))
+            try:
+                if key == "ai_mode" and value not in ("off", "minimal", "full"):
+                    raise ValueError("ai_mode must be off, minimal or full")
+                if caster is bool:
+                    flag = _as_bool(key, value)
+                    if not isinstance(value, bool):  # a string or 0/1: say how it was read
+                        notes.append(f"settings: {key}={value!r} read as {str(flag).lower()}")
+                    stored = "true" if flag else "false"
+                else:
+                    stored = str(caster(value))
+            except ValueError as exc:
+                if pending:
+                    serverlock.log(self.settings.home, f"settings: {key} refused ({exc}); the {len(pending)} earlier "
+                                   f"value(s) of this call ({', '.join(k for k, _ in pending)}) were not stored")
+                raise
+            pending.append((key, stored))
+        for key, stored in pending:
             self.db.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", [key, stored])
+        for note in notes:
+            serverlock.log(self.settings.home, note)
         self.browser.settings = self.settings
         if "max_parallel" in values:  # runs already waiting see the new limit now, not at the next run
             self._gate.wake()
@@ -453,6 +466,7 @@ class LeanQA:
         path = str(Path(path).expanduser().resolve()) if path else ""
         if not path and not base_url:
             raise ValueError("give a project folder, a URL, or both")
+        self._inside_projects_root(path)
         if path and not Path(path).is_dir():
             raise ValueError(f"folder not found: {path}")
         analysis: dict[str, Any] = {}
@@ -581,8 +595,22 @@ class LeanQA:
         keep_outline = bool((analysis.get("outline") or {}).get("available"))
         return await self.reanalyze(project["id"], with_outline=keep_outline)
 
+    def _inside_projects_root(self, path: str) -> None:
+        """With LEANQA_PROJECTS_ROOT set, a project folder must be the root or inside it (symlinks and .. resolved);
+        the folder picker alone is not a fence, the API and the agent tools reach the same calls."""
+        root = self.base_settings.projects_root
+        if not path or root is None:
+            return
+        resolved, fence = Path(path).expanduser().resolve(), root.resolve()
+        if not resolved.is_relative_to(fence):
+            serverlock.log(self.settings.home, f"project folder {str(resolved)[:200]} refused: outside the projects "
+                           f"root {fence}")
+            raise ValueError(f"project folder {resolved} is outside the projects root {fence}; "
+                             "choose a folder inside it")
+
     def update_project(self, project_id: str, values: dict[str, Any]) -> dict[str, Any]:
         project = self.project(project_id)
+        self._inside_projects_root(str(values.get("path") or ""))  # a folder is not changed here, but never accepted
         allowed = {k: v for k, v in values.items() if k in ("name", "base_url", "start_command", "settings")}
         incoming = allowed.get("settings")
         if isinstance(incoming, dict):  # the keys LeanQA reads are checked; a wrong value is refused, not stored

@@ -243,6 +243,9 @@ class Database:
     def delete_run(self, run_id: str) -> None:
         for table in ("results", "issues", "events", "questions"):
             self.execute(f"DELETE FROM {table} WHERE run_id = ?", [run_id])
+        # the run's AI spend goes with it, or the usage totals keep counting a run that no longer exists
+        gone = self.execute("DELETE FROM ai_usage WHERE run_id = ?", [run_id])
+        logger.info("run %s deleted with its %d ai_usage row(s)", run_id, gone.rowcount)
         self.delete("runs", run_id)
 
     def add_event(self, run_id: str, data: dict[str, Any]) -> None:

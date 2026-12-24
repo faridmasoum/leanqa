@@ -18,12 +18,36 @@
     }
   }
 
-  // HUD messages posted by the LeanQA engine inside the page.
+  // HUD messages are posted by the LeanQA engine (it runs a small script inside the page, see engine/js.py HUD), so the
+  // sender is this very window and this page's own origin. A page script can post the same shape, so the message is
+  // also checked field by field and hud.update() sanitises what it keeps; anything else is ignored silently.
+  const HUD_TEXT = ["run", "api", "project", "phase", "paused", "scenario", "step", "status"];
+  const HUD_COUNT = ["scenario_index", "scenario_total", "index", "total"];
+  const HUD_FLAG = ["hidden", "locked"];
+
+  // A field the engine has nothing to say for may be absent or null.
+  function isHudMessage(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    if (data.source !== "leanqa" || data.type !== "hud") return false;
+    for (const key of HUD_TEXT) {
+      if (data[key] != null && typeof data[key] !== "string") return false;
+    }
+    for (const key of HUD_COUNT) {
+      if (data[key] != null && !Number.isFinite(data[key])) return false;
+    }
+    for (const key of HUD_FLAG) {
+      if (data[key] != null && typeof data[key] !== "boolean") return false;
+    }
+    for (const key of ["percent", "eta_s"]) {
+      if (data[key] != null && !Number.isFinite(data[key])) return false;
+    }
+    return true;
+  }
+
   window.addEventListener("message", (event) => {
-    const data = event.data;
-    if (event.source !== window || !data || typeof data !== "object") return;
-    if (data.source !== "leanqa" || data.type !== "hud") return;
-    const state = hud.update(data);
+    if (event.source !== window || event.origin !== location.origin) return;
+    if (!isHudMessage(event.data)) return;
+    const state = hud.update(event.data);
     if (state) toWorker({ kind: "hud", state });
   });
 

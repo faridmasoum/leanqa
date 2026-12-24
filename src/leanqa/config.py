@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 7878
     home: Path = Field(default_factory=lambda: Path.home() / ".leanqa")
-    projects_root: Path | None = None  # restricts the folder picker (used in Docker)
+    projects_root: Path | None = None  # project folders must be inside it: the picker, API and agent tools (Docker)
     open_browser: bool = True
     notify: bool = True  # a desktop notification when a run waits for you (sign-in details, a permission)
 
