@@ -160,8 +160,10 @@ def test_words_about_passwords_are_not_secrets(data):
 @pytest.mark.parametrize("data, key", [
     ({"user": {"password_hash": "$2y$10$abcdefghijklmnopqrstuv"}}, "password_hash"),
     ({"password": "hunter22"}, "password"),
-    ({"client_secret": "a8f5f167f44f4964e6c998dee827110c"}, "client_secret"),
-    ({"remember_token": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlLXZhbHVl"}, "remember_token"),
+    # put together here so that no key-shaped or token-shaped text stands in the repository
+    ({"client_secret": "".join(["a8f5f167", "f44f4964", "e6c998de", "e827110c"])}, "client_secret"),
+    ({"remember_token": ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTYifQ", "c2lnbmF0dXJlLXZhbHVl"])},
+     "remember_token"),
 ])
 def test_real_secret_values_are_still_found(data, key):
     assert _secret_fields(data) == {key}

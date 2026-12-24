@@ -23,6 +23,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import os
+import signal
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,6 +34,9 @@ from playwright.async_api import Page
 
 if TYPE_CHECKING:
     from .context import RunContext
+
+logger = logging.getLogger("leanqa.build")
+COMMAND_TIMEOUT_S = 20  # a version command that takes longer is left out of the build record
 
 ASSETS_JS = r"""() => {
   const same = (u) => { try { return new URL(u, location.href).origin === location.origin; } catch (e) { return false; } };
@@ -158,13 +164,37 @@ def _version_from(text: str) -> str:
 
 async def _command(command: str, folder: str) -> str:
     def run() -> str:
+        # Its own process group: on a timeout the shell and everything it started go, and the shell is reaped.
+        process = None
         try:
-            done = subprocess.run(command, shell=True, cwd=folder or None, capture_output=True, text=True,
-                                  timeout=20, check=False)
+            process = subprocess.Popen(command, shell=True, cwd=folder or None, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True, start_new_session=True)
+            out, _ = process.communicate(timeout=COMMAND_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            if process is not None:
+                _kill_group(process, f"`{command}` ran past {COMMAND_TIMEOUT_S}s")
+            return ""
         except (OSError, subprocess.SubprocessError):
             return ""
-        return done.stdout.strip().splitlines()[0][:80] if done.returncode == 0 and done.stdout.strip() else ""
+        return out.strip().splitlines()[0][:80] if process.returncode == 0 and out.strip() else ""
     return await asyncio.to_thread(run)
+
+
+def _kill_group(process: subprocess.Popen, why: str) -> None:
+    """Kill the command's whole process group (the process alone where there are none) and wait for it."""
+    if hasattr(os, "killpg"):
+        logger.warning("build: %s: killing the process group of pid %s and waiting for it", why, process.pid)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    else:
+        logger.warning("build: %s: killing pid %s (no process groups on this system)", why, process.pid)
+        process.kill()
+    try:
+        process.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        logger.warning("build: pid %s did not exit within 5s of the kill", process.pid)
 
 
 def _digest(text: str) -> str:

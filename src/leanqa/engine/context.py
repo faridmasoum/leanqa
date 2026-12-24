@@ -278,9 +278,13 @@ class RunContext:
 
     def user_action(self, kind: str, by: str, detail: str = "", effect: str = "") -> dict[str, Any]:
         """A person did something to this run. Kept in order, logged, and reported to the agent."""
-        item = {"n": len(self.user_actions) + 1, "kind": kind, "by": by, "detail": detail[:300],
-                "effect": effect[:300], "at": time.time(), "progress": self.progress.snapshot(),
+        # Redacted where it is kept (before the cut, so a secret is never left half-shown): the run summary and
+        # the reports read this list, not the event stream.
+        item = {"n": len(self.user_actions) + 1, "kind": kind, "by": by, "detail": self.redact(detail)[:300],
+                "effect": self.redact(effect)[:300], "at": time.time(), "progress": self.progress.snapshot(),
                 "scenario": self.scenario}
+        if item["detail"] != detail[:300] or item["effect"] != effect[:300]:
+            self.log(f"user action {kind}: a secret value was masked in the stored text", "info")
         self.user_actions.append(item)
         self.log(f"{_who(by)}: {kind.replace('_', ' ')}" + (f" ({detail})" if detail else ""), "warning")
         self.event({"type": "user_action", "action": item})
@@ -546,14 +550,21 @@ class RunContext:
 
         ``level``: "attention" (the default: listed under "Needs your attention") or "info" (expected behaviour
         worth knowing, listed apart as a note)."""
+        url = self.redact(url)  # a stored address can carry a token in its query
         known = self.notices.get(code)
         if known is not None:
             known["count"] += 1
             if url and url not in known["pages"] and len(known["pages"]) < 20:
                 known["pages"].append(url)
             return known
-        item = {"code": code, "title": title[:200], "detail": detail[:2000], "needs_model": needs_model or "",
-                "url": url, "pages": [url] if url else [], "screenshot": screenshot, "count": 1,
+        # Redacted where it is kept (before the cut, so a secret is never left half-shown): the run summary and
+        # the reports read self.notices, not the event stream.
+        safe_title, safe_detail = self.redact(title), self.redact(detail)
+        if safe_title != title or safe_detail != detail:
+            self.log(f"notice {code}: a secret value was masked in the stored text", "info")
+        item = {"code": code, "title": safe_title[:200], "detail": safe_detail[:2000],
+                "needs_model": needs_model or "", "url": url, "pages": [url] if url else [],
+                "screenshot": screenshot, "count": 1,
                 "level": level if level in ("attention", "info") else "attention",
                 "scenario": self.scenario, "ts": time.time()}
         self.notices[code] = item

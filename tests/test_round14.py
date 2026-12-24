@@ -112,12 +112,22 @@ def _fenced_yaml(text: str) -> list[str]:
 def test_every_scenario_in_the_docs_validates(doc):
     from leanqa.mcp.server import parse_scenarios
 
-    for block in _fenced_yaml((ROOT / doc).read_text()):
+    blocks = _fenced_yaml((ROOT / doc).read_text())
+    validated = 0
+    for block in blocks:
         data = yaml.safe_load(block)
         if isinstance(data, dict) and "steps" in data and "name" in data:
             parse_scenarios(block)
+            validated += 1
         elif isinstance(data, dict) and isinstance(data.get("scenarios"), list):
             parse_scenarios(data["scenarios"])
+            validated += 1
+    # Floors, about half of what the docs hold today (README 1 of 1, scenarios 3 validated of 10 blocks, project
+    # file 0 validated of 4 blocks): a changed fence or regex that finds nothing would otherwise pass this test.
+    found_floor = {"README.md": 1, "docs/scenarios.md": 5, "docs/project-file.md": 2}[doc]
+    validated_floor = {"README.md": 1, "docs/scenarios.md": 2, "docs/project-file.md": 0}[doc]
+    assert len(blocks) >= found_floor, (doc, len(blocks))
+    assert validated >= validated_floor, (doc, validated)
 
 
 def test_a_fill_with_its_label_outside_target_says_where_it_goes():

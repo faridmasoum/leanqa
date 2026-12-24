@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .context import RunContext
+from .shared import stop_process
 
 TIMEOUT_S = 60
 
@@ -133,7 +134,8 @@ async def mint(ctx: RunContext, role: str, spec: Any) -> list[dict[str, Any]]:
     try:
         out, err = await asyncio.wait_for(process.communicate((stdin or "").encode()), TIMEOUT_S)
     except TimeoutError:
-        process.kill()
+        ctx.log(f"the cookie command for {role} ran past {TIMEOUT_S}s: stopping it and everything it started", "warning")
+        await stop_process(process, f"the cookie command for {role} ran past {TIMEOUT_S}s")
         raise CookieCommandFailed(f"the cookie command for {role} did not finish in {TIMEOUT_S}s") from None
     if process.returncode:
         reason = err.decode("utf-8", "ignore").strip().splitlines()[-1:] or ["no message"]

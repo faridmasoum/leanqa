@@ -24,13 +24,17 @@ import asyncio
 import base64
 import getpass
 import json
+import logging
 import os
 import re
+import signal
 import socket
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger("leanqa.shared")
 
 LOCK_OPTION = "leanqa_lock"
 STATE_FILE = "site-state.json"
@@ -138,6 +142,29 @@ echo json_encode($done);
 
 
 # --- running commands -----------------------------------------------------------------------------------------------
+async def stop_process(process: asyncio.subprocess.Process, why: str) -> None:
+    """Kill a command started with start_new_session and everything it started, then reap it.
+
+    Killing only the shell leaves its children running (and holding the output pipes), so the whole group goes.
+    Windows has no process groups here: the process itself is killed, as engine/steps.py does."""
+    if hasattr(os, "killpg"):
+        logger.warning("%s: killing the process group of pid %s and waiting for it", why, process.pid)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    else:
+        logger.warning("%s: killing pid %s (no process groups on this system) and waiting for it", why, process.pid)
+        try:
+            process.kill()
+        except (ProcessLookupError, OSError):
+            pass
+    try:
+        await asyncio.wait_for(process.wait(), 5)
+    except TimeoutError:
+        logger.warning("pid %s did not exit within 5s of the kill", process.pid)
+
+
 async def run_command(command: str, cwd: str | None, stdin: str | None = None,
                       env: dict[str, str] | None = None) -> str:
     """Run a shell command; its stdout, or SharedError with the last line of stderr."""
@@ -147,7 +174,7 @@ async def run_command(command: str, cwd: str | None, stdin: str | None = None,
     try:
         out, err = await asyncio.wait_for(process.communicate((stdin or "").encode()), COMMAND_TIMEOUT_S)
     except TimeoutError:
-        process.kill()
+        await stop_process(process, f"`{command}` ran past {COMMAND_TIMEOUT_S}s")
         raise SharedError(f"`{command}` did not finish in {COMMAND_TIMEOUT_S}s") from None
     if process.returncode:
         last = (err.decode("utf-8", "ignore").strip().splitlines() or ["no message"])[-1]

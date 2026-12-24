@@ -2,14 +2,38 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import stat
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AiMode = Literal["off", "minimal", "full"]
+
+logger = logging.getLogger("leanqa.config")
+PRIVATE_DIR_MODE = 0o700  # the data folder holds test-account passwords, model keys and browser sessions
+PRIVATE_FILE_MODE = 0o600
+
+
+def restrict_mode(path: Path, mode: int) -> None:
+    """Set ``path`` to ``mode`` on POSIX systems (nothing on Windows). Only the owner's bits are ever wanted, so a
+    file system that refuses the change (a mounted volume without Unix modes) is logged, never fatal."""
+    if os.name != "posix":
+        return
+    try:
+        current = stat.S_IMODE(path.stat().st_mode)
+        if current == mode:
+            return
+        path.chmod(mode)
+        logger.info("%s was mode %04o; set to %04o (the data folder is private to its owner)", path, current, mode)
+    except FileNotFoundError:
+        return  # SQLite's -wal and -shm files exist only while a connection is open
+    except OSError as exc:
+        logger.warning("could not set %s to mode %04o (%s); it stays readable as it is", path, mode, exc)
 
 
 class Settings(BaseSettings):
@@ -26,6 +50,13 @@ class Settings(BaseSettings):
     projects_root: Path | None = None  # restricts the folder picker (used in Docker)
     open_browser: bool = True
     notify: bool = True  # a desktop notification when a run waits for you (sign-in details, a permission)
+
+    @field_validator("home", "projects_root", mode="after")
+    @classmethod
+    def _expand_user(cls, value: Path | None) -> Path | None:
+        """``LEANQA_HOME=~/.leanqa`` (as .env.example shows it) must not make a folder named ``~`` in the working
+        directory: an environment file is not read by a shell, so nothing else expands the tilde."""
+        return value.expanduser() if value is not None else None
 
     # --- browser ----------------------------------------------------------
     headless: bool = False  # hide the test window (the run still works; the panel shows its progress)
@@ -126,6 +157,7 @@ class Settings(BaseSettings):
     def ensure_dirs(self) -> None:
         for path in (self.home, self.artifacts_dir, self.profiles_dir):
             path.mkdir(parents=True, exist_ok=True)
+            restrict_mode(path, PRIVATE_DIR_MODE)  # also tightens a folder an earlier version made with wider modes
 
     def public_dict(self) -> dict:
         """Settings safe to show in the panel (API keys are masked)."""

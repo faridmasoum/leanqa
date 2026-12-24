@@ -253,14 +253,16 @@ def test_a_schema_listing_is_not_a_secret(payload):
     assert _secret_fields(payload) == set()
 
 
-@pytest.mark.parametrize("payload", [
-    {"user": {"name": "Ada", "password": "$2y$10$abcdefghijklmnopqrstuuJ8x0s1YbE8F0f1nT4xTn0v0d7m8a9bC"}},
+@pytest.mark.parametrize("payload, fields", [
+    ({"user": {"name": "Ada", "password": "$2y$10$abcdefghijklmnopqrstuuJ8x0s1YbE8F0f1nT4xTn0v0d7m8a9bC"}},
+     {"password"}),
     # put together here so that no key-shaped text stands in the repository
-    {"client": {"name": "Shop", "client_secret": "_".join(["sk", "live", "Zq7Lm2Xv9Rt4Bn6Wd8Kc"])}},
-    {"user": {"email": "a@example.com", "password": "hunter22"}},
+    ({"client": {"name": "Shop", "client_secret": "_".join(["sk", "live", "Zq7Lm2Xv9Rt4Bn6Wd8Kc"])}},
+     {"client_secret"}),
+    ({"user": {"email": "a@example.com", "password": "hunter22"}}, {"password"}),
 ])
-def test_a_real_secret_is_still_found(payload):
-    assert _secret_fields(payload)
+def test_a_real_secret_is_still_found(payload, fields):
+    assert _secret_fields(payload) == fields
 
 
 # --- 15. and 16. a panel behind sign-in ----------------------------------------------------------------------------
