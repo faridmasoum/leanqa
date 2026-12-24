@@ -248,6 +248,7 @@ p50/p95/p99, failures, 429s, stage); `adjust_load(run_id, users=, rps=, extend_s
 while it runs; `pause_run`, `resume_run` and `cancel_run` work as for any run. Load goes only to this machine
 and private networks unless the host is in `load.allow_hosts` or the user confirmed it, only `GET`/`HEAD`
 without consent, and never to a sign-out or token-carrying link. `get_load_test_format` explains each kind.
+A load test can also be started from the project page in the panel (the "Load test" button).
 
 **Passwords stay out of files.** A role's password comes from `signin.env_file` (a git-ignored
 `NAME=value` file read when a run starts), from the `secrets` argument of `run_project` / `test_website`

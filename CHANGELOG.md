@@ -74,6 +74,9 @@ change below only adds to it.
   text report lists the steps' screenshots, the JSON and HTML reports list them too.
 
 - `leanqa install-mcp --list` prints the supported client ids and names, then stops.
+- The panel can start a load test: a "Load test" button on the project page opens a form (kind, users, duration,
+  pages, and a confirmation that the site may be load-tested). New routes `POST /api/projects/{id}/load` and
+  `GET /api/load/defaults`.
 
 ### Changed
 - A run whose only failures are harness problems (the scenario as written, LeanQA, the environment) is
@@ -214,6 +217,28 @@ change below only adds to it.
 - Panel: runs and scenarios with status `incomplete` have a label, colour and filter; issue kinds `api`, `load`,
   `environment` and `state` can be filtered; a run page no longer shows the previous run's progress or a late
   answer from another run; an answered question disappears at once.
+- Two runs of one server against one shared site (`shared: {lock: local}`): the run that waits now always says in
+  its log which run it waits for (on Python 3.11 it could wait without a word).
+- Forms behind an announced rate limit: a double-click check counts as two requests, and a request whose answer
+  the browser dropped is still counted, so the limit is not hit by the check itself.
+- `GET /api/issues?origin=...&limit=N` returned fewer than N issues (or none) when more of that origin existed; the
+  limit now applies after the origin filter.
+- Deleting a run also deletes its AI usage rows.
+- `PUT /api/settings` with one refused value no longer stores the values that came before it in the same call.
+- `request` steps: a `save:` or `expect_json` path with a part that cannot be read (`$.items[-1]`, `$foo`) is an
+  error instead of silently giving the whole document; `expect_json: {active: true}` no longer passes on `1` (and
+  `false` on `0`); a scenario's own `Content-Type` header replaces the default instead of being sent beside it.
+- The crawler no longer skips pages whose address merely contains "log-out" or "sign-out" inside a longer word
+  group (an article like `/blog/how-to-log-out-of-your-account`); real sign-out links are still skipped.
+- The source outline no longer fails when a listed file was deleted meanwhile; that file is left out.
+- A remembered model answer is not reused for a question that asks for a stricter format than the answer has.
+- The run page no longer carries a pending or failed cancel/pause/resume from one run to the next.
+
+### Security
+- With `LEANQA_PROJECTS_ROOT` set, a project folder outside that root is refused by the API, the CLI and the agent
+  tools, not only hidden in the folder picker.
+- The companion extension's content script checks the sender's window and origin and the shape of a test-bar
+  message before using it.
 
 ## [0.2.0] - 2026-12-18
 
