@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
 import re
 import time
 from dataclasses import dataclass, field
@@ -41,6 +42,9 @@ UNREACHABLE = ("ERR_CONNECTION_REFUSED", "ERR_NAME_NOT_RESOLVED", "ERR_ADDRESS_U
                "NS_ERROR_CONNECTION_REFUSED", "Could not connect")
 SIGNED_OUT = re.compile(r"unauthenticated|unauthori[sz]ed|not authenticated|\b401\b|token (is )?(missing|expired)", re.I)
 DOC_TYPES = {"document", "script", "stylesheet", "xhr", "fetch"}
+
+
+ENDPOINTS_HEAD = "Refused endpoints:\n"  # the list one refused-session issue keeps of the API's endpoints
 
 
 @dataclass
@@ -345,7 +349,7 @@ class PageMonitor:
                 "network", "medium", f"The API refuses the signed-in session ({origin})",
                 f"{self._who_signed_in()} signed in, but requests to the API still get HTTP {status}. Usually the "
                 "session token is not sent, has expired, or belongs to an account without access. Pages that depend "
-                f"on this data were tested without it.\n\nRefused endpoints:\n{listing}",
+                f"on this data were tested without it.\n\n{ENDPOINTS_HEAD}{listing}",
                 self.page.url, {"resource": response.url, "status": status, "endpoints": self.denied[origin]},
                 fingerprint=f"denied-signed|{origin}",
             )
@@ -446,7 +450,7 @@ class PageMonitor:
                "origin, not *); " if cross else "the requests send the headers the API expects (Origin or Referer, "
                "X-XSRF-TOKEN); ")
             + "the session cookie's Domain, Secure and SameSite fit this address. Pages that depend on this data "
-            f"were tested without it.\n\nRefused endpoints:\n{listing}{kept}")
+            f"were tested without it.\n\n{ENDPOINTS_HEAD}{listing}{kept}")
 
     def _add_answer(self, request: Request, response: Response, finding: Finding) -> None:
         """Add a finding about a refused answer, with what the server said in it."""
@@ -675,7 +679,33 @@ class PageMonitor:
                 rule=finding.rule,
             )
             added += issue is not None
+            if issue is None:
+                self._list_more_endpoints(finding)
         return added
+
+    def _list_more_endpoints(self, finding: Finding) -> None:
+        """A refused-session finding is one issue per API, with the endpoints listed. When the issue was stored
+        before every endpoint had answered (a check between two answers of the same page), the later finding is
+        a duplicate and was dropped whole, so the issue named only the endpoints seen first. Add the new ones."""
+        endpoints = finding.details.get("endpoints")
+        known = self.ctx.issues.get(hashlib.sha1((finding.fingerprint or "").encode()).hexdigest()[:16])
+        if not endpoints or not known or ENDPOINTS_HEAD not in known["description"]:
+            return
+        head, tail = known["description"].split(ENDPOINTS_HEAD, 1)
+        listed = []
+        for line in tail.splitlines():
+            if not line.startswith("- "):
+                break
+            listed.append(line)
+        rest = tail[len("\n".join(listed)):]
+        more = [line for line in (self.ctx.redact(f"- {e}") for e in endpoints[:40]) if line not in listed]
+        if not more:
+            return
+        known["description"] = (head + ENDPOINTS_HEAD + "\n".join(listed + more) + rest)[:4000]
+        known["details"]["endpoints"] = [line[2:] for line in listed + more]
+        self.ctx.db.update("issues", known["id"], {"description": known["description"], "details": known["details"]})
+        self.ctx.log(f"refused endpoints seen after the issue was stored were added to it: "
+                     f"{', '.join(line[2:] for line in more)}")
 
 
 def _is_json(response: Response) -> bool:

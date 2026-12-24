@@ -64,6 +64,9 @@ packages = ["src/leanqa"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# Tests import helpers from each other (`from tests.test_x import ...`): the repo root must be importable when
+# pytest is started as `pytest` and not as `python -m pytest`.
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 110
