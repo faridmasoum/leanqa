@@ -6,11 +6,14 @@ panel. Grammars are fetched on first use, so every failure here is swallowed.
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any
 
 from .detect import MARKUP, language_of, read
+
+logger = logging.getLogger(__name__)
 
 MAX_FILES = 120
 TIME_BUDGET_S = 12.0
@@ -23,7 +26,13 @@ def outline(root: Path, files: list[Path]) -> dict[str, Any]:
         return {"available": False, "files": 0, "symbols": []}
 
     sources = [p for p in files if (language_of(p) or "") not in MARKUP and language_of(p)]
-    sources.sort(key=lambda p: (len(p.parts), -p.stat().st_size))
+    sizes: dict[Path, int] = {}
+    for path in sources:
+        try:
+            sizes[path] = path.stat().st_size
+        except OSError:  # listed, then deleted (or a link to nothing): left out, the rest is still outlined
+            logger.info("outline: %s is listed but cannot be read; it is left out", path)
+    sources = sorted(sizes, key=lambda p: (len(p.parts), -sizes[p]))
     started = time.monotonic()
     symbols: list[dict[str, str]] = []
     parsed = 0

@@ -168,6 +168,12 @@ class AiRouter:
         model_key = f"{model['model']}|{model['base_url']}"
 
         cached = self.db.one("SELECT response FROM ai_cache WHERE key = ?", [key])
+        if cached and accept is not None and not accept(cached["response"]):
+            # Kept for a caller that asked for less: this caller's check refuses it, and the same model asked the
+            # same question again would most likely say the same. The caller moves on to the next model.
+            self._fail(run_id, f"{model['model']}'s remembered answer to this question is not in the format "
+                               "requested now; it was not used")
+            return None
         if cached:
             self._record(run_id, project_id, tier, purpose, model["model"], Completion(cached["response"]), 0.0, True)
             return cached["response"]

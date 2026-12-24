@@ -16,7 +16,8 @@ from .context import RunContext, route_key, url_key, url_pattern
 from .safety import unsafe_url
 
 SKIP_LINK = re.compile(
-    r"(log[-_ ]?out|sign[-_ ]?out|/delete|/remove|/destroy|\.(pdf|zip|gz|dmg|exe|csv|xlsx?|docx?|png|jpe?g|gif|svg|webp|ico|mp4|mp3|ics|json|xml|webmanifest|txt|js|css|map)(\?|$))",
+    # sign-out as a word of its own (/logout, ?action=sign_out), not inside an article's address (/how-to-log-out-of-x)
+    r"((?<![a-z0-9-])(log[-_ ]?out|sign[-_ ]?out)(?![a-z0-9-])|/delete|/remove|/destroy|\.(pdf|zip|gz|dmg|exe|csv|xlsx?|docx?|png|jpe?g|gif|svg|webp|ico|mp4|mp3|ics|json|xml|webmanifest|txt|js|css|map)(\?|$))",
     re.I,
 )
 MAX_PER_PATTERN = 3

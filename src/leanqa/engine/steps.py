@@ -85,10 +85,12 @@ def expand(ctx: RunContext, value: Any) -> Any:
 # --- request -------------------------------------------------------------------------------------------------------
 def json_path(data: Any, path: str) -> Any:
     """A small JSONPath: ``$``, ``$.a.b``, ``$.items[0].id``, ``$['a b']``. Raises KeyError when it is not there."""
-    if not path.startswith("$"):
+    part = r"\.([A-Za-z_][\w-]*)|\['([^']+)'\]|\[(\d+)\]"
+    # every part must be one this reads: a part skipped ($.items[-1], $foo) would hand back the wrong value
+    if not path.startswith("$") or not re.fullmatch(f"(?:{part})*", path[1:]):
         raise KeyError(path)
     current = data
-    for name, quoted, index in re.findall(r"\.([A-Za-z_][\w-]*)|\['([^']+)'\]|\[(\d+)\]", path[1:]):
+    for name, quoted, index in re.findall(part, path[1:]):
         key: Any = name or quoted
         if index:
             if not isinstance(current, list) or int(index) >= len(current):
@@ -121,8 +123,9 @@ def json_mismatch(expected: Any, actual: Any, where: str = "$") -> str:
             if not any(not json_mismatch(item, candidate) for candidate in actual):
                 return f"{where} has no item like {_show(item)} (expected item {index})"
         return ""
-    if expected == actual or (not isinstance(expected, bool) and not isinstance(actual, bool)
-                              and str(expected) == str(actual)):
+    if isinstance(expected, bool) != isinstance(actual, bool):
+        return f"{where} is {_show(actual)}, expected {_show(expected)}"  # true is not 1: Python says it is
+    if expected == actual or (not isinstance(expected, bool) and str(expected) == str(actual)):
         return ""
     return f"{where} is {_show(actual)}, expected {_show(expected)}"
 
@@ -222,7 +225,8 @@ async def _send_and_check(page: Page, ctx: RunContext, spec: dict[str, Any], met
             options: dict[str, Any] = {"method": method, "headers": headers, "timeout": timeout}
             if body_json is not None:
                 options["data"] = json.dumps(body_json)
-                options["headers"] = {"content-type": "application/json", **headers}
+                if not any(str(name).lower() == "content-type" for name in headers):  # the scenario's own wins
+                    options["headers"] = {"content-type": "application/json", **headers}
             elif form is not None:
                 options["form"] = {str(k): str(v) for k, v in form.items()} if isinstance(form, dict) else form
             api_response = await page.context.request.fetch(url, **options)
