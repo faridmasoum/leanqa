@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import unicodedata
 from typing import Any
 
 from .model import VIEWPORTS, Scenario, Step, Target
 
+log = logging.getLogger("leanqa.export")
+
 SMART = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "not_found", "slow_network", "nav_resilience", "ask_vision",
          "ask_agent"}
+
+
+def _comment(text: Any) -> str:
+    """Scenario text for a ``#`` comment: one line. A newline would end the comment and the rest of the text
+    would run as code when the exported file is run."""
+    raw = str(text)
+    # control characters and the Unicode line/paragraph separators: a tokenizer or editor may end a line on them
+    flat = "".join(" " if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in raw)
+    if flat != raw:
+        log.info("export: comment text held a line break or control character: written as one line")
+    return flat
 
 
 def _locator(target: Target) -> str:
@@ -53,7 +68,8 @@ def _line(step: Step) -> str:
     line = _code(step)
     stable = step.stable_ms or (step.value.get("stable_ms") if isinstance(step.value, dict) else 0)
     if stable and not line.startswith("#"):  # Playwright has no "must hold for N ms"
-        line += f"  # LeanQA also required this to hold for {stable} ms (stable_ms): no Playwright equivalent"
+        line += (f"  # LeanQA also required this to hold for {_comment(stable)} ms (stable_ms): "
+                 "no Playwright equivalent")
     return line
 
 
@@ -97,9 +113,11 @@ def _code(step: Step) -> str:
         case "reload":
             return "page.reload()"
         case "reload_keeps":
-            return "page.reload()  # then compare the regions: " + ", ".join(str(t) for t in value["targets"])
+            regions = _comment(", ".join(str(t) for t in value["targets"]))
+            return f"page.reload()  # then compare the regions: {regions}"
         case "expect_no_failures":
-            return "# check no request to " + ", ".join(value["paths"]) + " answered 400+ (page.on('response'))"
+            paths = _comment(", ".join(str(p) for p in value["paths"]))
+            return f"# check no request to {paths} answered 400+ (page.on('response'))"
         case "viewport":
             size = VIEWPORTS.get(str(value), VIEWPORTS["desktop"])
             return f"page.set_viewport_size({size!r})"
@@ -121,7 +139,7 @@ def _code(step: Step) -> str:
             return f"expect({loc}).to_have_value({str(value)!r})"
         case "expect_count":
             return f"expect({loc.removesuffix('.first')}).to_have_count({int(value)})"
-    return f"# LeanQA smart step with no Playwright equivalent: {step.label()}"
+    return f"# LeanQA smart step with no Playwright equivalent: {_comment(step.label())}"
 
 
 def to_pytest(scenarios: list[Scenario], base_url: str) -> str:
@@ -138,7 +156,7 @@ def to_pytest(scenarios: list[Scenario], base_url: str) -> str:
         while name in used:
             name += "_2"
         used.add(name)
-        lines += ["", f"def test_{name}(page: Page) -> None:", f"    # {scenario.name}"]
+        lines += ["", f"def test_{name}(page: Page) -> None:", f"    # {_comment(scenario.name)}"]
         if scenario.viewport != "desktop":
             lines.append(f"    page.set_viewport_size({VIEWPORTS[scenario.viewport]!r})")
         body = [_line(step) for step in [*scenario.run_steps, *scenario.teardown]]

@@ -138,7 +138,9 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
                 if result["status"] == "cancelled" or attempt or await session.alive():
                     break
                 ctx.db.delete("results", result["id"])  # the cut-short attempt is replaced by the next one
-                ctx.log(f"the window was closed during “{scenario.name}”; it runs again once the window is back")
+                result = None  # the row is gone: if the next attempt never produces one (a cancel), none is counted
+                ctx.log(f"the window was closed during “{scenario.name}”; it runs again once the window is back "
+                        "(the cut-short result is dropped from the run)")
             if result is not None:
                 results.append(result)
             if cancelled or (result is not None and result["status"] == "cancelled"):

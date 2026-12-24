@@ -35,11 +35,15 @@ class Controls:
     users: int | None = None  # a fixed number of visitors, instead of the plan's
     rps: float | None = None  # requests per second for all visitors together
     extend_s: float = 0.0  # added to the stage in progress
+    extended_total_s: float = 0.0  # every extension granted so far; unlike extend_s it is not reset by a new stage
     skip: int = 0  # stages to skip ("next_stage")
     changes: list[dict[str, Any]] = field(default_factory=list)
 
     def apply(self, *, users: int | None = None, rps: float | None = None, extend_s: float | None = None,
-              next_stage: bool = False, max_users: int = 10**6) -> dict[str, Any]:
+              next_stage: bool = False, max_users: int = 10**6, max_total_s: float | None = None,
+              planned_s: float = 0.0) -> dict[str, Any]:
+        """``max_total_s`` is the server's limit on a whole test (planned time plus every extension); ``planned_s``
+        is what the plan already uses of it. An extension past the limit is cut to what is left."""
         change: dict[str, Any] = {"at": time.time()}
         if users is not None:
             self.users = None if users < 0 else min(users, max_users)
@@ -48,8 +52,18 @@ class Controls:
             self.rps = None if rps <= 0 else rps
             change["rps"] = self.rps or "no limit"
         if extend_s:
-            self.extend_s += max(0.0, float(extend_s))
-            change["extend_s"] = extend_s
+            asked = max(0.0, float(extend_s))
+            granted = asked
+            if max_total_s is not None:
+                # the limit covers the plan and all extensions together, so a stage reset does not give time back
+                granted = min(asked, max(0.0, max_total_s - planned_s - self.extended_total_s))
+            self.extend_s += granted
+            self.extended_total_s += granted
+            change["extend_s"] = round(granted, 3) if granted != asked else extend_s
+            if granted < asked:
+                change["extend_s_asked"] = extend_s
+                change["extend_note"] = (f"cut to {round(granted)} s: a load test may run {round(max_total_s or 0)} s "
+                                         "in total (the server's load_max_duration_s)")
         if next_stage:
             self.skip += 1
             change["next_stage"] = True

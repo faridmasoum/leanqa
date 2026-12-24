@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -220,6 +221,64 @@ def _element_changes(issues: list[dict[str, Any]], known: dict[str, dict[str, An
     return out
 
 
+_TRUE_WORDS = {"true", "1", "yes", "on"}
+_FALSE_WORDS = {"false", "0", "no", "off"}
+
+
+def _as_bool(key: str, value: Any) -> bool:
+    """A boolean setting as the panel or an agent may send it. A non-empty string such as "false" is not truthy
+    here: it is read for what it says, and anything unclear is refused rather than guessed."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        word = "true" if value else "false"
+    elif isinstance(value, str) and value.strip().lower() in _TRUE_WORDS | _FALSE_WORDS:
+        word = value.strip().lower()
+    else:
+        raise ValueError(f"{key} must be true or false (also accepted: 1/0, yes/no, on/off), got {value!r}")
+    return word in _TRUE_WORDS
+
+
+class _RunGate:
+    """Lets at most ``limit()`` runs in at once. The limit is read every time a run asks to come in, and waiting runs
+    are woken by ``wake()`` when it changes, so a settings change never leaves two counters (the old and the new one)
+    that each allow the full number. A lowered limit takes effect as runs finish; no run is cancelled."""
+
+    def __init__(self, limit: Callable[[], int]) -> None:
+        self._limit = limit
+        self.active = 0
+        self._waiters: list[asyncio.Future[None]] = []
+
+    @property
+    def waiting(self) -> int:
+        return len(self._waiters)
+
+    def has_room(self) -> bool:
+        return self.active < max(1, int(self._limit()))
+
+    def wake(self) -> None:
+        for waiter in self._waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    async def __aenter__(self) -> None:
+        while not self.has_room():
+            waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiters.append(waiter)
+            try:
+                await waiter
+            except BaseException:
+                self.wake()  # a wake-up meant for this run must not be lost when it is cancelled
+                raise
+            finally:
+                self._waiters.remove(waiter)
+        self.active += 1
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.active -= 1
+        self.wake()
+
+
 class LeanQA:
     def __init__(self, settings: Settings | None = None, db: Database | None = None):
         self.base_settings = settings or get_settings()
@@ -228,7 +287,7 @@ class LeanQA:
         self.hub = Hub()
         self.db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.browser = BrowserManager(self.settings)
-        self._gate: asyncio.Semaphore | None = None
+        self._gate = _RunGate(lambda: self.settings.max_parallel)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self.contexts: dict[str, RunContext] = {}
         self._waiters: dict[str, asyncio.Future[Any]] = {}
@@ -351,10 +410,19 @@ class LeanQA:
                 continue
             if key == "ai_mode" and value not in ("off", "minimal", "full"):
                 raise ValueError("ai_mode must be off, minimal or full")
-            stored = ("true" if value else "false") if caster is bool else str(caster(value))
+            if caster is bool:
+                flag = _as_bool(key, value)
+                if not isinstance(value, bool):  # a string or 0/1: say how it was read
+                    serverlock.log(self.settings.home, f"settings: {key}={value!r} read as {str(flag).lower()}")
+                stored = "true" if flag else "false"
+            else:
+                stored = str(caster(value))
             self.db.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", [key, stored])
         self.browser.settings = self.settings
-        self._gate = None
+        if "max_parallel" in values:  # runs already waiting see the new limit now, not at the next run
+            self._gate.wake()
+            serverlock.log(self.settings.home, f"settings: at most {max(1, self.settings.max_parallel)} runs at "
+                           f"once now ({self._gate.active} inside, {self._gate.waiting} waiting)")
         return self.settings.public_dict()
 
     def router(self, settings: Settings | None = None) -> AiRouter:
@@ -973,7 +1041,14 @@ class LeanQA:
         ctx = self.contexts.get(run_id)
         if ctx is None or ctx.load_test is None:
             raise ValueError(f"run {run_id} is not a load test that is running now")
-        change = ctx.load_test.controls.apply(max_users=self.settings.load_max_users, **changes)
+        settings = self.settings
+        planned_s = sum(stage.duration_s for stage in ctx.load_test.stages)
+        change = ctx.load_test.controls.apply(max_users=settings.load_max_users,
+                                              max_total_s=settings.load_max_duration_s, planned_s=planned_s, **changes)
+        if "extend_s_asked" in change:
+            ctx.log(f"load test: extension of {change['extend_s_asked']} s cut to {change['extend_s']} s, because "
+                    f"the plan ({round(planned_s)} s) and extensions together may not pass "
+                    f"load_max_duration_s ({round(settings.load_max_duration_s)} s)")
         detail = ", ".join(f"{k}={v}" for k, v in change.items() if k != "at")
         if by == "agent":
             ctx.log(f"the agent changed the load test: {detail}")
@@ -1237,8 +1312,6 @@ class LeanQA:
             overrides["agent_max_questions"] = max(settings.agent_max_questions, NO_MODEL_AGENT_QUESTIONS)
         if overrides:
             settings = settings.model_copy(update=overrides)
-        if self._gate is None:
-            self._gate = asyncio.Semaphore(max(1, settings.max_parallel))
         project_id = project["id"]
         router = self.router(settings)
         ctx = RunContext(
@@ -1271,6 +1344,9 @@ class LeanQA:
         try:
             ctx.spec = projectfile.from_options(options)
             ctx.secret_store = self._secrets_for(ctx, project, given)
+            if not self._gate.has_room():
+                ctx.log(f"waiting for a free slot: {self._gate.active} run(s) going, at most "
+                        f"{max(1, self.settings.max_parallel)} at once")
             async with self._gate:
                 self._set_status(run_id, project_id, "starting", started_at=time.time())
                 if ctx.spec is not None:
