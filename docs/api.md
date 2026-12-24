@@ -25,8 +25,8 @@ state-changing requests from other websites, because it is able to start process
 `source` is `project-test | smart | ai | agent | manual`.
 
 **Run** `{id, project_id, status, options, summary, error, created_at, started_at, finished_at}`
-- `status`: `queued | starting | running | waiting_permission | waiting_agent | paused | passed | failed | interrupted | cancelled`.
-  A run ends with one of `passed | failed | interrupted | cancelled`. `interrupted` (with `reason`) means it stopped
+- `status`: `queued | starting | running | waiting_permission | waiting_agent | waiting_signin | paused | passed | failed | incomplete | interrupted | cancelled`.
+  A run ends with one of `passed | failed | incomplete | interrupted | cancelled`. A run whose only failures are harness problems is `incomplete` (`summary.harness_only`). `interrupted` (with `reason`) means it stopped
   from the inside: the server stopped, or the browser could not start; finished results are kept, and
   `POST /api/runs/{id}/resume` runs only the unfinished scenarios. Rows written as `error` by older versions are
   read as `interrupted`.
@@ -82,10 +82,10 @@ rule, kind, title, url, selector, selectors, role, roles, origin, status, scenar
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| GET | `/api/health` | | `{ok, version}` |
+| GET | `/api/health` | | `{ok, version, active_runs}` (`active_runs`: how many runs a restart would interrupt) |
 | GET | `/api/meta` | | `{version, panel_url, mcp_url, actions, audits, viewports, dsl_reference, agent_guide, text_ai, vision_ai, in_docker}` |
 | GET | `/api/settings` | | all settings (keys masked) |
-| PUT | `/api/settings` | any of `ai_mode, ai_budget_usd, headless, extension, max_parallel, agent_help, step_timeout_ms, trace, record_video` | settings |
+| PUT | `/api/settings` | any of `ai_mode, ai_budget_usd, headless, extension, max_parallel, agent_help, step_timeout_ms, trace, record_video, show_bar, real_input, click_links, nav_timeout_ms, agent_max_questions, lock_input` | settings |
 | GET | `/api/models` | | Model[] cheapest first |
 | POST | `/api/models` | `{name, kind, base_url, api_key, model, price_in, price_out, enabled}` | Model |
 | PATCH | `/api/models/{id}` | partial model (empty `api_key` keeps the stored key) | Model[] |
@@ -144,12 +144,21 @@ total_cost_usd, calls, cached}}`. `tier` is `text | vision | agent`.
 
 ## Live events: `WS /ws`
 
-One JSON object per message, for all runs. Every event has `type`, `run_id` and `ts`.
+One JSON object per message, for all runs. Every event has `type`, `run_id` and `ts`. A connection whose `Host`
+or `Origin` is not local is refused before it is accepted (close code 1008).
 
 | type | fields |
 |---|---|
 | `run.status` | `project_id, status, summary?, error?` |
+| `run.progress` | the run's progress snapshot (`percent, phase, scenario, scenario_index`, time left), sent at most once a second while the run moves on |
+| `run.paused` | `project_id, pause`: the run was paused |
+| `run.resumed` | `project_id`: the paused run carries on |
 | `log` | `level (info\|warning\|error), message` |
+| `notice` | `notice`: something LeanQA was unsure of or had to give up on (once per code, with a count) |
+| `user_action` | `action`: an action taken on the run, with its effect (kept in the run summary too) |
+| `load` | `live`: the current numbers of a load test, at most once a second (not stored) |
+| `signin.request` | `project_id, request`: the run waits for a sign-in detail (account, verification code) |
+| `signin.answered` | `request_id`: the run no longer waits for that sign-in request |
 | `scenario.start` | `name, index, total, source, steps: string[]` |
 | `step` | `scenario, index, total, label, status (running\|passed\|healed\|failed\|skipped), duration_ms, error, note, screenshot?` |
 | `scenario.end` | `name, status, index, total, duration_ms, error, trace` |
@@ -165,7 +174,8 @@ One JSON object per message, for all runs. Every event has `type`, `run_id` and 
 ## Live browser view: `WS /ws/runs/{run_id}/screen`
 
 Binary messages, each one a JPEG frame of the page under test (max 1280x900). Frames arrive only when the
-picture changes. The socket closes when the run ends. Works headless and inside Docker.
+picture changes. The socket closes when the run ends. Works headless and inside Docker. A connection whose `Host`
+or `Origin` is not local is refused, as for `/ws`.
 
 ## Messages from the engine to the browser extension
 

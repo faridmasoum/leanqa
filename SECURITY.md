@@ -13,10 +13,11 @@ Its HTTP server therefore follows a local-only design:
 
 - It listens on `127.0.0.1` by default. Docker publishes it as `127.0.0.1:7878` only.
 - It checks the `Host` header of every request and refuses names that are not local
-  (`localhost`, `127.0.0.1`, `::1`, `host.docker.internal`) unless they are listed in
-  `LEANQA_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks.
+  (`localhost`, `127.0.0.1`, `::1`, `[::1]`, `host.docker.internal`, `0.0.0.0`, and the address set in
+  `LEANQA_HOST`) unless they are listed in `LEANQA_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks.
 - It refuses state-changing requests (anything but GET/HEAD/OPTIONS) whose `Origin` is another website,
-  so a page you visit cannot make LeanQA start processes.
+  so a page you visit cannot make LeanQA start processes. WebSockets are checked the same way, on every
+  connection, and the data folder is private to its owner (mode 0700, and 0600 for the database).
 - Starting the app and submitting forms require permission, given in the panel, with `--yes`, or by an
   agent that was told the user agreed.
 - API keys are masked in every API response.

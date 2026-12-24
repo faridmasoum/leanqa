@@ -127,8 +127,14 @@ How a run uses roles:
 - An issue found by several roles is reported once; `details.roles` lists them.
 - A missing variable, or a sign-in that fails, is reported once and that role's scenarios are skipped.
   Nobody is asked.
-- Passwords, codes and cookies are never written to the database, the events, the logs or the report:
-  every value read from a variable is masked as `***`.
+- A value read from a variable is masked as `***` in the events, the logs and the report, and it is not
+  written to the database. A run's `secrets` are kept in memory for that run only.
+- Two kinds of value are stored in the database: a test account given to LeanQA by a coding agent (through
+  `set_project_context` or a sign-in answer), kept in the project's sign-in settings so later runs sign in
+  without asking (see [protocol.md](protocol.md)); and model API keys saved in the panel, kept in the models
+  table and shown masked.
+- The data folder (`LEANQA_HOME`) holds the database, screenshots and browser sessions. It is private to its
+  owner: the folder is created with mode 0700 and the database with 0600 (POSIX).
 
 ### Signing in without a password
 

@@ -57,9 +57,14 @@ src/leanqa/
 │   ├── context.py      per-run state, screenshots, issue de-duplication
 │   ├── progress.py     percent done and time left of a run, without AI
 │   ├── js.py           JavaScript evaluated in the page
-│   └── checks/         monitor.py (console/network), page.py (audits), forms.py, flows.py
+│   ├── shared.py       one shared site: a lock, and a snapshot of its state before and after a run
+│   └── checks/         monitor.py (console/network), page.py (audits), forms.py, flows.py,
+│                       api.py (the app's own API calls), hosts.py (`also_hosts`: the app's other hosts)
+├── load/               load and stress tests: model.py (the plan), engine.py (simulated visitors),
+│                       metrics.py (what is measured), run.py (connects a test to a run)
 ├── scenarios/          model.py (the YAML format), generator.py (smart packs, goals, AI planning),
-│                       reference.py (format description), export.py (pytest export)
+│                       reference.py (format description), export.py (pytest export),
+│                       scope.py (testing one part of a project only)
 ├── analyzer/           detect.py (languages, frameworks, start command), routes.py,
 │                       tests_import.py (test translation), treesitter.py (code outline)
 ├── ai/                 router.py (the ladder, cache, budget), client.py (OpenAI-compatible client)

@@ -10,12 +10,12 @@ change below only adds to it.
 ## [Unreleased]
 
 ### Added
-- `leanqa install-mcp` registers LeanQA's MCP server with a coding agent in one line: Claude Code (`.mcp.json` in
-  the folder, or `--scope user` through `claude mcp add`), Cursor, Windsurf, VS Code, Codex and Gemini; `--stdio`
-  and `--print`. Other servers in the file are kept, and the file is backed up once.
+- `leanqa install-mcp` registers LeanQA's MCP server with a coding agent in one line: a command-line agent
+  (`.mcp.json` in the folder, or `--scope user` through the client's own `mcp add`), Cursor, Windsurf, VS Code,
+  Codex and Gemini; `--list` shows the client ids, `--stdio` and `--print`. Other servers in the file are kept, and the file is backed up once.
 - `leanqa doctor` ends with "Agent connection": whether LeanQA or another program answers on the port, whether
   `/mcp` answers `initialize`, every agent config naming `leanqa` for sessions in the folder (and its port), a
-  stdio command not on `PATH`, and a Claude Code project entry still to approve or declined, each with its fix.
+  stdio command not on `PATH`, and a command-line agent project entry still to approve or declined, each with its fix.
   The same checks: MCP tool `doctor` and `GET /api/doctor`.
 - Sign-in without a password: a role's `cookie_command` (any stack) or `via: wp-cli` with `cookie_user`
   (WordPress) prints the session cookies; `commands.wp` says how wp-cli runs (`ssh ...`, `docker exec -i ...`).
@@ -72,6 +72,8 @@ change below only adds to it.
   that reached the server without its tools.
 - `get_run_summary` lists every screenshot of the run (name and full path) and the run's artifacts folder; the
   text report lists the steps' screenshots, the JSON and HTML reports list them too.
+
+- `leanqa install-mcp --list` prints the supported client ids and names, then stops.
 
 ### Changed
 - A run whose only failures are harness problems (the scenario as written, LeanQA, the environment) is
@@ -151,6 +153,17 @@ change below only adds to it.
   finds nothing at a stored address says where the address came from and how to change it.
 - Issues of other origins are listed after the project's own, marked `counted: false` with the reason;
   `run_issues` adds `by_origin`.
+- Security: the live-event and screen-stream WebSockets (`/ws`, `/ws/runs/{id}/screen`) check the `Host` and
+  `Origin` headers like every HTTP route, so a web page open in the browser can no longer connect to them.
+- Security: `update_project_settings` asks for `user_confirmed=true` before it saves a project-file block that
+  turns on or gives a shell command (for example `commands.allow`, `app.start`, a role's `cookie_command`, a
+  shared-site lock command).
+- Security: a start command given by an agent (`set_project_context`) or found by analysis is stored only when it
+  is an ordinary dev-server command. Anything else needs `user_confirmed=true` and is shown as a suggestion.
+- Security: the data folder is created with mode 0700 and the database with 0600 (POSIX). An existing one is
+  tightened when the server starts.
+- Security: notices and user actions kept in the run summary are redacted like events.
+- Security: scenario names and step labels with line breaks can no longer become code in the exported pytest file.
 
 ### Fixed
 - The keyboard, slow-network and navigation checks LeanQA adds beside given scenarios opened their pages without
@@ -187,6 +200,20 @@ change below only adds to it.
 - `leanqa run <url with a path>` did not find the project stored at that address's origin.
 - A click waited up to half a second after every click for a navigation that never came.
 - A click whose navigation had started but not arrived did not wait for the new page.
+- The limit on parallel runs holds after a settings change.
+- `adjust_load`'s `extend_s` can no longer take a load test past `LEANQA_LOAD_MAX_DURATION_S`; the answer says
+  what was granted.
+- A boolean setting sent as text ("false", "0", "no", "off") is stored as false; an unclear value is refused.
+- A scenario cut short by a closed window and then cancelled is no longer counted in the summary.
+- A refused API endpoint seen after the "API does not accept the session cookie" issue was stored is added to
+  that issue.
+- Commands that time out (shared-site commands, a role's cookie command, `app.version_command`, agent-client
+  registration) are stopped together with the processes they started.
+- Deleting a project deletes its AI usage rows.
+- `LEANQA_HOME=~/.leanqa` and `LEANQA_PROJECTS_ROOT` expand `~`.
+- Panel: runs and scenarios with status `incomplete` have a label, colour and filter; issue kinds `api`, `load`,
+  `environment` and `state` can be filtered; a run page no longer shows the previous run's progress or a late
+  answer from another run; an answered question disappears at once.
 
 ## [0.2.0] - 2026-12-18
 
