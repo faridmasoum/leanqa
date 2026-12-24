@@ -219,7 +219,9 @@ def test_the_live_events_socket_ends_when_the_tab_closes(settings, db):
 
     core = LeanQA(settings, db)
     with TestClient(create_app(core=core), base_url="http://localhost") as client:
-        with client.websocket_connect("/ws"):
+        # The test client opens WebSockets as "testserver" whatever base_url says; a browser sends the
+        # server's own host, and the socket checks it like every other route does.
+        with client.websocket_connect("/ws", headers={"host": "localhost"}):
             deadline = time.monotonic() + 5
             while not core.hub._subscribers and time.monotonic() < deadline:
                 time.sleep(0.05)

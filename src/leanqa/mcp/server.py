@@ -20,6 +20,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from pydantic import WithJsonSchema
 
 from .. import __version__, projectfile
+from ..analyzer.ai_resolve import SAFE_COMMAND
 from ..core import ACTIVE, LeanQA, NotFound
 from ..engine.context import issue_origin
 from ..scenarios import generator
@@ -1437,23 +1438,48 @@ def _gaps(project: dict[str, Any], profile: dict[str, Any]) -> list[str]:
     return gaps
 
 
+def safe_start_command(command: str) -> str:
+    """The command with its white space made single spaces when it is an ordinary way to start a dev server
+    (the allow-list the AI answer goes through, analyzer/ai_resolve.py: SAFE_COMMAND and no shell operators), else
+    an empty string. A newline would otherwise chain a second command past the allow-list's character class."""
+    command = re.sub(r"\s+", " ", str(command or "").strip())
+    if command and SAFE_COMMAND.match(command) and not re.search(r"[;|&`$<>]", command.replace(" && ", " ")):
+        return command
+    return ""
+
+
 def set_context(core: LeanQA, project_id: str, *, base_url: str = "", start_command: str = "",
                 account_identifier: str = "", account_password: str = "", notes: str = "",
-                capabilities: Any = None) -> str:
+                capabilities: Any = None, user_confirmed: bool = False) -> str:
     try:
         project = core.project(project_id)
     except NotFound as exc:
         return str(exc)
     values: dict[str, Any] = {}
     saved = []
+    refused = ""
     if base_url:
         if not base_url.startswith(("http://", "https://")):
             return "base_url needs http:// or https://."
         values["base_url"] = base_url
         saved.append("base_url")
     if start_command:
-        values["start_command"] = start_command
-        saved.append("start_command")
+        # LeanQA runs this string in a shell, so only an ordinary dev-server command is taken on an agent's word.
+        safe = safe_start_command(start_command)
+        if safe:
+            log.info("project %s: start_command saved, it matches the allow-list of start commands", project_id)
+            values["start_command"] = safe
+            saved.append("start_command")
+        elif user_confirmed:
+            log.info("project %s: start_command outside the allow-list saved, the user confirmed it", project_id)
+            values["start_command"] = start_command.strip()
+            saved.append("start_command")
+        else:
+            log.warning("project %s: start_command not saved, it is outside the allow-list of start commands "
+                        "(or has shell operators) and the user has not confirmed it", project_id)
+            refused = (f"start_command was not saved: `{start_command.strip()[:120]}` is not an ordinary dev-server "
+                       "command (LeanQA runs it in a shell, and this one is outside the allowed forms or has shell "
+                       "operators). Ask the user; if they agree, call again with user_confirmed=true.")
     if values:
         project = core.update_project(project_id, values)
     if account_identifier or account_password:
@@ -1473,9 +1499,11 @@ def set_context(core: LeanQA, project_id: str, *, base_url: str = "", start_comm
     if profile:
         core.set_agent_profile(project_id, **profile)
     if not saved:
-        return "Nothing to save: give base_url, start_command, account_identifier/account_password, notes or capabilities."
+        return refused or ("Nothing to save: give base_url, start_command, account_identifier/account_password, "
+                           "notes or capabilities.")
     remaining = _gaps(core.project(project_id), core.agent_profile(project_id))
-    return f"Saved {', '.join(saved)}." + (" Still missing: " + " ".join(remaining) if remaining else " Nothing missing.")
+    return (f"Saved {', '.join(saved)}." + (" Still missing: " + " ".join(remaining) if remaining else " Nothing missing.")
+            + (f" {refused}" if refused else ""))
 
 
 def _still_unanswered(core: LeanQA, request_id: str, call: str) -> list[str]:
@@ -1612,12 +1640,14 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
     @mcp.tool()
     def set_project_context(project_id: str, base_url: str = "", start_command: str = "",
                             account_identifier: str = "", account_password: str = "", notes: str = "",
-                            capabilities: list[str] | None = None) -> str:
+                            capabilities: list[str] | None = None, user_confirmed: bool = False) -> str:
         """Give LeanQA what connect listed as missing: where the app runs, how to start it, a test account that
-        exists in the development database, notes on the app, or changed capabilities. Remembered for every run."""
+        exists in the development database, notes on the app, or changed capabilities. Remembered for every run.
+        A start_command that is not an ordinary dev-server command is saved only with user_confirmed=true: ask
+        the user first."""
         return set_context(core, project_id, base_url=base_url, start_command=start_command,
                            account_identifier=account_identifier, account_password=account_password, notes=notes,
-                           capabilities=capabilities)
+                           capabilities=capabilities, user_confirmed=user_confirmed)
 
     @mcp.tool()
     async def wait_run(run_id: str, wait_seconds: int = 60, ctx: Context | None = None) -> str:
@@ -1902,8 +1932,23 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             return str(exc)
         from ..analyzer.recipes import verify_starts
 
+        suggested = ""
+        stored = project["start_command"]
+        if stored and not safe_start_command(stored) and \
+                (project.get("settings") or {}).get("base_url_source", "auto") != "user":
+            # Found in the project's files, not given by a person: it must pass the same check as an agent's.
+            log.warning("analyze_project %s: detected start command %r is outside the allow-list, not kept",
+                        project["id"], stored[:120])
+            core.db.update("projects", project["id"], {"start_command": ""})
+            project = core.project(project["id"])
+            suggested = stored
         checked = await asyncio.to_thread(verify_starts, project["path"], project["analysis"])
         usable = next((c for c in checked if not c["problems"]), None)
+        if usable and not safe_start_command(usable["command"]):
+            log.warning("analyze_project %s: start command %r is outside the allow-list, not stored",
+                        project["id"], usable["command"][:120])
+            suggested = suggested or usable["command"]
+            usable = None
         if usable and usable["command"] != project["start_command"] and \
                 (project.get("settings") or {}).get("base_url_source", "auto") == "auto":
             project = core.update_project(project["id"], {"start_command": usable["command"],
@@ -1920,6 +1965,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             "Test tools: " + (", ".join(analysis["test_frameworks"]) or "none detected"),
             f"Start: {project['start_command'] or 'unknown'} -> {project['base_url'] or 'unknown URL'}"
             + (" (checked: it can run here)" if usable and usable["command"] == project["start_command"] else ""),
+            *([f"Suggested start command (not saved: it is outside the commands LeanQA starts on its own): "
+               f"`{suggested}`. If it is right, ask the user, then set_project_context with "
+               f"project_id='{project['id']}', start_command and user_confirmed=true."] if suggested else []),
             *[f"Not usable here: `{c['command']}`: {'; '.join(c['problems'])}" for c in checked if c["problems"]][:3],
             "Why this URL: " + "; ".join((analysis.get("runtime") or {}).get("evidence") or ["no evidence"])
             + f" (confidence: {(analysis.get('runtime') or {}).get('confidence', 'none')})",
@@ -2155,8 +2203,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
     def update_project_settings(project_id: str, changes: dict[str, Any], user_confirmed: bool = False) -> str:
         """Change settings of one project only (its runs use them; other projects keep theirs). changes:
         {"key": value}; null resets a key to the global value or default. get_settings lists keys and allowed
-        values. Keys that let LeanQA do more to the app (allow_destructive) need user_confirmed=true: ask the user
-        first, never decide for them."""
+        values. Keys that let LeanQA do more to the app (allow_destructive), and file blocks that turn on or give
+        a shell command (commands.allow, app.start/setup, cookie_command, shared locks) need user_confirmed=true:
+        ask the user first, never decide for them."""
         from .. import project_settings
 
         changes = dict(changes or {})
@@ -2180,6 +2229,18 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         if risky and not user_confirmed:
             return (f"Not changed: {', '.join(risky)} lets LeanQA do more to the app (it may click delete, pay or "
                     "sign out). Ask the user; if they agree, call again with user_confirmed=true.")
+        if overlay is not None:
+            commands = project_settings.new_command_settings(
+                (project.get("settings") or {}).get("project_file") or {}, overlay)
+            if commands and not user_confirmed:
+                log.warning("project %s: project file change refused, it would let LeanQA run shell commands "
+                            "(%s) and the user has not confirmed", project_id, ", ".join(commands))
+                return ("Not changed: " + "; ".join(f"{k} = {v[:80]}" for k, v in commands.items())
+                        + " would let LeanQA run shell commands on this machine. Ask the user; if they agree, call "
+                          "again with user_confirmed=true.")
+            if commands:
+                log.info("project %s: project file change that enables commands saved, the user confirmed: %s",
+                         project_id, ", ".join(commands))
         current = dict(project.get("settings") or {})
         for key, value in cleaned.items():
             if value is None:
@@ -2236,8 +2297,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
     @mcp.tool()
     async def doctor(project_path: str = "") -> str:
         """Why an agent does or does not see LeanQA: is the server on its port LeanQA, does /mcp answer, which agent
-        configs (Claude Code .mcp.json / ~/.claude.json, Cursor, VS Code, Windsurf, Codex, Gemini) name it for
-        sessions started in project_path, on which port, and whether Claude Code approved it. Each fault has a fix."""
+        configs (the project and user files of every client `leanqa install-mcp --list` shows) name it for
+        sessions started in project_path, on which port, and whether the CLI agent approved it. Each fault has a
+        fix."""
         from .. import serverlock
         from ..doctor import agent_checks, render
 

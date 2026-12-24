@@ -22,6 +22,7 @@ from fastapi.responses import (
 )
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.status import WS_1008_POLICY_VIOLATION
 
 from .. import __version__, serverlock
 from ..ai.client import normalize_base_url
@@ -137,6 +138,7 @@ class AgentContext(BaseModel):
     account_password: str = ""
     notes: str = ""
     capabilities: list[str] | str | None = None
+    user_confirmed: bool = False  # the user agreed to a start command outside the allow-list (set_context)
 
 
 class AgentAnswer(BaseModel):
@@ -170,13 +172,30 @@ AGENT_HELP = ("MCP (streamable HTTP, POST): /mcp on this server; add it to your 
               "/api/agent/runs/{id}. Full guide: GET /llms.txt.")
 
 
+def cross_site_problem(headers: Any, allowed_hosts: set[str], *, check_origin: bool) -> str | None:
+    """Why a request must be refused (a Host that is not ours, an Origin from another site), or None. One rule for
+    the HTTP middleware and the WebSocket routes so the two cannot drift apart. Browsers send an Origin on every
+    WebSocket and do not apply same-origin rules to it, so WebSockets always check it; for HTTP only the requests
+    that change something do (``check_origin``). A request without an Origin (a script, curl) is let through."""
+    host = (headers.get("host") or "").rsplit(":", 1)[0].lower()
+    if host and host not in allowed_hosts and "*" not in allowed_hosts:
+        return f"host {host!r} is not allowed; set LEANQA_ALLOWED_HOSTS"
+    origin = headers.get("origin")
+    if check_origin and origin:
+        origin_host = (urlsplit(origin).hostname or "").lower()
+        if not origin.startswith("chrome-extension://") and origin_host not in allowed_hosts and "*" not in allowed_hosts:
+            return "cross-site requests are not accepted"
+    return None
+
+
 def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> FastAPI:
     core = core or LeanQA(settings)
     settings = core.base_settings
     panel_url = f"http://{'localhost' if settings.host in ('0.0.0.0', '::') else settings.host}:{settings.port}"
     core.api_url = panel_url.replace("://localhost:", "://127.0.0.1:")
     mcp = build_mcp(core, panel_url)
-    # Host and Origin are already enforced for every route by the middleware below.
+    # Host and Origin are enforced by the middleware below for every HTTP route (including /mcp); the WebSocket
+    # routes check them themselves (_ws_allowed), because Starlette runs http middleware for HTTP scopes only.
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp", json_response=True, stateless_http=True, host=settings.host,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
@@ -210,14 +229,10 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
         """This server can start processes, so it must not obey other websites or rebound DNS names."""
-        host = (request.headers.get("host") or "").rsplit(":", 1)[0].lower()
-        if host and host not in allowed_hosts and "*" not in allowed_hosts:
-            return JSONResponse({"detail": f"host {host!r} is not allowed; set LEANQA_ALLOWED_HOSTS"}, status_code=403)
-        origin = request.headers.get("origin")
-        if origin and request.method not in ("GET", "HEAD", "OPTIONS"):
-            origin_host = (urlsplit(origin).hostname or "").lower()
-            if not origin.startswith("chrome-extension://") and origin_host not in allowed_hosts and "*" not in allowed_hosts:
-                return JSONResponse({"detail": "cross-site requests are not accepted"}, status_code=403)
+        problem = cross_site_problem(request.headers, allowed_hosts,
+                                     check_origin=request.method not in ("GET", "HEAD", "OPTIONS"))
+        if problem:
+            return JSONResponse({"detail": problem}, status_code=403)
         if (request.url.path.rstrip("/") == "/mcp" and request.method == "GET"
                 and "text/event-stream" in request.headers.get("accept", "")):
             # A client that opens the server-to-client stream first and takes a 405 as a broken connection: an
@@ -234,6 +249,17 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
             return JSONResponse({"detail": "this MCP endpoint takes POST only (JSON answers, no event stream)",
                                  "connect": AGENT_HELP}, status_code=405, headers={"Allow": "POST"})
         return await call_next(request)
+
+    async def _ws_allowed(ws: WebSocket) -> bool:
+        """Refuse a WebSocket from another site or a rebound host name before it is accepted (the handshake then
+        ends with 403). Any web page open in the user's browser can open one to this server otherwise."""
+        problem = cross_site_problem(ws.headers, allowed_hosts, check_origin=True)
+        if problem is None:
+            return True
+        serverlock.log(core.settings.home, f"WebSocket {ws.url.path} refused before accept: {problem} "
+                       f"(origin: {(ws.headers.get('origin') or 'none')[:80]})")
+        await ws.close(code=WS_1008_POLICY_VIOLATION)
+        return False
 
     @app.exception_handler(NotFound)
     async def not_found_handler(_request: Request, exc: NotFound):
@@ -727,6 +753,8 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     # --- live events ------------------------------------------------------------------
     @app.websocket("/ws")
     async def events(ws: WebSocket) -> None:
+        if not await _ws_allowed(ws):
+            return
         await ws.accept()
         queue = core.hub.subscribe()
 
@@ -754,6 +782,8 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
     @app.websocket("/ws/runs/{run_id}/screen")
     async def screen(ws: WebSocket, run_id: str) -> None:
         """Stream what the browser shows as JPEG frames (works headless and inside Docker)."""
+        if not await _ws_allowed(ws):
+            return
         await ws.accept()
         try:
             while True:
