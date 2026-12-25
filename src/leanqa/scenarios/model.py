@@ -27,7 +27,7 @@ VIEWPORTS: dict[str, dict[str, int]] = {
     "mobile": {"width": 390, "height": 844},
 }
 
-AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network")
+AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network", "html")
 
 # action -> (takes a target, takes a value)
 ACTIONS: dict[str, tuple[bool, bool]] = {
@@ -63,6 +63,11 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "expect_count": (True, True),
     "expect_status": (False, True),
     "expect_no_failures": (False, True),  # no failed answer (400+, or none) from these addresses so far
+    "expect_cookie": (False, True),  # a cookie is set (or not) with these attributes
+    "expect_storage": (False, True),  # a localStorage / sessionStorage key holds (or does not hold) a value
+    "expect_no_console_errors": (False, True),  # no console error or uncaught exception since the page opened
+    "expect_download": (False, True),  # click something, the browser downloads a file: name, size, type
+    "mailbox": (False, True),  # read a code or link from a local test mailbox into a ${variable}
     # HTTP and payments
     "request": (False, True),
     "stripe_test_pay": (False, True),
@@ -525,7 +530,174 @@ def _memory_value(value: Any) -> dict[str, Any]:
     return out
 
 
+COOKIE_KEYS = ("name", "value", "contains", "domain", "secure", "http_only", "same_site", "absent")
+COOKIE_SAME_SITE = {"strict": "Strict", "lax": "Lax", "none": "None"}
+STORAGE_KEYS = ("key", "value", "contains", "kind", "absent")
+STORAGE_KINDS = ("local", "session")
+DOWNLOAD_KEYS = ("click", "name", "min_bytes", "max_bytes", "type")
+MAILBOX_KEYS = ("url", "to", "subject", "pick", "pattern", "save_as", "timeout_ms")
+MAILBOX_PICKS = ("code", "link")
+VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _only_keys(action: str, value: dict[str, Any], known: tuple[str, ...]) -> None:
+    unknown = [k for k in value if k not in known]
+    if unknown:
+        raise ValueError(f"{action} does not know {', '.join(map(str, unknown))}"
+                         f"{did_you_mean(str(unknown[0]), known)}; it takes {', '.join(known)}")
+
+
+def _text_param(action: str, key: str, value: Any) -> str:
+    """A text a check compares with: a string, or a number or true/false written without quotes."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str | int | float) and str(value) != "":
+        return str(value)
+    raise ValueError(f"{action} {key} needs a text, got {value!r}")
+
+
+def _flag_param(action: str, key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{action} {key} is true or false, got {value!r}")
+    return value
+
+
+def _cookie_value(value: Any) -> dict[str, Any]:
+    """expect_cookie: a name, or {name, value?, contains?, domain?, secure?, http_only?, same_site?, absent?}."""
+    if isinstance(value, str):
+        value = {"name": value}
+    if not isinstance(value, dict) or not str(value.get("name") or "").strip():
+        raise ValueError("expect_cookie needs the cookie's name: expect_cookie: {name: session, secure: true, "
+                         "http_only: true, same_site: Lax} (or absent: true for one that must not be set)")
+    _only_keys("expect_cookie", value, COOKIE_KEYS)
+    out: dict[str, Any] = {"name": str(value["name"]).strip()}
+    for key in ("value", "contains", "domain"):
+        if value.get(key) is not None:
+            out[key] = _text_param("expect_cookie", key, value[key])
+    for key in ("secure", "http_only"):
+        if value.get(key) is not None:
+            out[key] = _flag_param("expect_cookie", key, value[key])
+    if value.get("same_site") is not None:
+        site = COOKIE_SAME_SITE.get(str(value["same_site"]).strip().lower())
+        if site is None:
+            raise ValueError(f"expect_cookie same_site is Strict, Lax or None, got {value['same_site']!r}")
+        out["same_site"] = site
+    if value.get("absent") is not None:
+        if _flag_param("expect_cookie", "absent", value["absent"]):
+            extra = [k for k in out if k not in ("name", "domain")]
+            if extra:
+                raise ValueError(f"expect_cookie absent: true says the cookie is not set, so it cannot also name "
+                                 f"{', '.join(extra)}")
+            out["absent"] = True
+    return out
+
+
+def _storage_value(value: Any) -> dict[str, Any]:
+    """expect_storage: a key, or {key, value?, contains?, kind: local|session, absent?}."""
+    if isinstance(value, str):
+        value = {"key": value}
+    if not isinstance(value, dict) or not str(value.get("key") or "").strip():
+        raise ValueError("expect_storage needs the storage key: expect_storage: {key: theme, value: dark} "
+                         "(kind: local or session; absent: true for a key that must not be there)")
+    _only_keys("expect_storage", value, STORAGE_KEYS)
+    kind = str(value.get("kind") or "local").strip().lower()
+    if kind not in STORAGE_KINDS:
+        raise ValueError(f"expect_storage kind is local (localStorage) or session (sessionStorage), "
+                         f"got {value['kind']!r}")
+    out: dict[str, Any] = {"key": str(value["key"]).strip(), "kind": kind}
+    if "value" in value:
+        if value["value"] is None:
+            raise ValueError("expect_storage value needs something to compare with (a text, number, true/false, "
+                             "or a JSON object or list); for a key that is not there write absent: true")
+        out["value"] = value["value"]
+    if value.get("contains") is not None:
+        out["contains"] = _text_param("expect_storage", "contains", value["contains"])
+    if value.get("absent") is not None and _flag_param("expect_storage", "absent", value["absent"]):
+        if "value" in out or "contains" in out:
+            raise ValueError("expect_storage absent: true says the key is not there, so it cannot also name a "
+                             "value or contains")
+        out["absent"] = True
+    return out
+
+
+def _console_errors_value(value: Any) -> dict[str, Any]:
+    """expect_no_console_errors: true, or {ignore: [text, ...]} (messages holding one of them do not count)."""
+    if value is None or value is True:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("expect_no_console_errors takes true or {ignore: [\"ResizeObserver loop\"]}")
+    _only_keys("expect_no_console_errors", value, ("ignore",))
+    ignore = value.get("ignore") or []
+    if isinstance(ignore, str):
+        ignore = [ignore]
+    if not isinstance(ignore, list) or not all(isinstance(i, str) and i.strip() for i in ignore):
+        raise ValueError("expect_no_console_errors ignore is a list of texts: messages holding one of them are left "
+                         "out, e.g. ignore: [\"favicon\", \"ResizeObserver loop\"]")
+    return {"ignore": [i.strip() for i in ignore[:20]]} if ignore else {}
+
+
+def _download_value(value: Any) -> dict[str, Any]:
+    """expect_download: {click: TARGET, name?: glob, min_bytes?, max_bytes?, type?: extension or content type}."""
+    if not isinstance(value, dict) or value.get("click") in (None, "", {}):
+        raise ValueError("expect_download needs the control that starts the download: expect_download: "
+                         "{click: {text: Export CSV}, name: \"report-*.csv\", min_bytes: 1, type: text/csv}")
+    _only_keys("expect_download", value, DOWNLOAD_KEYS)
+    out: dict[str, Any] = {"click": Target.parse(value["click"]).model_dump(exclude_none=True, exclude_defaults=True)}
+    if value.get("name") is not None:
+        out["name"] = _text_param("expect_download", "name", value["name"])
+    for key in ("min_bytes", "max_bytes"):
+        if value.get(key) is not None:
+            number = _number("expect_download", key, value[key], minimum=0)
+            if number != int(number):
+                raise ValueError(f"expect_download {key} is a whole number of bytes, got {value[key]!r}")
+            out[key] = int(number)
+    if "min_bytes" in out and "max_bytes" in out and out["min_bytes"] > out["max_bytes"]:
+        raise ValueError(f"expect_download min_bytes ({out['min_bytes']}) is above max_bytes ({out['max_bytes']})")
+    if value.get("type") is not None:
+        out["type"] = _text_param("expect_download", "type", value["type"]).strip().lower()
+    return out
+
+
+def _mailbox_value(value: Any) -> dict[str, Any]:
+    """mailbox: {url?, to?, subject?, pick: code|link, pattern?, save_as, timeout_ms?}."""
+    if not isinstance(value, dict):
+        raise ValueError("mailbox needs {pick: code, save_as: otp, to?, subject?, pattern?, url?, timeout_ms?}: "
+                         "it reads a one-time code or a link from a local test mailbox (Mailpit or MailHog) and "
+                         "saves it as ${otp} for the steps after it")
+    _only_keys("mailbox", value, MAILBOX_KEYS)
+    pick = str(value.get("pick") or "").strip().lower()
+    if pick not in MAILBOX_PICKS:
+        raise ValueError(f"mailbox pick is code (a one-time code) or link (the first link), got {value.get('pick')!r}")
+    name = str(value.get("save_as") or "").strip()
+    if not VARIABLE_NAME.fullmatch(name):
+        raise ValueError("mailbox save_as is a name for what it finds, e.g. save_as: otp (then ${otp} in later steps)")
+    out: dict[str, Any] = {"pick": pick, "save_as": name}
+    for key in ("url", "to", "subject", "pattern"):
+        if value.get(key) is not None:
+            out[key] = _text_param("mailbox", key, value[key]).strip()
+    if "url" in out and not out["url"].startswith(("http://", "https://")) and "${" not in out["url"]:
+        raise ValueError(f"mailbox url is the test mailbox's address, e.g. http://127.0.0.1:8025, got {out['url']!r}")
+    if "pattern" in out and "${" not in out["pattern"]:
+        try:
+            re.compile(out["pattern"])
+        except re.error as exc:
+            raise ValueError(f"mailbox pattern is not a regular expression ({exc}): {out['pattern']!r}") from None
+    if value.get("timeout_ms") is not None:
+        out["timeout_ms"] = _millis("mailbox", value["timeout_ms"], MAX_WAIT_UNTIL_MS, "timeout_ms ")
+    return out
+
+
 def _check_value(action: str, value: Any) -> Any:
+    if action == "expect_cookie":
+        return _cookie_value(value)
+    if action == "expect_storage":
+        return _storage_value(value)
+    if action == "expect_no_console_errors":
+        return _console_errors_value(value)
+    if action == "expect_download":
+        return _download_value(value)
+    if action == "mailbox":
+        return _mailbox_value(value)
     if action == "throttle":
         return _throttle_value(value)
     if action in ("offline", "unused_code"):

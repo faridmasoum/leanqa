@@ -12,7 +12,7 @@ from typing import Any
 
 from .model import Scenario, statuses
 
-PAGE_AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network")
+PAGE_AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network", "html")
 # check name -> what it covers. Console errors and failed requests are always watched on every opened page.
 CHECKS: dict[str, str] = {
     "a11y": "accessibility (axe-core): contrast, labels, roles, headings, landmarks",
@@ -20,12 +20,15 @@ CHECKS: dict[str, str] = {
     "layout": "sideways overflow, tiny tap targets, broken layout",
     "images": "broken, stretched, oversized and blurry images",
     "links": "broken links and redirects that lead nowhere",
-    "seo": "title, description, viewport, headings",
+    "seo": "title, description, viewport, headings, canonical, indexing, Open Graph, hreflang, JSON-LD, robots.txt, "
+           "sitemap",
     "security": "security headers, cookies, mixed content, password over http",
     "i18n": "right-to-left text, garbled encoding, unrendered placeholders",
     "visual": "pixel difference from the accepted baseline",
     "network": "what makes a page slow or heavy on the wire: uncompressed text, files without caching, slow answers, "
                "redirect chains, repeated requests, heavy images, third-party weight, HTTP/1.1",
+    "html": "mistakes in the served markup: duplicate ids, no doctype, lang or charset, misnested or unclosed tags, "
+            "deprecated elements",
     "clicks": "every button, tab, menu and dialog is clicked and its effect checked (dialog accessibility too)",
     "forms": "empty, invalid, hostile (XSS) and double submissions; field rules; a valid submission. Needs consent",
     "keyboard": "Tab order, focus traps, visible focus",
@@ -55,7 +58,8 @@ CHECK_HINTS = {
     "headers": "security", "security_headers": "security", "broken_links": "links", "404": "not_found",
     "pwa": "offline", "service_worker": "offline", "no_connection": "offline", "leak": "memory",
     "memory_leak": "memory", "heap": "memory", "dead_code": "unused_code", "bundle_size": "unused_code",
-    "code_coverage": "unused_code",
+    "code_coverage": "unused_code", "markup": "html", "doctype": "html", "duplicate_ids": "html",
+    "html_validation": "html", "robots": "seo", "sitemap": "seo", "canonical": "seo",
 }
 DEFAULT_CHECKS = (*PAGE_AUDITS, "clicks", "forms", "keyboard", "api")
 # checks=["scenarios"] / ["none"] / [] (explicitly empty): run only the given scenarios, no audits. Stored as NONE.

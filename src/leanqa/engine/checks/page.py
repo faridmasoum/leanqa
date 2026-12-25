@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import json
 import re
 import shutil
 import statistics
@@ -13,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
+from xml.etree import ElementTree
 
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 from playwright.async_api import Page
@@ -22,7 +24,9 @@ from .. import hostload, js
 from ..context import RunContext, route_key, url_key
 from ..safety import unsafe_url
 from . import budgets as budget_rules
+from . import exposure
 from . import network_rules as net
+from .html import audit_html
 
 AXE_PATH = Path(__file__).resolve().parent.parent.parent / "vendor" / "axe.min.js"
 AXE_SEVERITY = {"critical": "high", "serious": "medium", "moderate": "low", "minor": "info"}
@@ -904,9 +908,572 @@ async def audit_seo(page: Page, ctx: RunContext) -> None:
         scope = _site(page.url)
         await ctx.add_issue("seo", severity, title, description, page=page, details=data,
                             fingerprint=f"seo|{title.split('(')[0][:30]}|{scope}")
+    await _seo_depth(page, ctx)
+
+
+# --- SEO depth: canonical, indexing, social cards, language alternates, structured data, robots.txt, sitemap ---
+# A local address is never indexed, so what only matters to search engines is information there (the same way
+# missing security headers are); a malformed structured-data block or hreflang value is a bug wherever it is.
+SEO_MEDIUM, SEO_LOW, SEO_INFO = "medium", "low", "info"
+HREFLANG = re.compile(r"^(x-default|[a-z]{2,3}(-[a-z]{4})?(-([a-z]{2}|\d{3}))?)$", re.I)  # shape: ll, ll-CC, ll-Script-CC
+OG_TAGS = ("og:title", "og:description", "og:image")
+MAX_JSON_LD = 20  # blocks parsed per page
+MAX_SITE_FILE = 2_000_000  # characters of robots.txt or a sitemap that are read
+SITE_FILE_TIMEOUT_MS = 8000
+SEO_DEPTH_JS = r"""() => {
+  const abs = (v) => { try { return new URL(v, document.baseURI).href; } catch (e) { return ''; } };
+  const hrefOf = (el) => ((el.getAttribute('href') || '').trim() ? abs(el.getAttribute('href').trim()) : '');
+  const meta = (attr, name) => (document.querySelector('meta[' + attr + '="' + name + '" i]') || {}).content || '';
+  const nav = new Set();
+  document.querySelectorAll('nav a[href], header a[href], [role="navigation"] a[href]').forEach((a) => {
+    const href = hrefOf(a);
+    if (/^https?:/.test(href)) nav.add(href.split('#')[0]);
+  });
+  const og = {};
+  ['og:title', 'og:description', 'og:image'].forEach((p) => { og[p] = meta('property', p).trim(); });
+  return {
+    robots: (meta('name', 'robots') + ',' + meta('name', 'googlebot')).toLowerCase(),
+    canonicals: Array.from(document.querySelectorAll('link[rel~="canonical" i]')).map(hrefOf).filter(Boolean),
+    og,
+    alternates: Array.from(document.querySelectorAll('link[rel~="alternate" i][hreflang]'))
+      .map((l) => ({lang: (l.getAttribute('hreflang') || '').trim(), href: hrefOf(l)})),
+    json_ld: Array.from(document.querySelectorAll('script[type="application/ld+json" i]'))
+      .slice(0, 20).map((s) => (s.textContent || '').slice(0, 200000)),
+    nav: Array.from(nav).slice(0, 300),
+  };
+}"""
+
+
+def _seo_severity(url: str, severity: str) -> str:
+    return SEO_INFO if _local(url) else severity
+
+
+def robots_rules(text: str) -> tuple[bool, list[str]]:
+    """(does the group for every crawler forbid the whole site, the sitemap addresses declared). Per the robots
+    exclusion standard a group lists its agents first, then its rules; a matching ``Allow: /`` wins over the
+    ``Disallow: /`` of the same group."""
+    groups: dict[str, set[tuple[str, str]]] = {}
+    agents: list[str] = []
+    in_rules = False
+    sitemaps: list[str] = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        key, _, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if not line or not _:
+            continue
+        if key == "user-agent":
+            if in_rules:
+                agents, in_rules = [], False
+            agents.append(value.lower())
+            groups.setdefault(value.lower(), set())
+        elif key in ("allow", "disallow"):
+            in_rules = True
+            for agent in agents:
+                groups[agent].add((key, value))
+        elif key == "sitemap" and value:
+            sitemaps.append(value)
+    everyone = groups.get("*", set())
+    return ("disallow", "/") in everyone and ("allow", "/") not in everyone, sitemaps
+
+
+def sitemap_problem(text: str, content_type: str = "") -> str:
+    """Why ``text`` is not a sitemap ("" when it is one): XML whose root is a urlset or a sitemapindex."""
+    body = text.lstrip("\ufeff \t\r\n")
+    if "html" in content_type.lower() or re.match(r"<(!doctype html|html)\b", body[:200], re.I):
+        return "it is not XML (it is an HTML page)"
+    if body[:1] != "<":
+        return "it is not XML"
+    if "<!doctype" in body[:2000].lower() or "<!entity" in body[:4000].lower():
+        return "it declares a document type or entities, which a sitemap does not need"
+    try:
+        root = ElementTree.fromstring(body[:MAX_SITE_FILE])
+    except (ElementTree.ParseError, ValueError) as exc:
+        return f"it is not well-formed XML ({str(exc)[:80]})"
+    name = root.tag.rpartition("}")[2]
+    if name not in ("urlset", "sitemapindex"):
+        return f"its root element is <{name}>, not <urlset> or <sitemapindex>"
+    return ""
+
+
+def _seo_state(ctx: RunContext) -> dict[str, Any]:
+    """What the pages audited so far showed: who links to whom from the navigation, and which pages are noindex."""
+    state = getattr(ctx, "_seo_state", None)
+    if state is None:
+        state = {"linked": {}, "noindex": {}}
+        ctx._seo_state = state  # type: ignore[attr-defined]
+    return state
+
+
+async def _file_noindex_linked(ctx: RunContext, key: str, page: Page) -> None:
+    """A page that asks not to be indexed but is part of the site's navigation: probably a mistake. Filed once the
+    navigation of a different page is seen to link to it (that page may be audited before or after it)."""
+    state = _seo_state(ctx)
+    url = state["noindex"].get(key)
+    sources = state["linked"].get(key, set()) - {key}
+    if url is None or not sources:
+        return
+    ctx.say_once(f"seo-noindex:{key}", f"seo: {url} is marked noindex and the navigation of {len(sources)} other "
+                 "page(s) links to it")
+    await ctx.add_issue(
+        "seo", SEO_INFO, "Page linked from the navigation is marked noindex",
+        "The page's robots meta tag keeps it out of search results, yet the site's own navigation links to it. "
+        "That is right for a page like a cart or an account area; if it is meant to be found, remove noindex.",
+        url=url, page=page, details={"linked_from": sorted(sources)[:10]},
+        fingerprint=f"seo|noindex-linked|{key}")
+
+
+def _not_filed_locally(ctx: RunContext, url: str, scope: str, rule: str) -> None:
+    """A rule that only matters to search engines once the site is public: a local address never files it. The run
+    log says it was seen and the coverage says it was skipped, so a clean report is not read as "checked and fine"."""
+    ctx.say_once(f"seo-local:{rule}:{scope}", f"seo: {scope}: {rule}; not filed on a local address, checked once "
+                 "the site is deployed")
+    check = "seo-" + re.sub(r"[^a-z0-9]+", "-", rule.lower()).strip("-")
+    ctx.cover(url, check, "deferred", "a local address is not indexed; checked once the site is deployed")
+
+
+async def _site_files(page: Page, ctx: RunContext) -> None:
+    """robots.txt and the sitemap of this origin, read once per run with a GET that carries no cookies."""
+    parts = urlsplit(page.url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    if not ctx.same_origin(page.url) or not ctx.allowed(origin):
+        return
+    if not ctx.say_once(f"seo-files:{origin}", f"seo: reading robots.txt and the sitemap of {origin} (once per run)"):
+        return
+    client = await _anonymous_requests(page, ctx)
+
+    async def read(path: str) -> tuple[int, str, str]:
+        try:
+            response = await client.get(urljoin(origin, path), timeout=SITE_FILE_TIMEOUT_MS, max_redirects=5)
+            kind = response.headers.get("content-type", "")
+            text = (await response.text())[:MAX_SITE_FILE] if response.status < 300 else ""
+            return response.status, text, kind
+        except Exception as exc:
+            ctx.log(f"seo: {origin}{path} could not be fetched ({str(exc).splitlines()[0][:100] if str(exc) else ''})")
+            return 0, "", ""
+
+    try:
+        status, text, kind = await read("/robots.txt")
+        # A single-page app answers every path with its front page: that is no robots file.
+        is_file = 200 <= status < 300 and "html" not in kind.lower() and text.lstrip()[:1] != "<"
+        declared: list[str] = []
+        if not is_file:
+            ctx.log(f"seo: {origin}/robots.txt is missing (status {status})")
+            if _local(origin):
+                _not_filed_locally(ctx, page.url, origin, "robots.txt is missing")
+            else:
+                await ctx.add_issue(
+                    "seo", SEO_INFO, "robots.txt is missing",
+                    "Without /robots.txt crawlers assume everything may be fetched, and there is nowhere to point "
+                    "them at the sitemap.", url=origin + "/robots.txt", page=page, details={"status": status},
+                    fingerprint=f"seo|robots-missing|{origin}")
+        else:
+            blocks_all, declared = robots_rules(text)
+            ctx.log(f"seo: {origin}/robots.txt read: blocks every crawler: {blocks_all}, "
+                    f"{len(declared)} sitemap(s) declared")
+            if blocks_all:
+                await ctx.add_issue(
+                    "seo", _seo_severity(origin, SEO_MEDIUM), "robots.txt blocks the whole site",
+                    "The rules for every crawler (User-agent: *) say Disallow: /, so search engines are told not to "
+                    "fetch any page. That is right for a staging copy; on the live site it removes it from search "
+                    "results.", url=origin + "/robots.txt", page=page, details={"excerpt": text[:400]},
+                    fingerprint=f"seo|robots-blocks-all|{origin}")
+        own: list[str] = []
+        for entry in declared:
+            address = urljoin(origin, entry)
+            if urlsplit(address).netloc.lower() == parts.netloc.lower():
+                own.append(address)
+            else:
+                ctx.log(f"seo: sitemap {address} is on another host: not requested")
+        problems: list[str] = []
+        for address in own[:3]:
+            status, text, kind = await read(address)
+            if not 200 <= status < 300:
+                why = f"the server answered {status}" if status else "the server did not answer"
+            else:  # a compressed sitemap is not unpacked here: an answer is taken as good
+                why = "" if address.split("?")[0].endswith(".gz") else sitemap_problem(text, kind)
+            ctx.log(f"seo: declared sitemap {address}: " + (why or "readable"))
+            if why:
+                problems.append(f"{address}: {why}")
+        if problems:
+            await ctx.add_issue(
+                "seo", _seo_severity(origin, SEO_LOW), "The declared sitemap cannot be read",
+                "robots.txt names a sitemap that crawlers cannot use:\n" + "\n".join(f"- {p}" for p in problems),
+                url=origin + "/robots.txt", page=page, details={"problems": problems},
+                fingerprint=f"seo|sitemap-broken|{origin}")
+        elif not own:
+            status, text, kind = await read("/sitemap.xml")
+            why = sitemap_problem(text, kind) if 200 <= status < 300 else f"the server answered {status}"
+            ctx.log(f"seo: {origin}/sitemap.xml (not declared in robots.txt): " + (why or "readable"))
+            if why and _local(origin):
+                _not_filed_locally(ctx, page.url, origin, "sitemap.xml is missing")
+            elif why:
+                await ctx.add_issue(
+                    "seo", SEO_INFO, "sitemap.xml is missing",
+                    "No sitemap is declared in robots.txt and /sitemap.xml is not one (" + why + "). A sitemap helps "
+                    "search engines find every page.", url=origin + "/sitemap.xml", page=page,
+                    details={"reason": why}, fingerprint=f"seo|sitemap-missing|{origin}")
+    finally:
+        try:
+            await client.dispose()
+        except Exception:
+            pass
+
+
+async def _seo_depth(page: Page, ctx: RunContext) -> None:
+    url = page.url
+    key = url_key(url)
+    site = _site(url)
+    try:
+        await _site_files(page, ctx)
+    except Exception as exc:  # the site files are a bonus: a failure here must not hide the page's own findings
+        ctx.log(f"seo: robots.txt and sitemap were not checked ({str(exc).splitlines()[0][:100] if str(exc) else ''})",
+                "warning")
+    data: dict[str, Any] = await page.evaluate(SEO_DEPTH_JS)
+    private = not ctx.project_settings.get("seo_behind_signin") and await _private_page(page, ctx)
+    if private:
+        ctx.log(f"seo: {url} is a sign-in screen or sits behind one: canonical, social cards, language alternates and "
+                "indexing are not judged (search engines never see it)")
+    else:
+        state = _seo_state(ctx)
+        for target in data["nav"]:
+            state["linked"].setdefault(url_key(target), set()).add(key)
+        noindex = "noindex" in data["robots"] or bool(re.search(r"(^|,)\s*none\s*(,|$)", data["robots"]))
+        if noindex:
+            state["noindex"][key] = url
+        await _file_noindex_linked(ctx, key, page)
+        for target in data["nav"]:
+            if url_key(target) in state["noindex"]:
+                await _file_noindex_linked(ctx, url_key(target), page)
+
+        canonicals: list[str] = data["canonicals"]
+        if len(canonicals) > 1:
+            await ctx.add_issue(
+                "seo", SEO_LOW, "Page has more than one canonical link",
+                "Search engines ignore every canonical when they disagree:\n" + "\n".join(f"- {c}" for c in canonicals),
+                page=page, details={"canonicals": canonicals}, fingerprint=f"seo|canonical-many|{key}")
+        elif not canonicals and not noindex:
+            if _local(url):
+                _not_filed_locally(ctx, url, site, "Page has no canonical link")
+            else:
+                await ctx.add_issue(
+                    "seo", SEO_LOW, "Page has no canonical link",
+                    "Without <link rel=\"canonical\"> the same page reached through other addresses (tracking "
+                    "parameters, www or not, a trailing slash) can compete with itself in search results.",
+                    page=page, details={"canonicals": []}, fingerprint=f"seo|canonical-missing|{site}")
+        elif canonicals:
+            host = (urlsplit(canonicals[0]).hostname or "").lower()
+            if host and host != (urlsplit(url).hostname or "").lower():
+                await ctx.add_issue(
+                    "seo", _seo_severity(url, SEO_MEDIUM), "Canonical link points to another host",
+                    f"The canonical address is on {host}, not on this site, so search engines are asked to index "
+                    f"that copy instead of this page: {canonicals[0]}. A copied production or template address is the "
+                    "usual cause.", page=page, details={"canonical": canonicals[0], "canonical_host": host},
+                    fingerprint=f"seo|canonical-host|{key}")
+        if not noindex:
+            absent = [tag for tag in OG_TAGS if not data["og"].get(tag)]
+            if absent and _local(url):
+                _not_filed_locally(ctx, url, site, "Open Graph tags are missing")
+            elif absent:
+                await ctx.add_issue(
+                    "seo", SEO_LOW, "Open Graph tags are missing",
+                    "Links to this page shared in chats and social networks show no proper card without: "
+                    + ", ".join(absent) + ".", page=page, details={"missing": absent},
+                    fingerprint=f"seo|og|{site}")
+        alternates: list[dict[str, str]] = data["alternates"]
+        if alternates:
+            bad = sorted({a["lang"] for a in alternates if not HREFLANG.match(a["lang"])})
+            if bad:
+                await ctx.add_issue(
+                    "seo", SEO_LOW, "hreflang values are not valid language tags",
+                    "Search engines ignore alternates whose language is not a language code (en, en-GB, zh-Hant, "
+                    "x-default): " + ", ".join(f"“{b}”" for b in bad[:6]) + ".", page=page,
+                    details={"invalid": bad}, fingerprint=f"seo|hreflang-invalid|{site}")
+            own = {key} | {url_key(c) for c in canonicals}
+            if not any(a["href"] and url_key(a["href"]) in own for a in alternates):
+                await ctx.add_issue(
+                    "seo", SEO_LOW, "hreflang list does not include the page itself",
+                    "Each language version must list all versions, itself included; without the self reference "
+                    "search engines may ignore the whole set.", page=page,
+                    details={"alternates": alternates[:10]}, fingerprint=f"seo|hreflang-self|{key}")
+    broken: list[str] = []
+    for block in data["json_ld"][:MAX_JSON_LD]:
+        try:
+            json.loads(block)
+        except ValueError as exc:
+            broken.append(str(exc)[:100])
+    if broken:
+        await ctx.add_issue(
+            "seo", SEO_LOW, "Structured data (JSON-LD) is not valid JSON",
+            f"{len(broken)} of {len(data['json_ld'])} JSON-LD block(s) do not parse, so search engines read no "
+            "structured data from them:\n" + "\n".join(f"- {b}" for b in broken[:5]),
+            page=page, details={"errors": broken[:5]}, fingerprint=f"seo|json-ld|{key}")
+    ctx.log(f"seo: {url}: canonical {len(data['canonicals'])}, hreflang {len(data['alternates'])}, "
+            f"JSON-LD {len(data['json_ld'])} block(s) ({len(broken)} invalid), robots meta “{data['robots'].strip(',')}”")
 
 
 # --- security ---------------------------------------------------------------
+# --- security: headers, cookies, CSP, CORS, third-party tags (round 22) ------------------------------------------
+# Severities. A hardening header the browser has a safe default for is info; a value that switches a protection off,
+# or a cookie flag on a session, is low; a policy that lets any page run script, or a server that lets any site read
+# with the visitor's credentials, is medium.
+SEV_HEADER_MISSING = "info"
+SEV_REFERRER_LEAK = "low"
+SEV_COOP_ON_SIGNIN = "low"
+SEV_SAMESITE_SESSION, SEV_SAMESITE_OTHER = "low", "info"  # browsers treat a missing SameSite as Lax
+SEV_NONE_OPEN_SESSION, SEV_NONE_OPEN_OTHER = "medium", "low"  # browsers drop it: login or tracking breaks silently
+SEV_CSP_INLINE = "medium"  # unsafe-inline without a nonce or hash lets injected script run
+SEV_CSP_LOOSE = "low"
+SEV_CSP_GAP = "info"
+SEV_CORS_REFLECT = "medium"  # any site can read the visitor's logged-in answers
+SEV_CORS_WILDCARD = "low"  # browsers refuse "*" with credentials: a wrong setting, not yet a hole
+SEV_SRI = "low"
+SEV_BLANK = "low"  # modern browsers already treat target=_blank as noopener
+_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3}
+SESSION_WORDS = ("sess", "token", "auth", "sid", "jwt")  # the words the cookie-flag rule above also looks for
+# Vendors whose files change without notice and say so: pinning a hash would break the site, so they are not asked.
+NO_SRI_HOSTS = ("googletagmanager.com", "google-analytics.com", "connect.facebook.net", "js.stripe.com",
+                "www.google.com/recaptcha", "www.gstatic.com/recaptcha", "static.cloudflareinsights.com",
+                "js.hs-scripts.com", "js.hsforms.net", "widget.intercom.io", "cdn.segment.com")
+
+SECURITY_EXTRA_JS = r"""
+() => {
+  const here = location.origin;
+  const other = (value) => {
+    try {
+      const u = new URL(value, document.baseURI);
+      return /^https?:$/.test(u.protocol) && u.origin !== here ? u : null;
+    } catch (e) { return null; }
+  };
+  const no_integrity = [];
+  for (const el of document.querySelectorAll('script[src], link[rel~="stylesheet"][href]')) {
+    const u = other(el.getAttribute(el.tagName === 'SCRIPT' ? 'src' : 'href'));
+    if (u && !el.getAttribute('integrity')) no_integrity.push({tag: el.tagName.toLowerCase(), url: u.href.slice(0, 200)});
+  }
+  const blank = [];
+  for (const a of document.querySelectorAll('a[href]')) {
+    if ((a.getAttribute('target') || '').toLowerCase() !== '_blank') continue;
+    const u = other(a.getAttribute('href'));
+    const rel = (a.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+    if (u && !rel.includes('noopener') && !rel.includes('noreferrer'))
+      blank.push({href: u.href.slice(0, 200), text: (a.textContent || '').trim().slice(0, 40)});
+  }
+  const meta = document.querySelector('meta[name="referrer" i]');
+  const signin = Array.from(document.forms).some((f) => f.querySelector('input[type=password]')
+    || /log-?in|sign-?in/i.test((f.getAttribute('action') || '') + ' ' + f.id)) || !!document.querySelector('input[type=password]');
+  return {no_integrity: no_integrity.slice(0, 20), blank: blank.slice(0, 20), referrer_meta: meta ? meta.content : '', signin};
+}
+"""
+
+
+def _worst(severities: list[str]) -> str:
+    return max(severities, key=lambda s: _RANK[s])
+
+
+def csp_problems(csp: str) -> list[tuple[str, str]]:
+    """(severity, text) for each weak part of a Content-Security-Policy. A policy that is missing is another rule."""
+    directives: dict[str, list[str]] = {}
+    for part in csp.split(";"):
+        words = part.split()
+        if words:
+            directives.setdefault(words[0].lower(), words[1:])
+    script = directives.get("script-src")
+    base = directives.get("default-src")
+    effective = script if script is not None else base
+    out: list[tuple[str, str]] = []
+    if effective is None:
+        out.append((SEV_CSP_LOOSE, "no script-src or default-src: scripts may come from anywhere"))
+    else:
+        low = [w.lower() for w in effective]
+        guarded = any(w.startswith(("'nonce-", "'sha256-", "'sha384-", "'sha512-")) or w == "'strict-dynamic'" for w in low)
+        where = "script-src" if script is not None else "default-src"
+        if "'unsafe-inline'" in low and not guarded:
+            out.append((SEV_CSP_INLINE, f"{where} allows 'unsafe-inline' without a nonce or hash: injected inline "
+                        "script runs"))
+        if "'unsafe-eval'" in low:
+            out.append((SEV_CSP_LOOSE, f"{where} allows 'unsafe-eval': strings can be run as code"))
+    for name, words in (("script-src", script), ("default-src", base)):
+        loose = [w for w in words or [] if w == "*" or w.lower() in ("http:", "https:", "data:")]
+        if loose:
+            out.append((SEV_CSP_LOOSE, f"{name} allows {', '.join(loose)}: any host (or any data: address) may serve script"
+                        if name == "script-src" else f"{name} allows {', '.join(loose)}: any host may serve content"))
+    if "object-src" not in directives and base is None:
+        out.append((SEV_CSP_GAP, "no object-src (and no default-src): plugins may load from anywhere"))
+    if "base-uri" not in directives:
+        out.append((SEV_CSP_GAP, "no base-uri: an injected <base> tag can redirect every relative address"))
+    return out
+
+
+def _parse_cookie(line: str) -> tuple[str, dict[str, str]] | None:
+    """(name, lower-case attributes) of a Set-Cookie line, or None when it removes the cookie."""
+    parts = [p.strip() for p in line.split(";")]
+    name, _, value = parts[0].partition("=")
+    attrs = {k.strip().lower(): v.strip() for k, _, v in (p.partition("=") for p in parts[1:])}
+    gone = attrs.get("max-age", "1").startswith(("0", "-")) or "1970" in attrs.get("expires", "")
+    return None if not name.strip() or not value.strip() or gone else (name.strip(), attrs)
+
+
+def cookie_problems(set_cookies: list[str]) -> dict[str, list[tuple[str, bool]]]:
+    """Cookies without SameSite, and SameSite=None without Secure, as (name, looks like a session cookie)."""
+    found: dict[str, list[tuple[str, bool]]] = {"no_samesite": [], "none_insecure": []}
+    for line in set_cookies:
+        parsed = _parse_cookie(line)
+        if parsed is None:
+            continue
+        name, attrs = parsed
+        session = any(word in name.lower() for word in SESSION_WORDS)
+        same = attrs.get("samesite", "").lower()
+        if not same:
+            found["no_samesite"].append((name, session))
+        elif same == "none" and "secure" not in attrs:
+            found["none_insecure"].append((name, session))
+    return found
+
+
+def cors_problems(headers: dict[str, str], sent_origin: str = "") -> dict[str, str]:
+    """kind -> text. 'wildcard': "*" with credentials. 'reflect': the Origin that was sent comes back with credentials."""
+    allowed = headers.get("access-control-allow-origin", "").strip()
+    if headers.get("access-control-allow-credentials", "").strip().lower() != "true" or not allowed:
+        return {}
+    if allowed == "*":
+        return {"wildcard": "Access-Control-Allow-Origin is * and Access-Control-Allow-Credentials is true"}
+    if sent_origin and allowed == sent_origin:
+        return {"reflect": f"the Origin {sent_origin} (a site that does not exist) was answered with "
+                           f"Access-Control-Allow-Origin: {allowed} and Access-Control-Allow-Credentials: true"}
+    return {}
+
+
+def _no_sri_vendor(url: str) -> bool:
+    parts = urlsplit(url)
+    host, path = (parts.hostname or "").lower(), parts.path.lstrip("/")
+    for vendor in NO_SRI_HOSTS:
+        vhost, _, vpath = vendor.partition("/")
+        if (host == vhost or host.endswith("." + vhost)) and path.startswith(vpath):
+            return True
+    return False
+
+
+async def _security_more(page: Page, ctx: RunContext, headers: dict[str, str] | None, local: bool) -> None:
+    """The round 22 rules of the security audit: more headers, SameSite, weak CSP, CORS, SRI and new-tab links."""
+    url = page.url.split("#")[0]
+    parts = urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    try:
+        extra: dict[str, Any] = await page.evaluate(SECURITY_EXTRA_JS)
+    except Exception as exc:
+        ctx.log(f"security: {url} could not be read for scripts, links and sign-in forms: {str(exc)[:100]}")
+        extra = {"no_integrity": [], "blank": [], "referrer_meta": "", "signin": False}
+    found: list[str] = []
+
+    async def file(severity: str, title: str, description: str, key: str, details: dict[str, Any]) -> None:
+        await ctx.add_issue("security", severity, title, description, page=page, details=details,
+                            fingerprint=f"security|{key}|{origin}")
+        found.append(title)
+
+    if headers is not None:
+        recommended: list[tuple[str, str]] = []  # (header, why it is recommended)
+        referrer = (headers.get("referrer-policy") or extra.get("referrer_meta") or "").strip().lower()
+        policy = [p.strip() for p in referrer.split(",") if p.strip()][-1:] or [""]
+        if not referrer:
+            recommended.append(("Referrer-Policy", "without it the browser's default decides how much of this address "
+                                "other sites are told; set strict-origin-when-cross-origin or stricter"))
+        elif policy[0] == "unsafe-url":
+            await file(SEV_REFERRER_LEAK, "Referrer-Policy sends the full address to other sites",
+                       "Referrer-Policy is unsafe-url: the whole address, query string included, goes to every site "
+                       "a visitor follows a link to, and over plain http. Addresses often carry tokens, ids or "
+                       "search terms. Use strict-origin-when-cross-origin or stricter.", "referrer-leak",
+                       {"header": "Referrer-Policy", "value": referrer})
+        if "permissions-policy" not in headers and "feature-policy" not in headers:
+            recommended.append(("Permissions-Policy", "without it camera, microphone, geolocation and payment stay "
+                                "available to embedded frames; list the ones the site uses and turn the rest off"))
+        coop = bool(extra.get("signin")) and "cross-origin-opener-policy" not in headers
+        if coop:
+            recommended.append(("Cross-Origin-Opener-Policy", "this page has a sign-in form, and without it a window "
+                                "it opens (or one that opened it) can keep a reference to it; use same-origin"))
+        if "cross-origin-resource-policy" not in headers:
+            recommended.append(("Cross-Origin-Resource-Policy", "without it other sites may embed this document; "
+                                "same-site or same-origin stops that for pages not meant to be embedded"))
+        names = [name for name, _ in recommended]
+        if recommended and local:
+            # A local address is not deployed: these headers are the production server's job, checked once deployed.
+            ctx.log(f"security: {origin} does not set {', '.join(names)}; recommended headers are checked once the "
+                    "site is deployed")
+            ctx.cover(url, "security-recommended", "deferred",
+                      "recommended headers are checked once the site is deployed (this is a local address)")
+        elif recommended:
+            await file(SEV_COOP_ON_SIGNIN if coop else SEV_HEADER_MISSING, "Recommended security headers are not set",
+                       "The server sends none of these hardening headers; the browser's defaults apply:\n"
+                       + "\n".join(f"- {name}: {why}" for name, why in recommended),
+                       "recommended", {"missing": names})
+        problems = csp_problems(headers.get("content-security-policy", "")) if headers.get("content-security-policy") else []
+        if problems:
+            await file(_worst([s for s, _ in problems]), "Content-Security-Policy has weak values",
+                       "The policy is set, but parts of it let injected script through:\n"
+                       + "\n".join(f"- {text}" for _, text in problems),
+                       "csp-weak", {"problems": [text for _, text in problems], "header": "Content-Security-Policy"})
+        cors = cors_problems(headers)
+    else:
+        cors = {}
+
+    # One more GET of this page's own address with a foreign Origin, once per origin and run: what a stranger is
+    # answered (CORS) and which cookies the server sets on a first visit (the browser hides Set-Cookie from the page).
+    cookies: dict[str, list[tuple[str, bool]]] = {"no_samesite": [], "none_insecure": []}
+    prober = await exposure.Prober.open(page, ctx)
+    if prober is not None:
+        try:
+            ctx.log(f"security: asking {url} once more with the header Origin: {exposure.PROBE_ORIGIN} (GET, no cookies)")
+            answer = await prober.get(url, {"Origin": exposure.PROBE_ORIGIN})
+            if answer is None:
+                ctx.log("security: cookies and CORS were not judged: the extra GET failed")
+            else:
+                cors = {**cors_problems(answer.headers, exposure.PROBE_ORIGIN), **cors}
+                cookies = cookie_problems(answer.set_cookies)
+                ctx.log(f"security: the extra GET answered {answer.status}; {len(answer.set_cookies)} cookie(s) set")
+            await prober.forget_cookies()
+            await exposure.look_for_files(prober, ctx, page)
+        except Exception as exc:
+            ctx.log(f"security: the probes of {origin} stopped: {str(exc)[:120]}", "warning")
+        finally:
+            await prober.close()
+    if cors.get("reflect"):
+        await file(SEV_CORS_REFLECT, "CORS accepts any origin with credentials",
+                   f"{cors['reflect']}. Any website can then make the visitor's browser send their cookies and read "
+                   "the answer. Allow only the origins you know.", "cors-reflect", {"problem": cors["reflect"]})
+    if cors.get("wildcard"):
+        await file(SEV_CORS_WILDCARD, "CORS allows every origin together with credentials",
+                   f"{cors['wildcard']}. Browsers refuse that combination, so it does not work as intended, and "
+                   "a server that is changed to echo the Origin back turns it into an open door.", "cors-wildcard",
+                   {"problem": cors["wildcard"]})
+    for key, title, why, severities in (
+        ("no_samesite", "Cookies do not set SameSite",
+         "Without SameSite the browser applies Lax; setting it says what is meant and keeps older browsers safe.",
+         (SEV_SAMESITE_SESSION, SEV_SAMESITE_OTHER)),
+        ("none_insecure", "Cookies use SameSite=None without Secure",
+         "Browsers drop a SameSite=None cookie that is not Secure, so it is never stored.",
+         (SEV_NONE_OPEN_SESSION, SEV_NONE_OPEN_OTHER)),
+    ):
+        listed = cookies[key]
+        if listed:
+            sessions = [name for name, session in listed if session]
+            await file(severities[0] if sessions else severities[1], title,
+                       f"{why}\n" + "\n".join(f"- {name}{' (looks like a session cookie)' if s else ''}" for name, s in listed),
+                       key.replace("_", "-"), {"cookies": [name for name, _ in listed], "session_cookies": sessions})
+    gaps = [g for g in extra.get("no_integrity", []) if not _no_sri_vendor(g["url"])]
+    if gaps:
+        scripts = [g for g in gaps if g["tag"] == "script"]
+        await file(SEV_SRI if scripts else SEV_HEADER_MISSING, "Scripts or stylesheets from another origin have no integrity hash",
+                   "If that host is compromised, the file changes and runs in this page unchecked. Add an integrity "
+                   "attribute (and crossorigin) with the file's hash:\n" + "\n".join(f"- {g['tag']} {g['url']}" for g in gaps[:8]),
+                   "sri", {"files": gaps[:20]})
+    blank = extra.get("blank", [])
+    if blank:
+        await file(SEV_BLANK, "Links that open a new tab do not set rel=noopener",
+                   "These links open another site in a new tab without rel=noopener or noreferrer. Modern browsers "
+                   "already treat target=_blank as noopener, so this matters only for old browsers: low.\n"
+                   + "\n".join(f"- {b['href']}" for b in blank[:8]), "blank", {"links": blank[:20]})
+    ctx.log(f"security: {url}: {len(found)} finding(s) from the round 22 rules" + (f" ({'; '.join(found)})" if found else ""))
+
+
 async def audit_security(page: Page, ctx: RunContext) -> None:
     url = page.url
     parts = urlsplit(url)
@@ -1004,6 +1571,7 @@ async def audit_security(page: Page, ctx: RunContext) -> None:
             details={"controls": [d["text"] for d in debug], "elements": debug[:6]},
             fingerprint=f"security|debug-controls|{origin}|{first['text'][:40]}",
         )
+    await _security_more(page, ctx, headers, local)
 
 # --- network ---------------------------------------------------------------
 NETWORK_OFF = "capture_network is off"  # the request log the audit reads is not kept
@@ -1233,6 +1801,9 @@ def _not_measurable(ctx: RunContext, url: str, name: str) -> str:
                 "timings would be the first page's (they are measured where the app loads)")
     if name == "network" and _network_log(ctx, url) is None:
         return NETWORK_OFF
+    if name == "html" and ctx.nav_kind.get(url_key(url)) == "click (client-side)":
+        return ("the page was opened by a client-side route change, so the server sent no document of its own for "
+                "it (the markup is checked where the app loads)")
     return ""
 
 
@@ -1253,7 +1824,7 @@ Audit = Callable[[Page, RunContext], Awaitable[None]]
 AUDIT_FUNCS: dict[str, Audit] = {
     "a11y": audit_a11y, "perf": audit_perf, "layout": audit_layout, "images": audit_images,
     "links": audit_links, "seo": audit_seo, "security": audit_security, "i18n": audit_i18n,
-    "visual": audit_visual, "network": audit_network,
+    "visual": audit_visual, "network": audit_network, "html": audit_html,
 }
 # Audits whose result depends on the viewport are repeated per viewport; the rest run once per URL.
 PER_VIEWPORT = {"a11y", "layout", "visual", "images"}

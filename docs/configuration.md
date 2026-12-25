@@ -85,9 +85,10 @@ Each project has its own settings, edited in the panel (project page) or with
 | Setting | Default | Meaning |
 |---|---|---|
 | `setup_steps` | (none) | YAML list of steps run before every scenario, for example a login. See [scenarios.md](scenarios.md#setup-steps-log-in-before-every-scenario). |
-| `audits` | all | Which page audits run automatically: `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`, `network`. |
+| `audits` | all | Which page audits run automatically: `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`, `network`, `html`. |
 | `auto_audit` | `true` | Audit every page a scenario reaches. Turn off to run only what scenarios ask for. |
 | `allow_destructive` | `false` | Also test forms that look destructive (delete, pay, ...). |
+| `mailbox_url` | (none) | Address of the project's test mailbox (a mail catcher such as Mailpit) when it is not on this machine. Steps that read mail contact only this address and this machine. |
 | `check_external_links` | `false` | Also check links to other websites. |
 | `seo_behind_signin` | `false` | Also report search-engine findings (meta description, h1) on sign-in pages and pages seen signed in. A missing title or viewport tag is reported everywhere. |
 | `visual_threshold` | `0.03` | Share of changed pixels above which a page counts as visually different. |

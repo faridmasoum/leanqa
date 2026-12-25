@@ -96,6 +96,9 @@ class PageMonitor:
             "console": self._on_console, "pageerror": self._on_page_error, "response": self._on_response,
             "requestfailed": self._on_request_failed, "request": self._on_request, "crash": self._on_crash,
         }
+        from .realtime import RealtimeWatch  # the page's own WebSockets (realtime.py)
+
+        self._handlers["websocket"] = RealtimeWatch(self).on_websocket
         for event, handler in self._handlers.items():
             page.on(event, handler)  # type: ignore[call-overload]
         NetWatch.of(page)  # counts requests in flight from the start, so fields and forms can wait for theirs

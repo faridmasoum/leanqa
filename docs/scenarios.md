@@ -127,6 +127,10 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
 | `expect_status: 403` | The last page opened (or `request` sent) answered this status, or one of a list. |
 | `expect_response: {url: /api/login, method: POST, status: 422}` | The page made that request and got that answer, e.g. a form refused with 422 (`status` may be a list, `url` may hold `*` and `?name=value` parameters that must be sent, `method` is optional; `expect_request` and `path` are other names for the step and for `url`). When it fails, the message quotes the start of the last answer's body. Declared answers are expected from the scenario's first step, so a form refused on purpose is not reported as a failed request. |
+| `expect_cookie: {name: session, secure: true, http_only: true, same_site: Lax}` | The browser holds a cookie with that name and those attributes. Also `value` (exact), `contains`, `domain` (the cookie's domain, a leading dot does not matter). `absent: true` (with `name`, optionally `domain`) passes only when no such cookie is set. A bare name checks only that it is set. Waits up to `step_timeout_ms` for a cookie the page sets after loading. A failure lists the cookie names that are set and, for a cookie that is there, what differs; the value of a cookie that is HttpOnly or whose name looks like a session, token or key is never quoted. |
+| `expect_storage: {key: theme, value: dark, kind: local}` | A `localStorage` (`kind: local`, default) or `sessionStorage` (`kind: session`) key holds the value. A stored text that is JSON is compared as JSON: `value: {cart: {count: 2}}` needs those keys with those values (more keys may exist), `value: 3` equals the text `3`, `value: true` equals `true`. Also `contains` (substring) and `absent: true`. A failure lists the keys that are there. |
+| `expect_no_console_errors: true` | Fails when the page logged console errors or threw uncaught exceptions since it was opened (or since the previous `expect_no_console_errors`), and quotes them with the script address. `{ignore: ["ResizeObserver loop"]}` leaves out messages that hold one of the texts. Failed-to-load-resource messages count (the address and status are in the text); requests LeanQA's own network guard blocked do not. Errors logged while LeanQA runs its own probes do not count. |
+| `expect_download: {click: TARGET, name: "report-*.csv", min_bytes: 1, max_bytes: 5000000, type: csv}` | Click the control and wait for the browser to download a file. Checks the file name (a glob, case-insensitive), the size in bytes, and the type: an extension (`csv`, `.pdf`) or a content type (`text/csv`, `image/*`; the answer's `Content-Type` when the page made one, else the one the file name suggests). The file is saved in the run's folder and listed with the step. A failure names the file that came (name, size, type) or says no download started. It is a click: in a scenario a model wrote, a control whose label says it changes data is not pressed without approval. |
 
 Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms; per project or
 per run with the `step_timeout_ms` setting). `wait` and `wait_until` have their own limits above and are not
@@ -178,6 +182,29 @@ the request again until it comes:
 below 400), `timeout_ms` (default 60000, at most 300000) and `every_ms` (default 2000). It retries only GET and
 HEAD; any other method needs `resend: true` in it, because each try sends the write again. The step's note says
 how many tries it took.
+
+### A code or link from a test mailbox
+
+A sign-up, a password reset or a two-step sign-in sends a message with a one-time code or a link. A `mailbox` step
+reads it from a local [Mailpit](https://mailpit.axllent.org) (or MailHog) and keeps it for the steps after it:
+
+```yaml
+- fill: {target: {label: Email}, value: qa-user@example.test}
+- click: {role: button, name: Send code}
+- mailbox: {to: qa-user@example.test, subject: "Your code", pick: code, save_as: otp}
+- fill: {target: {label: Code}, value: "${otp}"}
+```
+
+`pick: code` takes the first 4 to 8 digit number in the message (`pattern` is a regular expression instead; its first
+group is the code). `pick: link` takes the first `http(s)` link, in the text or an `href` (`pattern` picks the first
+link it matches, e.g. `/verify`). `to` and `subject` are case-insensitive "contains"; the newest message that matches
+both is used, so give each run its own address or subject, because an older message that matches is read too. The
+step waits up to `timeout_ms` (default 10000, at most 300000) for the message. `url` is the mailbox's address
+(default `http://127.0.0.1:8025`); the API of Mailpit (`/api/v1/messages`) or MailHog (`/api/v2/messages`) is found
+by itself. The step only reads (GET) and only a mailbox on this machine (`127.0.0.1`, `localhost`) or the address
+in the project setting `mailbox_url`: a public mail service is never contacted. The saved value is masked in every
+report. A failure says which messages were there (subject and recipient of the newest few). With no mailbox
+answering, the step fails as an environment problem.
 
 ### Shell commands
 
@@ -459,6 +486,8 @@ and limits: [`src/leanqa/extension/README.md`](../src/leanqa/extension/README.md
 
 No lock-in: `GET /api/projects/{id}/export.py` returns every scenario of a project as a pytest file
 that uses only Playwright. Smart steps have no Playwright equivalent and become comments.
+`expect_cookie`, `expect_storage` and `expect_download` are exported as Playwright code; `expect_no_console_errors`,
+`expect_request`, `expect_response` and `mailbox` have none and become comments.
 
 ```python
 """Exported from LeanQA. Run with: pip install pytest-playwright && pytest"""

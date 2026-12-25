@@ -39,7 +39,7 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
                         "or all (also warnings, info and log messages)", ("errors", "all")),
     # --- project-only settings
     "audits": (list, None, "page checks to run by default: a11y, perf, layout, images, links, seo, security, i18n, "
-               "visual, network (empty list: none; unset: all)", None),
+               "visual, network, html (empty list: none; unset: all)", None),
     "auto_audit": (bool, True, "check every page a scenario opens", None),
     "explore_clicks": (bool, True, "click buttons, tabs, menus and dialogs of every page", None),
     "max_clicks": (int, 200, "most controls clicked per run", None),
@@ -47,6 +47,8 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
                           "user's consent", None),
     "seo_behind_signin": (bool, False, "also report search-engine findings (meta description, h1) on sign-in "
                           "pages and pages seen signed in", None),
+    "mailbox_url": (str, None, "address of the project's test mailbox (a mail catcher) when it is not on this "
+                    "machine; the scenario steps that read mail only contact it and this machine", None),
     "check_external_links": (bool, False, "also check links to other sites", None),
     "check_api": (bool, True, "check the app's own API calls (errors, leaks, answers without sign-in)", None),
     "visual_threshold": (float, 0.03, "share of pixels that may change before a visual difference is reported",
@@ -69,7 +71,7 @@ GLOBAL_OVERRIDES = ("ai_mode", "ai_budget_usd", "agent_max_questions", "headless
                     "nav_timeout_ms", "real_input", "click_links", "lock_input", "field_wait_ms", "capture_network",
                     "capture_html", "capture_console")
 NEEDS_CONSENT = {"allow_destructive"}
-AUDIT_NAMES = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network")
+AUDIT_NAMES = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network", "html")
 
 
 class SettingError(ValueError):

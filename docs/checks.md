@@ -96,6 +96,26 @@ False positives: possible for sites that block automated requests.
 | No meta description (reported once per site) | low |
 | No `<h1>` | low |
 | More than one `<h1>` | info |
+| More than one `<link rel="canonical">` (search engines ignore all of them when they disagree) | low |
+| No canonical link (not on a page marked `noindex`) | low |
+| Canonical link points to another host (a copied production or template address) | medium; info on a local address |
+| Open Graph tags missing: `og:title`, `og:description` or `og:image` (not on a `noindex` page) | low |
+| `hreflang` value that is not a language tag (`en`, `en-GB`, `zh-Hant`, `x-default`) | low |
+| `hreflang` list that does not include the page itself | low |
+| Structured data (JSON-LD) block that does not parse as JSON (reported once per page, with the parser's message) | low |
+| Page linked from the site's navigation that is marked `noindex` (right for a cart or an account area, wrong for a page meant to be found) | info |
+| `robots.txt` is missing | info |
+| `robots.txt` blocks the whole site (`Disallow: /` for every crawler) | medium; info on a local address |
+| A sitemap that `robots.txt` declares cannot be read (not XML, not a `urlset` or `sitemapindex`, or an error answer) | low; info on a local address |
+| `sitemap.xml` is missing (not declared in `robots.txt`) | info |
+
+On a local address, the findings that only matter once the site is public are not filed: a missing canonical link,
+missing Open Graph tags, a missing `robots.txt` and a missing `sitemap.xml`. They are recorded as coverage status
+`deferred`, and `get_coverage` shows them as "left for the deployed site". A file that exists but is wrong (a
+`robots.txt` that blocks the site, a broken sitemap, a canonical on another host) is still reported, at info.
+Pages behind a sign-in screen are not judged for canonical, social cards, language alternates or indexing, since
+search engines never see them, unless the project setting `seo_behind_signin` is on. A page marked `noindex` is not
+judged for canonical or Open Graph either.
 
 ### `security`
 
@@ -107,9 +127,36 @@ False positives: possible for sites that block automated requests.
 | Password field on a page without HTTPS | high | Not reported for local addresses. |
 | Cookies that look like sessions (`sess`, `token`, `auth`, `sid`, `jwt` in the name) without `Secure` or `HttpOnly`, on HTTPS | medium | Possible: a name match is a guess. |
 | Development or debug controls visible to everyone (`[DEV] …`, `QA …`, "debug", "skip login", "without login") | low on local addresses, medium otherwise | Possible when a label merely mentions debugging. LeanQA never clicks these controls: a QA panel can move the account to another state. |
+| Recommended headers not set, listed together: `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Resource-Policy`, and `Cross-Origin-Opener-Policy` on a page with a sign-in form. This is separate from the missing-headers row above | info; low when `Cross-Origin-Opener-Policy` is the missing one on a sign-in page | Not filed on a local address; coverage says "left for the deployed site". |
+| `Referrer-Policy: unsafe-url`: the whole address, query string included, goes to every site a visitor follows a link to | low | Rare. |
+| Weak Content-Security-Policy values: `'unsafe-inline'` without a nonce or hash (medium); no `script-src` or `default-src`, `'unsafe-eval'`, or a host or `data:` allowed for scripts (low); no `object-src` or `base-uri` (info). The worst one decides the severity of the single issue | medium, low or info | Rare. |
+| Cookies without `SameSite` | low for a cookie that looks like a session, info for others | Browsers apply Lax anyway. |
+| `SameSite=None` cookies without `Secure` (browsers drop them) | medium for a session-looking cookie, low for others | No. |
+| CORS answers a foreign origin with that origin and `Access-Control-Allow-Credentials: true` (any site can read logged-in answers) | medium | Rare; the probe uses an origin that does not exist. |
+| CORS `Access-Control-Allow-Origin: *` together with `Access-Control-Allow-Credentials: true` | low | A wrong setting that browsers refuse, not yet a hole. |
+| Scripts or stylesheets from another origin with no `integrity` hash (known vendors whose files change on purpose are skipped) | low when a script lacks it; info when only stylesheets do | Rare for a file the site serves itself; a vendor's file that changes on purpose is skipped. |
+| A link with `target="_blank"` and no `rel="noopener"` or `rel="noreferrer"` | low | Modern browsers already imply noopener; this matters for older ones. |
 
 "Local" means `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, `host.docker.internal` and `*.local`.
 These checks look at what the browser sees; they are not a penetration test.
+
+#### Files that must not be served
+
+After the page checks, LeanQA asks the project's own host for a short list of files, once per run. These are plain
+GETs with no cookies, never sent to another host, and no redirect is followed. A finding needs the body to really be
+that file; a site that answers 200 with its own page for any address (a soft 404) stays clean. The report names the
+variables of a `.env` file and the sections of the others, never their values, and nothing else from the file is
+kept. Unlike the header rule, these are also filed on a local address, with a note to check the production server.
+
+| File | Severity |
+|---|---|
+| `/.env`, `/.env.bak` (variables and passwords) | high |
+| `/index.php.bak` (the source of a PHP file, which the server hands out instead of running) | high |
+| `/.git/config` (a reachable `.git` folder lets anyone download the source and its history) | medium |
+| `/server-status` (requests being served, with client addresses) | medium |
+| `/phpinfo.php` (PHP version, modules, paths and environment) | medium |
+| `/.git/HEAD` (shows that the `.git` folder is served) | low |
+| `/.DS_Store` (a macOS folder index, listing names that were never linked) | low |
 
 ### `i18n`: text quality
 
@@ -118,6 +165,29 @@ These checks look at what the browser sees; they are not a penetration test.
 | Most of the text (over 60% of the letters, with more than 40 letters) is in a right-to-left script but the page direction is not `rtl` | medium | Rare. |
 | Garbled characters from a wrong encoding (mojibake such as `Ã©`, `â€™`, `�`) | medium | Rare. |
 | Unrendered template text: `{{ ... }}`, `${...}`, `%(name)s`, `[object Object]`, a lone `undefined` or `NaN` | medium | Possible on pages that document template syntax. |
+
+### `html`: markup the server sends (once per page)
+
+Reads the page's source as the server sends it: the page's own address is fetched again with the browser's session,
+so the repairs a browser makes silently (closing a tag nobody closed, dropping a second `id`, guessing the encoding)
+show up here, while the live page looks fine. The audit makes no other request. Only pages on the project's own
+address are read; a document served as XML is skipped; the first 2,000,000 characters are parsed. One finding per
+rule and page, with up to 5 examples and their line numbers. Every severity is low or info on purpose: nothing here
+breaks a page for its visitors today.
+
+| Rule | Flagged when | Severity | False positives? |
+|---|---|---|---|
+| Duplicate id values | an `id` is used more than once (inside a `<template>` the ids are inert and not counted) | low | Rare. |
+| No doctype | the document does not start with `<!doctype html>`, so browsers use quirks mode | low | Rare. |
+| No lang | the `html` element has no `lang` attribute (left to the `a11y` audit, which reports it as `html-has-lang`, when that audit ran on the page) | low | No. |
+| No charset | no `<meta charset>`, no http-equiv Content-Type with a charset, and no charset in the Content-Type header | low | No. |
+| Misnested or stray tags | an end tag comes out of order, or closes an element that was never opened | low | Rare. |
+| Unclosed elements | an element that needs an end tag has none (the end tags HTML lets an author leave out, such as `p`, `li`, `td`, `tr` and `option`, are not reported) | low | Rare. |
+| Deprecated elements | `center`, `font`, `marquee`, `blink`, `frame`, `frameset`, `big`, `strike`, `tt` or `acronym` | info | No. |
+
+Inside `<svg>` and `<math>` a self-closing tag really closes the element; in HTML a `/` on a tag is ignored, as in
+browsers. A page whose source cannot be fetched (a server error, an address that is not the project's own, a
+request that is refused as unsafe) is not audited, and the log says why.
 
 ### `perf`: loading performance (once per page)
 
@@ -483,6 +553,31 @@ Project setting `check_api: false` turns it off.
 
 When the app serves an OpenAPI / Swagger description (`/openapi.json`, `/swagger.json`, `/v3/api-docs`,
 ...), documented endpoints that no opened page called are listed in the coverage as not tested.
+
+## Backend: API schema, GraphQL, endpoint failures, WebSocket
+
+These read the same calls the pages make (see "The app's API" above) and, for the schema rules, the app's OpenAPI
+description. Nothing is sent beyond what the `api` rules already allow. The findings are filed under the `network`
+kind, except introspection, which is `security`.
+
+| Finding | Kind | Severity | Notes |
+|---|---|---|---|
+| An observed JSON answer does not match the schema its OpenAPI description gives for that operation: `API answer does not match its OpenAPI schema: METHOD /path` | network | low | Checked with `jsonschema` against a sample of the answers kept during the run. Only the description the app serves (`/openapi.json`, `/swagger.json`, `/v3/api-docs`, ...) is used. |
+| GraphQL reports an error inside an HTTP 200 answer (an `errors` list) | network | low | The same as any other error sent with status 200: a client that checks only the status misses it. |
+| GraphQL introspection is open: the schema can be read by anyone | security | low on a public host; info on a local or private host | One GET with `?query=` per GraphQL endpoint. A POST is sent only when side effects were approved, the same rule as every other non-GET request. |
+| An endpoint answers a server error in many of its calls, and succeeds in the others: `API endpoint fails in many calls: METHOD /path` | network | medium at 50% or more of calls with 5xx; low at 30% or more | From 5 calls. An endpoint that never succeeds is already reported as its own 5xx and is not filed twice. Looks like a dependency that times out, a race, or one bad instance behind a load balancer. |
+| A WebSocket cannot connect (`WebSocket cannot connect: URL`) | network | medium | Refused handshake, wrong address or a connection error, on the app's own host. |
+| A WebSocket closes abnormally (`WebSocket closes abnormally: URL`) | network | medium for code 1011 (the server failed); low for the other abnormal codes | Codes 1002, 1003, 1006 (connection lost without a close frame), 1007, 1008, 1009, 1010, 1012 to 1015. Normal closes (1000, 1001, 1005) and the app's own codes (4000 to 4999) are not judged. |
+| A WebSocket sends an error frame (`WebSocket sends an error message: URL`) | network | low | JSON with `type: "error"`, or a non-empty `error` or `errors` field. An error message can also be how the app tells a user about bad input, hence low. |
+
+Only WebSockets on the app's own host are judged. The browser does not show the close code to Playwright, so a small
+script installed before the page's own scripts records it; a socket opened before that, or by a worker, is not
+judged and the log says so.
+
+The run summary has an endpoint table under `api.endpoint_table`: per method and path template, the number of calls,
+5xx and 4xx answers, and median and 95th-percentile times in milliseconds, slowest first. The scenario steps
+`expect_cookie`, `expect_storage`, `expect_no_console_errors`, `expect_download` and `mailbox` are documented in
+[scenarios.md](scenarios.md).
 
 ## Coverage
 

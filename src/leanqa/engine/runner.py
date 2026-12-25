@@ -41,7 +41,7 @@ from .network import NetworkGuard
 
 NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
 NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision",
-              "offline", "unused_code", "memory", "inspect"}
+              "offline", "unused_code", "memory", "inspect", "expect_storage", "expect_no_console_errors"}
 
 
 class StepFailed(Exception):
@@ -710,7 +710,13 @@ def _coverage_summary(ctx: RunContext) -> dict[str, Any]:
                                                "done": [], "skipped": {}})
         page["done"] = sorted({*page["done"], *(c for c, r in checks.items() if r["status"] == "done")})
         # Only a check the run asked for can be missing: one it was not asked for did not "fail to run".
-        page["skipped"].update({c: r["reason"] for c, r in checks.items() if r["status"] != "done" and ctx.wants(c)})
+        # "deferred": a rule left for the deployed site (a local address is not indexed). It is listed apart and is
+        # not a gap: the audit it belongs to did run on the page.
+        page["skipped"].update({c: r["reason"] for c, r in checks.items()
+                                if r["status"] not in ("done", "deferred") and ctx.wants(c)})
+        deferred = {c: r["reason"] for c, r in checks.items() if r["status"] == "deferred"}
+        if deferred:
+            page.setdefault("deferred", {}).update(deferred)
     requested = not scoping.scenarios_only((ctx.scope or {}).get("checks"))
     for key, entry in ctx.sitemap.items():  # opened, but no check recorded anything on it
         url = entry.get("url") or key
@@ -950,7 +956,9 @@ AFTER_SUBMIT = {"expect_text", "expect_visible"}
 RESPONSE_CHECKS = ("expect_request", "expect_response")  # one step, two names
 # Steps that check the page: they pass only on what they name, never on a similar element.
 ASSERTIONS = {"wait_for", "reload_keeps", "expect_no_failures", "expect_text", "expect_no_text", "expect_url", "expect_title", "expect_visible",
-              "expect_hidden", "expect_value", "expect_count", "expect_status", "expect_request", "expect_response"}  # checks that can show a refused form was the expected answer
+              "expect_hidden", "expect_value", "expect_count", "expect_status", "expect_request", "expect_response",
+              "expect_cookie", "expect_storage", "expect_no_console_errors", "expect_download",
+              "mailbox"}  # checks that can show a refused form was the expected answer
 APP_MOUNT_S = 10.0  # how long a blank start page may take to fill in (a client-side app mounting late)
 BLANK_JS = ("() => !document.body || ((document.body.innerText || '').trim().length === 0 "
             "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0 "
@@ -1355,6 +1363,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.response_bodies.clear()
     ctx.scenario_began = ctx.step_began = time.time()
     monitor = PageMonitor(page, ctx)
+    console_watch(page, monitor)  # expect_no_console_errors reads what the page logged since it opened
     if session.carried:
         # The start page is still open from the pre-flight. A scenario that checks the open page first loads it
         # again now, with the monitor listening, so errors raised while it loads are not missed.
@@ -1568,6 +1577,9 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             pass
         ctx.expected_requests = []
         ctx.current_step = ""
+        watch = getattr(monitor, "console_watch", None)
+        if watch is not None:
+            watch.detach()
         monitor.detach()
         ended_on = "" if page.is_closed() else page.url
         await _refresh_session(ctx, session, page)
@@ -2222,12 +2234,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             if ctx.scenario_source == "ai" and not sidefx.approved(ctx):
                 # A model's guess at a step is not the caller's intent: a button whose label says it changes data
                 # is not pressed without approval. A scenario the caller wrote is never held back.
-                shown = await _label_text(locator)
-                if sidefx.writes_label(shown):
-                    ctx.log(f"click «{shown[:60]}» skipped: its label says it changes data, and "
-                            f"{sidefx.NOT_APPROVED} (scenario written by a model)")
-                    raise StepSkipped("not clicked: its label says it changes data and side effects were not "
-                                      "approved (approve_side_effects=true)")
+                _hold_back_write_click(ctx, await _label_text(locator))
             watch = await _watch_click(page, locator, monitor)
             flicker = await _flicker_start(page, ctx)
             nav = _NavWatch(page)
@@ -2424,6 +2431,16 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 raise StepFailed(f"expected a {what}{found}")
             match = next(r for r in seen() if request_matches(spec, r["method"], r["url"], r["status"]))
             note = f"{match['method']} {match['path']} answered {match['status']}, as expected"
+        case "expect_cookie":
+            note = await _expect_cookie(page, ctx, value, timeout)
+        case "expect_storage":
+            note = await _expect_storage(page, ctx, value, timeout)
+        case "expect_no_console_errors":
+            note = await _expect_no_console_errors(page, ctx, monitor, value)
+        case "expect_download":
+            note = await _expect_download(page, ctx, value, timeout, record)
+        case "mailbox":
+            note = await _mailbox_step(ctx, value)
         case "expect_no_failures":
             from .checks.monitor import request_matches
 
@@ -2815,6 +2832,536 @@ async def _reload_keeps(page: Page, ctx: RunContext, value: dict[str, Any], time
     if changed:
         raise StepFailed("changed after a reload: " + "; ".join(changed))
     return f"{len(targets)} region(s) kept their state after a reload"
+
+
+# --- cookies, storage, console errors, downloads and a test mailbox (round 22) ---------------------------------------
+# A value that may be a session or a secret is never quoted in a failure: it is shown by its length only.
+SENSITIVE_NAME = re.compile(r"sess|token|auth|jwt|\bsid\b|secret|pass|key|csrf|xsrf|otp|login|cred", re.I)
+SHOWN_VALUE_CHARS = 60  # a stored value is quoted up to this many characters
+NAMES_SHOWN = 15  # cookie names / storage keys listed in a failure
+CONSOLE_ERRORS_SHOWN = 5  # console errors quoted in a failure, then "and N more"
+MAILBOX_DEFAULT_URL = "http://127.0.0.1:8025"
+MAILBOX_DEFAULT_MS = 10_000  # a message sent a moment ago may take a few seconds to reach the test mailbox
+MAILBOX_POLL_S = 0.5
+MAILBOX_LIST_LIMIT = 50  # newest messages read from the mailbox
+CODE_PATTERN = r"\b\d{4,8}\b"  # a one-time code: 4 to 8 digits
+LINK_PATTERN = re.compile(r"https?://[^\s<>\"'()\[\]]+")
+HREF_PATTERN = re.compile(r"""href\s*=\s*["']([^"']+)["']""", re.I)
+
+
+def _shown_value(name: str, value: str, hidden: bool = False) -> str:
+    """A value for a failure message: quoted, unless its name or flags say it may be a secret."""
+    if hidden or SENSITIVE_NAME.search(name):
+        return f"({len(value)} characters, not shown)"
+    return f"“{value[:SHOWN_VALUE_CHARS]}{'…' if len(value) > SHOWN_VALUE_CHARS else ''}”"
+
+
+def _names_listed(names: list[str], what: str) -> str:
+    unique = list(dict.fromkeys(names))
+    if not unique:
+        return f"no {what}"
+    more = f" and {len(unique) - NAMES_SHOWN} more" if len(unique) > NAMES_SHOWN else ""
+    return f"{len(unique)} {what}{'' if len(unique) == 1 else 's'}: {', '.join(unique[:NAMES_SHOWN])}{more}"
+
+
+def _domain_matches(wanted: str, actual: str) -> bool:
+    """A cookie domain is the wanted one (a leading dot does not matter), or covers it (.example.com for app.example.com)."""
+    want, have = wanted.lower().lstrip("."), actual.lower().lstrip(".")
+    return want == have or want.endswith("." + have)
+
+
+def _cookie_traits(cookie: dict[str, Any]) -> str:
+    traits = [cookie.get("domain", ""), "secure" if cookie.get("secure") else "not secure",
+              "HttpOnly" if cookie.get("httpOnly") else "not HttpOnly", f"SameSite={cookie.get('sameSite', 'None')}"]
+    return ", ".join(t for t in traits if t)
+
+
+def _cookie_problems(spec: dict[str, Any], cookie: dict[str, Any]) -> list[str]:
+    """What differs between the cookie and what the step expects (empty: it matches)."""
+    problems: list[str] = []
+    name, value = spec["name"], str(cookie.get("value", ""))
+    hidden = bool(cookie.get("httpOnly"))
+    if "value" in spec and value != spec["value"]:
+        problems.append(f"its value is {_shown_value(name, value, hidden)}, expected "
+                        f"{_shown_value(name, spec['value'], hidden)}")
+    if "contains" in spec and spec["contains"] not in value:
+        problems.append(f"its value {_shown_value(name, value, hidden)} does not contain "
+                        f"{_shown_value(name, spec['contains'], hidden)}")
+    for key, field, label in (("secure", "secure", "Secure"), ("http_only", "httpOnly", "HttpOnly")):
+        if key in spec and bool(cookie.get(field)) != spec[key]:
+            problems.append(f"it {'is' if cookie.get(field) else 'is not'} {label}, expected "
+                            f"{'' if spec[key] else 'not '}{label}")
+    if "same_site" in spec and str(cookie.get("sameSite", "None")).lower() != spec["same_site"].lower():
+        problems.append(f"SameSite is {cookie.get('sameSite', 'None')}, expected {spec['same_site']}")
+    return problems
+
+
+async def _expect_cookie(page: Page, ctx: RunContext, spec: dict[str, Any], timeout: int) -> str:
+    """The browser holds a cookie with these attributes (or, with absent: true, none of that name)."""
+    name, domain = spec["name"], spec.get("domain", "")
+    seen: dict[str, Any] = {"all": [], "named": [], "problems": {}}
+
+    async def holds() -> bool:
+        cookies = await page.context.cookies()
+        named = [c for c in cookies if c.get("name") == name]
+        scoped = [c for c in named if not domain or _domain_matches(domain, c.get("domain", ""))]
+        seen.update(all=[c.get("name", "") for c in cookies], named=named, scoped=scoped)
+        if spec.get("absent"):
+            return not scoped
+        results = [(_cookie_problems(spec, c), c) for c in scoped]
+        seen["problems"] = {id(c): p for p, c in results}
+        return any(not p for p, _ in results)
+
+    where = f" for {domain}" if domain else ""
+    if await _wait_until(holds, timeout):
+        ctx.log(f"expect_cookie {name}{where}: " + ("not set, as expected" if spec.get("absent") else "set as expected"))
+        if spec.get("absent"):
+            return f"cookie “{name}” is not set{where}, as expected"
+        cookie = next(c for c in seen["scoped"] if not _cookie_problems(spec, c))
+        return f"cookie “{name}” is set ({_cookie_traits(cookie)}), as expected"
+    scoped = seen.get("scoped", [])
+    if spec.get("absent"):
+        message = (f"expected no cookie named “{name}”{where} but it is set: "
+                   + "; ".join(_cookie_traits(c) for c in scoped))
+    elif not scoped:
+        elsewhere = [c for c in seen.get("named", []) if c not in scoped]
+        message = (f"expected a cookie named “{name}”{where} but none is set"
+                   + (f" (one named so is set for {', '.join(c.get('domain', '') for c in elsewhere)})"
+                      if elsewhere else "")
+                   + f"; the browser holds {_names_listed(seen.get('all', []), 'cookie')}")
+    else:
+        found = "; ".join(f"{_cookie_traits(c)}: " + "; ".join(seen["problems"].get(id(c), []) or ["it matches"])
+                          for c in scoped)
+        message = f"cookie “{name}”{where} is set but not as expected: {found}"
+    ctx.log(f"expect_cookie {name}{where}: {message[:200]}")
+    raise StepFailed(message)
+
+
+STORAGE_JS = """([kind, key]) => {
+  try {
+    const store = kind === 'session' ? window.sessionStorage : window.localStorage;
+    const keys = [];
+    for (let i = 0; i < store.length && i < 200; i++) keys.push(store.key(i));
+    const value = store.getItem(key);
+    return {ok: true, has: value !== null, value: value, keys: keys};
+  } catch (e) { return {ok: false, error: String(e)}; }
+}"""
+
+
+def _storage_mismatch(spec: dict[str, Any], raw: str) -> str:
+    """Why the stored text is not what the step expects ("" when it is). An expected object, list, number or
+    true/false is compared with the stored text read as JSON, when it parses (objects by the keys given)."""
+    key = spec["key"]
+    if "value" in spec:
+        expected = spec["value"]
+        try:
+            parsed: Any = json.loads(raw)
+            readable = True
+        except ValueError:
+            parsed, readable = None, False
+        if isinstance(expected, dict | list):
+            if not readable:
+                return f"it holds {_shown_value(key, raw)}, which is not JSON, expected {_show_json(expected)}"
+            problem = steps.json_mismatch(expected, parsed)
+            return f"the stored JSON differs: {problem}" if problem else ""
+        wanted = json.dumps(expected) if isinstance(expected, bool) else str(expected)
+        if raw == wanted or (readable and not steps.json_mismatch(expected, parsed)):
+            pass
+        elif isinstance(expected, str) and readable and _json_or_none(expected) == parsed and parsed is not None:
+            pass  # the same JSON written with other spacing
+        else:
+            return f"it holds {_shown_value(key, raw)}, expected {_shown_value(key, wanted)}"
+    if "contains" in spec and spec["contains"] not in raw:
+        return f"it holds {_shown_value(key, raw)}, which does not contain {_shown_value(key, spec['contains'])}"
+    return ""
+
+
+def _json_or_none(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _show_json(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    return text if len(text) <= 80 else text[:79] + "…"
+
+
+async def _expect_storage(page: Page, ctx: RunContext, spec: dict[str, Any], timeout: int) -> str:
+    """A localStorage / sessionStorage key holds the value (or, with absent: true, is not there)."""
+    key, kind = spec["key"], spec.get("kind", "local")
+    store = "sessionStorage" if kind == "session" else "localStorage"
+    seen: dict[str, Any] = {}
+
+    async def holds() -> bool:
+        try:
+            state = await page.evaluate(STORAGE_JS, [kind, key])
+        except Exception as exc:
+            seen.clear()
+            seen["error"] = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            raise
+        seen.clear()
+        seen.update(state)
+        if not state.get("ok"):
+            return False
+        if spec.get("absent"):
+            return not state["has"]
+        if not state["has"]:
+            return False
+        seen["problem"] = _storage_mismatch(spec, str(state["value"]))
+        return not seen["problem"]
+
+    if await _wait_until(holds, timeout):
+        ctx.log(f"expect_storage {store}.{key}: " + ("not there, as expected" if spec.get("absent") else "as expected"))
+        return f"{store} “{key}” " + ("is not there" if spec.get("absent") else "holds what was expected") + ", as expected"
+    if not seen.get("ok"):
+        message = f"cannot read {store} on {page.url}: {str(seen.get('error', 'the page denied it'))[:160]}"
+    elif spec.get("absent"):
+        message = (f"expected no key “{key}” in {store} but it holds "
+                   f"{_shown_value(key, str(seen.get('value', '')))}")
+    elif not seen.get("has"):
+        message = (f"expected {store} to hold the key “{key}” but it is not there; {store} holds "
+                   f"{_names_listed(seen.get('keys', []), 'key')}")
+    else:
+        message = f"{store} “{key}”: {seen['problem']}"
+    ctx.log(f"expect_storage {store}.{key}: {message[:200]}")
+    raise StepFailed(message)
+
+
+class ConsoleWatch:
+    """The console errors and uncaught exceptions of one page since its last document load or the last time a
+    step read them. The monitor turns the same messages into issues; this keeps them for expect_no_console_errors
+    to name. Messages logged while the monitor is muted (LeanQA's own probes) and requests the network guard
+    blocked are left out."""
+
+    def __init__(self, page: Page, monitor: PageMonitor):
+        self.page, self.monitor = page, monitor
+        self.entries: list[dict[str, str]] = []
+        self.opened = time.time()
+        page.on("console", self._console)
+        page.on("pageerror", self._page_error)
+        page.on("request", self._request)
+
+    def detach(self) -> None:
+        for event, handler in (("console", self._console), ("pageerror", self._page_error),
+                               ("request", self._request)):
+            try:
+                self.page.remove_listener(event, handler)
+            except Exception:
+                pass
+
+    def _console(self, message: Any) -> None:
+        if self.monitor.muted or message.type != "error":
+            return
+        text = (message.text or "").strip()
+        if not text or "ERR_BLOCKED_BY_CLIENT" in text:  # LeanQA's network guard, not the app
+            return
+        where = message.location or {}
+        line = where.get("lineNumber")
+        source = f"{where['url']}:{line + 1 if isinstance(line, int) else ''}" if where.get("url") else ""
+        self.entries.append({"kind": "console error", "text": text, "where": source})
+
+    def _page_error(self, error: Any) -> None:
+        if self.monitor.muted:
+            return
+        text = (str(error) or "").strip()
+        if text:
+            self.entries.append({"kind": "uncaught exception", "text": text.splitlines()[0], "where": ""})
+
+    def _request(self, request: Any) -> None:
+        try:
+            if request.is_navigation_request() and request.frame == self.page.main_frame:
+                self.entries.clear()  # a new document: what the old one logged is not this page's
+                self.opened = time.time()
+        except Exception:
+            pass
+
+    def take(self) -> list[dict[str, str]]:
+        taken, self.entries = self.entries, []
+        return taken
+
+
+def console_watch(page: Page, monitor: PageMonitor) -> tuple[ConsoleWatch, bool]:
+    """The scenario's console watch, made when the monitor was; (watch, True) when it had to be made just now."""
+    watch = getattr(monitor, "console_watch", None)
+    if watch is not None:
+        return watch, False
+    watch = ConsoleWatch(page, monitor)
+    monitor.console_watch = watch  # type: ignore[attr-defined]
+    return watch, True
+
+
+async def _expect_no_console_errors(page: Page, ctx: RunContext, monitor: PageMonitor, spec: dict[str, Any]) -> str:
+    """Fails when the page logged console errors or uncaught exceptions since it was opened (or since the last
+    step of this kind), except messages holding one of the ``ignore`` texts."""
+    watch, fresh = console_watch(page, monitor)
+    await monitor.settle()
+    await page.wait_for_timeout(300)  # a handler that logs right after the step before it
+    entries = watch.take()
+    ignore = [i.lower() for i in spec.get("ignore") or []]
+    kept = [e for e in entries if not any(i in e["text"].lower() for i in ignore)]
+    left_out = len(entries) - len(kept)
+    since = "this step (nothing was listening before it)" if fresh else "the page opened or the last such step"
+    ctx.log(f"expect_no_console_errors: {len(entries)} message(s) since {since}, {left_out} ignored, {len(kept)} counted")
+    if kept:
+        shown = [f"{e['kind']}: {e['text'][:200]}" + (f" ({e['where']})" if e["where"] else "")
+                 for e in kept[:CONSOLE_ERRORS_SHOWN]]
+        more = f" and {len(kept) - CONSOLE_ERRORS_SHOWN} more" if len(kept) > CONSOLE_ERRORS_SHOWN else ""
+        raise StepFailed(f"expected no console errors since {since}, but the page logged {len(kept)}: "
+                         + "; ".join(shown) + more
+                         + (". To accept one, add ignore: [\"part of its text\"]" if not ignore else ""))
+    return "no console errors" + (f" ({left_out} ignored)" if left_out else "") \
+        + ("; listening started at this step" if fresh else "")
+
+
+def _hold_back_write_click(ctx: RunContext, shown: str) -> None:
+    """A click on a model's guess at a step is not the caller's intent: a control whose label says it changes data
+    is not clicked without approval (the caller checks the scenario's source and the approval). Raises StepSkipped."""
+    if sidefx.writes_label(shown):
+        ctx.log(f"click «{shown[:60]}» skipped: its label says it changes data, and "
+                f"{sidefx.NOT_APPROVED} (scenario written by a model)")
+        raise StepSkipped("not clicked: its label says it changes data and side effects were not "
+                          "approved (approve_side_effects=true)")
+
+
+async def _expect_download(page: Page, ctx: RunContext, spec: dict[str, Any], timeout: int,
+                           record: dict[str, Any] | None) -> str:
+    """Click the control, wait for the browser to download a file, check its name, size and type, and keep the file
+    in the run's folder."""
+    import fnmatch
+    import mimetypes
+
+    from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+    target = Target.parse(spec["click"])
+    found = await resolve(page, target, ctx, want_visible=True, heal=False, acting=True)
+    locator = found.locator
+    if ctx.scenario_source == "ai" and not sidefx.approved(ctx):
+        _hold_back_write_click(ctx, await _label_text(locator))
+    types: dict[str, str] = {}  # address -> content type, of the answers seen while waiting
+
+    def on_response(response: Any) -> None:
+        try:
+            types.setdefault(response.url, str(response.headers.get("content-type", "")))
+        except Exception:
+            pass
+
+    page.on("response", on_response)
+    clicked = False
+    try:
+        async with page.expect_download(timeout=timeout) as waiting:
+            await _blocked_says_by_what(page, locator, lambda: _unblocked(
+                page, ctx, lambda: human.click(page, locator, ctx, timeout=timeout,  # type: ignore[arg-type]
+                                               no_wait_after=True)))
+            clicked = True
+        download = await waiting.value
+    except PlaywrightTimeout:
+        if not clicked:
+            raise
+        ctx.log(f"expect_download: no download within {timeout / 1000:g}s of clicking {target.describe()}")
+        raise StepFailed(f"clicked {target.describe()} but the browser started no download within "
+                         f"{timeout / 1000:g}s (the page is at {page.url})") from None
+    finally:
+        page.remove_listener("response", on_response)
+    problem = await download.failure()
+    if problem:
+        raise StepFailed(f"the download of “{download.suggested_filename}” failed: {problem}")
+    name = download.suggested_filename or "download"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:80].strip("._") or "download"
+    saved = ctx.run_dir / f"download-{new_id()}-{safe}"
+    await download.save_as(str(saved))
+    size = saved.stat().st_size
+    header = types.get(download.url, "").split(";")[0].strip().lower()
+    kind = header or (mimetypes.guess_type(name)[0] or "")
+    kind_from = "the answer's Content-Type" if header else "its file name" if kind else "unknown"
+    ctx.log(f"expect_download: “{name}”, {size} bytes, {kind or 'unknown type'} (from {kind_from}), saved as "
+            f"{saved.name}")
+    wrong: list[str] = []
+    if spec.get("name") and not fnmatch.fnmatchcase(name.lower(), spec["name"].lower()):
+        wrong.append(f"the name does not match “{spec['name']}”")
+    if "min_bytes" in spec and size < spec["min_bytes"]:
+        wrong.append(f"it has {size} bytes, expected at least {spec['min_bytes']}")
+    if "max_bytes" in spec and size > spec["max_bytes"]:
+        wrong.append(f"it has {size} bytes, expected at most {spec['max_bytes']}")
+    if spec.get("type"):
+        wanted = spec["type"]
+        if "/" in wanted:
+            if not kind or not fnmatch.fnmatchcase(kind, wanted):
+                wrong.append(f"its content type is {kind or 'unknown'}, expected {wanted}")
+        elif name.lower().rsplit(".", 1)[-1] != wanted.lstrip(".") or "." not in name:
+            wrong.append(f"its extension is {('.' + name.rsplit('.', 1)[-1]) if '.' in name else 'none'}, "
+                         f"expected .{wanted.lstrip('.')}")
+    rel = f"{ctx.run_id}/{saved.name}"
+    if record is not None:
+        record["download"] = rel  # listed with its step, like a screenshot
+    ctx.event({"type": "artifact", "kind": "download", "path": rel, "name": name})
+    described = f"“{name}” ({size} bytes{', ' + kind if kind else ''})"
+    if wrong:
+        raise StepFailed(f"clicking {target.describe()} downloaded {described}, not as expected: "
+                         + "; ".join(wrong))
+    return f"downloaded {described}, saved as {rel}"
+
+
+def _is_local_host(host: str) -> bool:
+    import ipaddress
+
+    host = host.strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _mailbox_base(ctx: RunContext, wanted: str) -> str:
+    """The test mailbox's address, only when it is on this machine or the one the project setting mailbox_url
+    names: a public mail service is never contacted."""
+    configured = str(ctx.project_settings.get("mailbox_url") or "").strip().rstrip("/")
+    base = (wanted or configured or MAILBOX_DEFAULT_URL).rstrip("/")
+    parts = urlsplit(base)
+    own = urlsplit(configured)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise StepFailed(f"the mailbox address {base!r} is not an http address like {MAILBOX_DEFAULT_URL}")
+    if not _is_local_host(parts.hostname) and not (configured and (own.scheme, own.netloc.lower())
+                                                    == (parts.scheme, parts.netloc.lower())):
+        ctx.log(f"mailbox: {parts.netloc} is not on this machine and is not the project's mailbox_url: not contacted")
+        raise StepFailed(f"the mailbox at {parts.netloc} was not contacted: mailbox reads only a test mailbox on "
+                         "this machine (127.0.0.1, localhost) or the address in the project setting mailbox_url")
+    return base
+
+
+def _decoded_header(text: str) -> str:
+    from email.header import decode_header, make_header
+
+    try:
+        return str(make_header(decode_header(text)))
+    except Exception:
+        return text
+
+
+def _decoded_body(raw: str, headers: dict[str, Any]) -> str:
+    """A message body with its quoted-printable encoding undone (MailHog hands the body over as sent)."""
+    import quopri
+
+    encoding = " ".join(headers.get("Content-Transfer-Encoding") or []).lower()
+    if "quoted-printable" in encoding:
+        try:
+            return quopri.decodestring(raw.encode()).decode("utf-8", "replace")
+        except Exception:
+            pass
+    return raw
+
+
+def _tags_dropped(markup: str) -> str:
+    import html
+
+    return html.unescape(re.sub(r"<[^>]+>", " ", markup))
+
+
+async def _mail_messages(client: Any, base: str) -> list[dict[str, Any]]:
+    """The newest messages, newest first, as {id, subject, to, text, html, snippet}. Mailpit answers
+    /api/v1/messages (each body is a second request); MailHog answers /api/v2/messages (bodies included)."""
+    listed = await client.get(f"{base}/api/v1/messages", params={"limit": MAILBOX_LIST_LIMIT})
+    if listed.status_code == 200:
+        out = []
+        for item in (listed.json().get("messages") or [])[:MAILBOX_LIST_LIMIT]:
+            out.append({"id": item.get("ID", ""), "subject": str(item.get("Subject", "")),
+                        "to": [f"{t.get('Name', '')} <{t.get('Address', '')}>" for t in item.get("To") or []],
+                        "text": None, "html": "", "snippet": str(item.get("Snippet", "")), "flavor": "mailpit"})
+        return out
+    if listed.status_code != 404:
+        raise StepFailed(f"the mailbox at {base} answered HTTP {listed.status_code} to /api/v1/messages")
+    listed = await client.get(f"{base}/api/v2/messages", params={"limit": MAILBOX_LIST_LIMIT})
+    if listed.status_code != 200:
+        raise StepFailed(f"the mailbox at {base} is neither Mailpit (/api/v1/messages) nor MailHog "
+                         f"(/api/v2/messages answered HTTP {listed.status_code})")
+    out = []
+    for item in (listed.json().get("items") or [])[:MAILBOX_LIST_LIMIT]:
+        content = item.get("Content") or {}
+        headers = content.get("Headers") or {}
+        to = [f"{t.get('Mailbox', '')}@{t.get('Domain', '')}" for t in item.get("To") or []]
+        raw = _decoded_body(str(content.get("Body", "")), headers)
+        body = _tags_dropped(raw) if "<" in raw and ">" in raw else raw
+        out.append({"id": item.get("ID", ""), "subject": _decoded_header(" ".join(headers.get("Subject") or [])),
+                    "to": to, "text": body, "html": raw, "snippet": " ".join(body.split())[:160],
+                    "flavor": "mailhog"})
+    return out
+
+
+def _mail_matches(message: dict[str, Any], spec: dict[str, Any]) -> bool:
+    if spec.get("to") and not any(spec["to"].lower() in t.lower() for t in message["to"]):
+        return False
+    return not spec.get("subject") or spec["subject"].lower() in message["subject"].lower()
+
+
+def _mail_pick(message: dict[str, Any], spec: dict[str, Any]) -> str:
+    """The one-time code or the first link in a message, "" when it has none."""
+    import html as htmllib
+
+    text, markup = message["text"] or "", message["html"] or ""
+    if spec["pick"] == "code":
+        regex = re.compile(spec.get("pattern") or CODE_PATTERN)
+        found = regex.search(text) or regex.search(_tags_dropped(markup))
+        if not found:
+            return ""
+        return found.group(1) if regex.groups else found.group(0)
+    links = [m.rstrip(".,;:!") for m in LINK_PATTERN.findall(text)]
+    links += [htmllib.unescape(m) for m in HREF_PATTERN.findall(markup) if m.startswith(("http://", "https://"))]
+    wanted = re.compile(spec["pattern"]) if spec.get("pattern") else None
+    return next((link for link in dict.fromkeys(links) if wanted is None or wanted.search(link)), "")
+
+
+async def _mailbox_step(ctx: RunContext, spec: dict[str, Any]) -> str:
+    """Read the newest message of a local test mailbox (Mailpit or MailHog) that matches ``to`` and ``subject``,
+    pick its one-time code or first link, and keep it as the scenario variable ``save_as``. Only reads (GET)."""
+    import httpx
+
+    base = _mailbox_base(ctx, str(spec.get("url") or ""))
+    limit = int(spec.get("timeout_ms") or MAILBOX_DEFAULT_MS)
+    began = time.monotonic()
+    wanted = " ".join(filter(None, [f"to {spec['to']}" if spec.get("to") else "",
+                                    f"with “{spec['subject']}” in the subject" if spec.get("subject") else ""]))
+    last = "the mailbox answered nothing yet"
+    async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
+        while True:
+            try:
+                messages = await _mail_messages(client, base)
+                match = next((m for m in messages if _mail_matches(m, spec)), None)
+                if match is not None and match["text"] is None:  # Mailpit: the body is a request of its own
+                    full = await client.get(f"{base}/api/v1/message/{match['id']}")
+                    detail = full.json() if full.status_code == 200 else {}
+                    match["text"], match["html"] = str(detail.get("Text", "")), str(detail.get("HTML", ""))
+                    match["snippet"] = (match["text"] or match["snippet"])[:160]
+            except httpx.HTTPError as exc:
+                ctx.log(f"mailbox: {base} did not answer ({type(exc).__name__})", "warning")
+                raise EnvironmentProblem(
+                    f"the mailbox at {base} did not answer ({type(exc).__name__}): start Mailpit or MailHog there, "
+                    "or give the mailbox's address as url (or the project setting mailbox_url)") from None
+            if match is not None:
+                value = _mail_pick(match, spec)
+                if value:
+                    ctx.variables[spec["save_as"]] = value
+                    ctx.add_secret(value)  # a code or a reset link is a credential: masked in every report
+                    what = (f"a link to {urlsplit(value).netloc}" if spec["pick"] == "link"
+                            else f"a code of {len(value)} characters")
+                    ctx.log(f"mailbox: {base}: saved {what} from “{match['subject'][:60]}” as ${{{spec['save_as']}}}")
+                    return (f"saved {what} from the message “{match['subject'][:60]}” ({', '.join(match['to'])[:80]}) "
+                            f"as ${{{spec['save_as']}}}")
+                last = (f"the newest message {wanted or 'in the mailbox'} (“{match['subject'][:60]}”) holds no "
+                        f"{spec['pick']}{' matching ' + repr(spec['pattern']) if spec.get('pattern') else ''}: "
+                        f"it says “{(match['snippet'] or '')[:120]}”")
+            else:
+                seen = [f"“{m['subject'][:50]}” to {', '.join(m['to'])[:60]}" for m in messages[:5]]
+                last = (f"no message {wanted or 'at all'} among the {len(messages)} in the mailbox"
+                        + (f" (newest: {'; '.join(seen)})" if seen else ""))
+            if time.monotonic() - began >= limit / 1000:
+                ctx.log(f"mailbox: {base}: gave up after {limit / 1000:g}s: {last[:200]}")
+                raise StepFailed(f"expected a message {wanted or ''} with a {spec['pick']} in the mailbox at {base} "
+                                 f"within {limit / 1000:g}s, but {last}")
+            await ctx.checkpoint()
+            await asyncio.sleep(MAILBOX_POLL_S)
 
 
 async def _signed_in_by_scenario(page: Page, ctx: RunContext) -> None:

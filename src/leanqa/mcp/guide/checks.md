@@ -10,11 +10,12 @@ Page audits (run on each page opened):
 - layout: sideways overflow, tiny tap targets, broken layout.
 - images: broken, stretched, oversized, blurry images.
 - links: broken links, redirects that lead nowhere.
-- seo: title, description, viewport, headings.
-- security: security headers, cookies, mixed content, password over http.
+- seo: title, description, viewport, headings; also canonical, Open Graph, hreflang, JSON-LD, robots.txt, sitemap.xml.
+- security: security headers, cookies, mixed content, password over http; also CSP, SameSite, CORS, SRI, exposed .env and .git files.
 - i18n: right-to-left text, garbled encoding, unrendered placeholders such as {{ name }}.
 - visual: pixel difference from the accepted baseline (first sight of a page stores it).
 - network: what makes a page slow or heavy on the wire, read from the run's request log: uncompressed text, files without caching, slow answers, redirect chains, repeated requests, heavy images, third-party weight, HTTP/1.1. Needs capture_network (default summary), else it says it did not run.
+- html: markup the server sends, read from the served source: duplicate ids, missing doctype, lang or charset, misnested or unclosed tags, deprecated elements.
 Flow checks (their own steps):
 - clicks: every button, tab, menu and dialog is clicked once and its effect checked. Buttons whose label changes data are skipped without approval.
 - forms: empty, invalid, hostile (XSS) and double submissions; field rules. Needs consent (approve_side_effects, or it asks).
@@ -26,12 +27,13 @@ Flow checks (their own steps):
 These three are not in the default set: name them in checks=[...], or use the steps. The step throttle: slow-3g | fast-3g | slow-4g | offline, or {network, cpu: 1-20}, slows the rest of a scenario; speed findings made under it say so.
 - nav_resilience: back, forward and reload in the middle of a journey.
 - not_found: how the site answers an address that does not exist.
-- api: the app's own API calls: errors, leaked stack traces or secrets, answers without sign-in.
+- api: the app's own API calls: errors, leaked stack traces or secrets, answers without sign-in; also OpenAPI schema mismatches, GraphQL errors and introspection, endpoint failure rates, and WebSocket failures on the app's own host.
 - api_access: every REST route called as each identity below its owner (signed out, other roles, wrong nonce). On by default for WordPress plugins.
 - mobile, tablet: the same pages and checks again at phone or tablet size.
 - console: only open the pages in scope and watch errors; no other check.
 - flicker: content that goes blank while a click's requests are in flight. Opt-in, for scenario clicks.
-Default when checks is not given: a11y, perf, layout, images, links, seo, security, i18n, visual, network, clicks, forms, keyboard, api.
+Default when checks is not given: a11y, perf, layout, images, links, seo, security, i18n, visual, network, html, clicks, forms, keyboard, api.
+Scenario steps (in your own scenarios, not in checks): expect_cookie, expect_storage, expect_no_console_errors, expect_download and mailbox (a local Mailpit or MailHog, set by mailbox_url).
 Forms is dropped from the default unless approved (the reply says "PLAN: the forms check was left out").
 
 Special values: checks=['scenarios'], ['none'] or [] run only the scenarios you gave, no audits. Aliases are

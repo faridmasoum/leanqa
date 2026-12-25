@@ -117,8 +117,25 @@ change below only adds to it.
 - The panel can start a load test: a "Load test" button on the project page opens a form (kind, users, duration,
   pages, and a confirmation that the site may be load-tested). New routes `POST /api/projects/{id}/load` and
   `GET /api/load/defaults`.
+- The `html` audit (on by default) reads the served source and reports duplicate ids, a missing doctype, `lang` or
+  charset, misnested or unclosed tags and deprecated elements.
+- The `seo` audit checks canonical links, a `noindex` page linked from the navigation, Open Graph tags, hreflang,
+  JSON-LD that does not parse, `robots.txt` that blocks the whole site, and `sitemap.xml`.
+- The `security` audit checks recommended headers, `Referrer-Policy: unsafe-url`, weak Content-Security-Policy
+  values, SameSite on cookies, CORS with credentials, subresource integrity, `target="_blank"` without `noopener`,
+  and GET-only probes of the project's own host for exposed `.env`, `.git`, `.DS_Store`, server-status, phpinfo and
+  backup files (values are never reported; soft-404 sites stay clean).
+- The `api` audit validates observed JSON answers against the app's OpenAPI document (new dependency `jsonschema`),
+  reports GraphQL errors inside a 200 answer and open GraphQL introspection (one GET; a POST only when side effects
+  are approved), and flags an endpoint with a high 5xx rate. The run summary has a per-endpoint table,
+  `api.endpoint_table`.
+- WebSocket checks on the app's own host: a connection that fails, an abnormal close code and an error frame.
+- Scenario steps `expect_cookie`, `expect_storage`, `expect_no_console_errors`, `expect_download` and `mailbox`
+  (a local Mailpit or MailHog, set with the new project setting `mailbox_url`).
 
 ### Changed
+- Deployment-only findings (robots.txt, sitemap, canonical, Open Graph, recommended headers) are not filed on a local
+  address; coverage lists them as left for the deployed site.
 - A finished run report always has a `NEXT` line, also when there is nothing new to fix. `PROGRESS` is printed
   only while a run is going.
 - `leanqa wait` exits 2 for a run a person paused (it was 1) and 6 for an incomplete run (it was 1).

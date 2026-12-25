@@ -313,7 +313,8 @@ class RunContext:
         return not checks or check in checks
 
     def cover(self, url: str, check: str, status: str = "done", reason: str = "") -> None:
-        """Record that ``check`` ran on ``url`` (or was skipped, and why). A later "done" wins over "skipped"."""
+        """Record that ``check`` ran on ``url`` (or was skipped, and why). A later "done" wins over "skipped".
+        Status "deferred": a rule left for the deployed site; the coverage lists it apart, it is no gap."""
         if not url.startswith("http"):
             return
         entry = self.coverage.setdefault(url_key(url), {})

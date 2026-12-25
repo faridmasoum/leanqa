@@ -20,6 +20,7 @@ from typing import Any
 STEP_WEIGHT = {
     "crawl": 8, "fuzz_forms": 6, "audit": 2, "keyboard_nav": 2, "slow_network": 2, "nav_resilience": 2,
     "not_found": 1, "ask_vision": 2, "ask_agent": 1, "offline": 3, "unused_code": 2, "memory": 4, "inspect": 1,
+    "expect_download": 3, "mailbox": 2,  # a click and a file saved; polling a mailbox
 }
 SETUP_SHARE = 5.0  # percent for starting the app and signing in
 PHASES = {"queued": 0.0, "starting": 1.0, "signing in": 3.0, "scenarios": SETUP_SHARE}

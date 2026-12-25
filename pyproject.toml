@@ -42,6 +42,7 @@ dependencies = [
   "tree-sitter-language-pack>=0.7",
   "faker>=30.0",
   "rstr>=3.2",
+  "jsonschema>=4.18",
 ]
 
 [project.optional-dependencies]

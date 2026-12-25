@@ -85,6 +85,23 @@ Assertions   Each waits up to the step timeout for the page to match, then fails
                first step on, so a refused form is never reported as a failed request. Without this step, a
                400/409/422 is still not reported when a later expect_text or expect_visible in the scenario
                passes, or when the same request is sent again and succeeds (a confirm-then-retry flow).
+             - expect_cookie: {name: session, value?, contains?, domain?, secure?, http_only?, same_site?}
+                                        the browser holds that cookie with those attributes (same_site: Strict, Lax
+                                        or None); absent: true (with name, domain) says it must not be set. A failure
+                                        lists the cookie names set; a session-like value is never quoted
+             - expect_storage: {key: theme, value?, contains?, kind: local|session, absent?: true}
+                                        a localStorage (default) or sessionStorage key holds the value. A stored
+                                        JSON text is compared as JSON (an object by the keys given: value: {a: 1});
+                                        a failure lists the keys that are there
+             - expect_no_console_errors: true   (or {ignore: ["ResizeObserver loop"]}) the page logged no console
+                                        error and threw no uncaught exception since it was opened, or since the
+                                        last expect_no_console_errors (messages holding an ignore text do not count)
+             - expect_download: {click: TARGET, name?: "report-*.csv", min_bytes?, max_bytes?, type?}
+                                        click the control and wait for the browser to download a file: its name
+                                        (glob), size, and type (an extension like csv, or a content type like
+                                        text/csv or image/*); the file is kept in the run's folder. It is a click:
+                                        a model-written scenario does not press a control whose label says it
+                                        changes data unless side effects are approved
              There is no assert_* step: the checks are the expect_* steps and wait_for.
 HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: {title: "QA"}, as: session,
                          expect_status: 201, expect_json: {status: open}, save: {item_id: "$.id"}}
@@ -94,6 +111,13 @@ HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: 
                /wp-json/ the WordPress nonce (X-WP-Nonce) is added for the signed-in role (nonce: false sends none).
                retry_until: {status: 200, json: {state: sent}, timeout_ms: 90000, every_ms: 2000} sends it again
                until that answer comes (default: its expect_status / expect_json); a POST needs resend: true.
+Mailbox      - mailbox: {pick: code, save_as: otp, to?: user@example.com, subject?: "verify", pattern?,
+                         url?: http://127.0.0.1:8025, timeout_ms?: 10000}   waits for the newest message of a local
+               Mailpit (or MailHog) that matches to and subject, takes its one-time code (default: 4 to 8 digits;
+               pattern is a regex, its first group is the code) or, with pick: link, its first link (pattern
+               narrows which), and saves it as ${otp} for later steps. It only reads, and only a mailbox on this
+               machine (127.0.0.1, localhost) or the address in the project setting mailbox_url. The saved value
+               is masked in every report.
 Commands     - command: "wp option update chatomatic_mode dark"   or {run, expect_exit: 0, timeout_ms: 60000,
                          save: name, cwd: sub/folder}   a shell command on this machine, in the project folder
                (LEANQA_BASE_URL is set). Fails on another exit code, with its output; save keeps its output as

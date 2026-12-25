@@ -3092,6 +3092,9 @@ def coverage_text(summary: dict[str, Any], only_gaps: bool = False) -> str:
             line += ": ran " + (", ".join(page.get("done") or []) or "nothing")
         lines.append(line)
         lines += [f"    not run: {check}: {why}" for check, why in skipped.items()]
+        if not only_gaps:  # left for the deployed site (a local address): not a gap, but said, so it is not lost
+            lines += [f"    left for the deployed site: {check}: {why}"
+                      for check, why in (page.get("deferred") or {}).items()]
     api = summary.get("api") or {}
     for item in (api.get("called") or [])[:60] if not only_gaps else []:
         lines.append(f"API {item['endpoint']}: HTTP {', '.join(map(str, item['statuses']))}; checked "
