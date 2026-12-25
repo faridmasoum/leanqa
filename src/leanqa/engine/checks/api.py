@@ -23,10 +23,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import statistics
 import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from .. import hostload
 from ..context import url_pattern
 
 if TYPE_CHECKING:
@@ -37,6 +39,10 @@ if TYPE_CHECKING:
 
 MAX_BODY = 2_000_000
 SLOW_MS = (3000, 8000)  # low, medium
+REMEASURE = 2  # how many more times a slow GET is asked before it is reported (the median of all decides)
+# How long one of those asks may take. They only have to show whether the call is slow again, so they stop soon
+# after the threshold and run side by side: the finding must not arrive after the scenario that caused it ended.
+REMEASURE_CAP_MS = SLOW_MS[0] + 1000
 MAX_REPLAYS = 15
 MAX_MALFORMED = 10
 LEAK = re.compile(
@@ -176,15 +182,91 @@ class ApiChecks:
         if not took or took < 0:
             return
         self.endpoints[key]["ms"] = max(self.endpoints[key].get("ms", 0), int(took))
-        if took >= SLOW_MS[0] and not self.ctx.throttled_until > time.time():
-            severity = "medium" if took >= SLOW_MS[1] else "low"
-            monitor.pending.append(Finding(
-                "perf", severity, f"Slow API call ({took / 1000:.1f}s): {endpoint[:110]}",
-                f"{endpoint} took {took / 1000:.1f}s to answer. The page waits for it, so visitors see a spinner or "
-                "an empty area. Check its queries (indexes, N+1) or cache the result.",
-                page_url, {"resource": response.url, "ms": int(took), "endpoint": key},
-                fingerprint=f"api|slow|{key}",
-            ))
+        if took < SLOW_MS[0] or self.ctx.throttled_until > time.time():
+            return
+        # One call is one sample: a busy machine or a stall makes a call slow that answers fast the next time. A
+        # slow read is asked again, and what is judged is the median; a write is never sent twice.
+        samples = [int(took)]
+        note = ""
+        if request.method != "GET":
+            note = " (measured once: a write is not sent again)"
+            self.ctx.log(f"api: {endpoint} took {samples[0]}ms; not asked again, a write is not sent twice")
+        else:
+            monitor.remeasuring += 1  # flush waits a little longer for the finding (see PageMonitor.settle)
+            try:
+                again = await self._ask_again(monitor, request, response, endpoint)
+            finally:
+                monitor.remeasuring -= 1
+            if again is None:
+                note = " (could not be measured again)"
+            else:
+                samples += again
+        typical = statistics.median_low(samples)
+        if len(samples) > 1 and min(samples) >= SLOW_MS[0]:
+            # Slow every time; the asks after the first stop at the cap, so the first one says how slow.
+            typical = max(typical, samples[0])
+        if typical < SLOW_MS[0]:
+            self.ctx.log(f"api: {endpoint} took {samples[0]}ms once and "
+                         f"{', '.join(f'{ms}' for ms in samples[1:])}ms when asked again: not filed")
+            return
+        severity = "medium" if typical >= SLOW_MS[1] else "low"
+        details: dict[str, Any] = {"resource": response.url, "ms": typical, "endpoint": key, "samples": samples}
+        text = (f"{endpoint} took {typical / 1000:.1f}s to answer. The page waits for it, so visitors see a spinner "
+                "or an empty area. Check its queries (indexes, N+1) or cache the result.")
+        if len(samples) > 1:
+            text += f" Median of {len(samples)} calls ({', '.join(f'{ms}ms' for ms in samples)})."
+        text += note
+        host = hostload.note(self.ctx)
+        if host is not None:
+            details["host_load"] = host
+            if host["busy"]:
+                # The machine, not the app, may be what made it slow: information only.
+                severity, details["busy_host"] = "info", True
+                text += hostload.busy_sentence(host)
+                self.ctx.log(f"api: {endpoint} filed as info: this machine was busy (load {host['load1']:g} on "
+                             f"{host['cpus']} CPUs)")
+                hostload.busy_notice(self.ctx)
+        self.ctx.log(f"api: {endpoint} filed at {severity}: samples {', '.join(f'{ms}ms' for ms in samples)}")
+        monitor.pending.append(Finding(
+            "perf", severity, f"Slow API call ({typical / 1000:.1f}s): {endpoint[:110]}", text, page_url, details,
+            fingerprint=f"api|slow|{key}",
+        ))
+
+    async def _ask_again(self, monitor: PageMonitor, request: Request, response: Response,
+                         endpoint: str) -> list[int] | None:
+        """The milliseconds of ``REMEASURE`` more GETs of the same address with the page's own headers (the browser
+        context's request client carries its cookies). None when one cannot be timed: the first measure stands."""
+        try:
+            sent = await request.all_headers()
+        except Exception:
+            sent = dict(request.headers)
+        headers = {k: v for k, v in sent.items()
+                   if not k.startswith(":") and k.lower() not in ("host", "cookie", "content-length", "connection")}
+
+        async def once() -> int | None:
+            began = time.monotonic()
+            try:
+                answer = await monitor.page.context.request.get(response.url, headers=headers,
+                                                                timeout=REMEASURE_CAP_MS)
+                try:
+                    await answer.body()
+                    ok, status = answer.ok, answer.status
+                finally:
+                    await answer.dispose()
+            except Exception as exc:
+                if "timeout" in str(exc).lower():
+                    return REMEASURE_CAP_MS  # still not answered at the cap: slow again
+                self.ctx.log(f"api: {endpoint} could not be asked again ({str(exc).splitlines()[0][:160]}): the "
+                             "first measure stands", "warning")
+                return None
+            if not ok:
+                self.ctx.log(f"api: {endpoint} answered HTTP {status} when asked again: the first measure "
+                             "stands", "warning")
+                return None
+            return int((time.monotonic() - began) * 1000)
+
+        out = await asyncio.gather(*(once() for _ in range(REMEASURE)))
+        return None if any(ms is None for ms in out) else [int(ms) for ms in out if ms is not None]
 
     # --- active, safe ----------------------------------------------------------------------------------------
     async def _replay_signed_out(self, monitor: PageMonitor, request: Request, response: Response, key: str,

@@ -92,6 +92,8 @@ fetch('/api/slow').then(r => r.json()).then(data => {
 });
 </script>"""
 
+SLOW_ALWAYS_SCRIPT = SLOW_SCRIPT.replace("/api/slow", "/api/slow?always=1")
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:  # quiet tests
@@ -169,6 +171,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send(page("Daily report", "Daily report", "<p>Nothing to report today.</p>"))
         elif path == "/slow-page":
             self.send(page("Slow page", "Slow page", '<p id="answer">Waiting for the answer.</p>', SLOW_SCRIPT))
+        elif path == "/slow-page-always":  # the same page, whose call is slow on every call
+            self.send(page("Slow page", "Slow page", '<p id="answer">Waiting for the answer.</p>',
+                           SLOW_ALWAYS_SCRIPT))
         elif path == "/api/slow":
             with _LOCK:
                 STATE["slow_calls"] += 1

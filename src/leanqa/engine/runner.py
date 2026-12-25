@@ -18,7 +18,7 @@ from ..ai.router import parse_json
 from ..db import new_id
 from ..scenarios import scope as scoping
 from ..scenarios.model import SCOPED_TEXT, SECRET_FIELD, VIEWPORTS, Scenario, Step, Target, statuses
-from . import auth, fields, human, js, overlays, sidefx, steps
+from . import auth, fields, hostload, human, js, overlays, sidefx, steps
 from .auth import session_ended
 from .browser import BrowserManager, BrowserSession
 from .checks import flows
@@ -73,6 +73,10 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
     results of the same run from before it was interrupted (a resumed run counts them too)."""
     started = time.time()
     human.current.set(ctx)
+    first = hostload.note(ctx)
+    if first is not None and first["busy"]:
+        ctx.log(f"this machine is busy (load {first['load1']:g} on {first['cpus']} CPUs): timings measured in this "
+                "run are unreliable", "warning")
     project_settings = ctx.project_settings
     session = await _open_browser(ctx, browser, project_settings)
     ctx.log(
@@ -205,6 +209,7 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
             except Exception as exc:
                 ctx.log(f"the REST access check stopped: {str(exc).splitlines()[0][:160]}", "warning")
     _final_coverage(ctx)
+    hostload.note(ctx)  # the load at the end completes the picture the summary carries
     return summarize(ctx, [*(earlier or []), *results], started, cancelled)
 
 
@@ -1122,6 +1127,7 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         "project_file": ctx.spec.source if ctx.spec is not None else "",
         "project_folder": bool(ctx.project.get("path")),
         **({"build": ctx.build} if ctx.build else {}),
+        **({"host": ctx.host_load} if ctx.host_load else {}),
         **({"identities": ctx.identities} if ctx.identities else {}),
         **({"not_reached": {k: v[:20] for k, v in not_reached.items() if v}}
            if any(not_reached.values()) else {}),

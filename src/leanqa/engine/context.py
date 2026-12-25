@@ -230,6 +230,7 @@ class RunContext:
     # Every request that may have changed the app's data (POST/PUT/PATCH/DELETE to the app), in order.
     writes: list[dict[str, Any]] = field(default_factory=list)
     build: dict[str, Any] = field(default_factory=dict)  # the build of the app under test (engine.build)
+    host_load: dict[str, Any] = field(default_factory=dict)  # load of this machine over the run (engine.hostload)
     # url key -> check -> {"status": "done" | "skipped", "reason": ...}: what was checked on each page, and what
     # was not and why. Reported to the agent (get_coverage), so silence never reads as "fine".
     coverage: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)

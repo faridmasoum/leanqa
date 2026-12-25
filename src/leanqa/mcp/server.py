@@ -570,6 +570,10 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     if summary.get("unverified_expectations"):
         lines.append(f"UNVERIFIED: {summary['unverified_expectations']} expectation(s) written by a model failed "
                      "without ever having held; they are listed as unverified, not as app defects.")
+    host = summary.get("host") or {}
+    if host.get("busy"):
+        lines.append(f"HOST: this machine was busy during the run (load up to {host['load_max']:g} on "
+                     f"{host['cpus']} CPUs); timings were filed as info only.")
     load = summary.get("maybe_load") or {}
     if load:
         why = []

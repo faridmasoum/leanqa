@@ -36,3 +36,12 @@ def db(settings: Settings) -> Database:
     database = Database(settings.db_path)
     yield database
     database.close()
+
+
+@pytest.fixture(autouse=True)
+def calm_host(monkeypatch):
+    """Timing checks file their findings as info while the machine is busy (leanqa.engine.hostload), and a test
+    suite running on every core is exactly that. Every test sees an idle machine unless it sets the load itself."""
+    import os
+
+    monkeypatch.setattr(os, "getloadavg", lambda: (0.1, 0.1, 0.1), raising=False)

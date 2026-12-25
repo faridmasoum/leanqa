@@ -7,6 +7,7 @@ import hashlib
 import io
 import re
 import shutil
+import statistics
 from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from pathlib import Path
@@ -17,7 +18,7 @@ from PIL import Image, ImageChops, ImageFilter, ImageStat
 from playwright.async_api import Page
 
 from ...ai.router import parse_json
-from .. import js
+from .. import hostload, js
 from ..context import RunContext, route_key, url_key
 from ..safety import unsafe_url
 
@@ -219,14 +220,12 @@ def dev_server(ctx: RunContext, url: str) -> str:
     return next((name for name, test in DEV_SERVERS if test(headers)), "")
 
 
-async def audit_perf(page: Page, ctx: RunContext) -> None:
-    m: dict[str, Any] = await page.evaluate(js.PERF)
-    dev = dev_server(ctx, page.url)
-    entry = ctx.sitemap.get(url_key(page.url))
-    if entry is not None:
-        entry["perf"] = m
-    # The title says what is wrong and stays the same from page to page and run to run (exports group by it); the
-    # measured value is in the description and in details.value.
+TIMINGS = ("lcp", "cls", "ttfb")  # what a busy machine or a one-off stall changes; page weight is not a timing
+REMEASURE = 2  # how many more times a page is loaded when its first timings look bad
+
+
+def _perf_problems(m: dict[str, Any]) -> list[tuple[str, str, str, str, Any]]:
+    """(severity, title, metric, measured, description) for each measure over its limit."""
     problems: list[tuple[str, str, str, str, Any]] = []
     if m["lcp"] > 4000:
         problems.append(("medium", "Slow largest contentful paint", "lcp", f"{m['lcp'] / 1000:.1f}s",
@@ -252,11 +251,106 @@ async def audit_perf(page: Page, ctx: RunContext) -> None:
     elif m["transfer_kb"] > 2500:
         problems.append(("low", "Heavy page", "transfer_kb", f"{m['transfer_kb'] / 1024:.1f} MB transferred",
                          _heavy(m)))
+    return problems
+
+
+def _shown(values: list[Any]) -> str:
+    return ", ".join(f"{v:g}" for v in values)
+
+
+async def _load_again(page: Page, ctx: RunContext) -> dict[str, Any]:
+    """One more load of the page's address on a tab of its own, measured the way the first one was. The tab the
+    audit runs on is left as it is: the audits after this one still read it."""
+    from ..crawler import settle
+    from .monitor import PageMonitor
+
+    session = ctx.session
+    # The session closes every tab the app opens; this one is LeanQA's own.
+    session._opening = True  # type: ignore[union-attr]
+    try:
+        fresh = await session.context.new_page()  # type: ignore[union-attr]
+    finally:
+        session._opening = False  # type: ignore[union-attr]
+    monitor = PageMonitor(fresh, ctx)
+    monitor.muted = True  # what this load fetches is not under test: the first load reported it
+    try:
+        if page.viewport_size:
+            await fresh.set_viewport_size(page.viewport_size)
+        await fresh.goto(page.url, wait_until="load", timeout=30_000)
+        await settle(fresh)
+        return await fresh.evaluate(js.PERF)
+    finally:
+        monitor.detach()
+        try:
+            await fresh.close()
+        except Exception:
+            pass
+
+
+async def _remeasure(page: Page, ctx: RunContext) -> list[dict[str, Any]]:
+    """The measures of ``REMEASURE`` more loads (fewer when one fails, none without a browser session)."""
+    from ..context import RunCancelled
+
+    if ctx.session is None:
+        ctx.log(f"perf: {page.url} cannot be measured again: there is no browser session", "warning")
+        return []
+    more: list[dict[str, Any]] = []
+    for _ in range(REMEASURE):
+        await ctx.checkpoint()
+        try:
+            more.append(await _load_again(page, ctx))
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            ctx.log(f"perf: measuring {page.url} again failed ({str(exc).splitlines()[0][:160]}); keeping the "
+                    f"{len(more) + 1} measure(s) obtained", "warning")
+            break
+    return more
+
+
+async def audit_perf(page: Page, ctx: RunContext) -> None:
+    m: dict[str, Any] = await page.evaluate(js.PERF)
+    dev = dev_server(ctx, page.url)
+    entry = ctx.sitemap.get(url_key(page.url))
+    if entry is not None:
+        entry["perf"] = m
+    # One load is one sample: a busy machine or a stall shifts a timing that is fine on the next load. A timing that
+    # looks bad is measured again, and what is judged is the median (page weight is no timing: one sample is enough).
+    suspect = [p[2] for p in _perf_problems(m) if p[2] in TIMINGS]
+    samples = [m]
+    if suspect:
+        ctx.log(f"perf: {page.url} {', '.join(suspect)} looked bad on the first load; measuring it {REMEASURE} "
+                "more times before filing")
+        samples += await _remeasure(page, ctx)
+    judged = {**m, **{k: statistics.median_low([s[k] for s in samples]) for k in TIMINGS}} if len(samples) > 1 else m
+    host = hostload.note(ctx)  # how loaded this machine was while the page was measured
+    # The title says what is wrong and stays the same from page to page and run to run (exports group by it); the
+    # measured value is in the description and in details.value.
+    problems = _perf_problems(judged)
+    filed = {p[2] for p in problems}
+    for metric in suspect:
+        if metric not in filed:
+            ctx.log(f"perf: {page.url} {metric} was {m[metric]:g} on the first load and "
+                    f"{_shown([s[metric] for s in samples[1:]])} when measured again: not filed")
     for severity, title, metric, measured, description in problems:
         extra: dict[str, Any] = {}
+        if metric in TIMINGS:
+            values = [s[metric] for s in samples]
+            extra["samples"] = values
+            if len(values) > 1:
+                description += f" Median of {len(values)} loads ({_shown(values)})."
+            if host is not None and host["busy"]:
+                # The machine, not the app, may be what made it slow: information only.
+                severity, extra["busy_host"] = "info", True
+                description += hostload.busy_sentence(host)
+                ctx.log(f"perf: {page.url} {metric} filed as info: this machine was busy (load {host['load1']:g} on "
+                        f"{host['cpus']} CPUs)")
+                hostload.busy_notice(ctx)
+            else:
+                ctx.log(f"perf: {page.url} {metric} filed at {severity}: samples {_shown(values)}")
         if dev and metric in ("ttfb", "lcp"):
             # A development server answers slowly by design (php -S serves one request at a time): information only.
-            severity, extra = "info", {"dev_server": dev}
+            severity, extra["dev_server"] = "info", dev
             description += (f" Measured on a development server ({dev}), which does not show how fast the app is in "
                             "production; run it behind a real web server to measure this.")
             if "dev-server" not in ctx.notices:
@@ -264,8 +358,10 @@ async def audit_perf(page: Page, ctx: RunContext) -> None:
                 ctx.notice("dev-server", f"Speed measured on a development server ({dev})",
                            "Server response and page-load timings are reported as info only: a development server "
                            "is not what production runs.", level="info")
+        if host is not None:
+            extra["host_load"] = host
         await ctx.add_issue("perf", severity, title, f"Measured: {measured}. {description}", page=page,
-                            details={"metrics": m, "metric": metric, "value": m[metric], "measured": measured,
+                            details={"metrics": m, "metric": metric, "value": judged[metric], "measured": measured,
                                      **extra},
                             fingerprint=f"perf|{title}|{url_key(page.url)}|{ctx.viewport}")
 

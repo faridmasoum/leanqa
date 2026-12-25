@@ -791,3 +791,240 @@ def test_a_held_key_is_one_assertion_on_one_page():
                                                                "http://x/admin/board")
     assert held_key(a, "http://x/admin/board") != held_key(a, "http://x/admin/other")
     assert held_key(a, "http://x/") != held_key(Step.parse({"expect_no_text": "board"}), "http://x/")
+
+
+# --- 8. a timing issue needs two more measurements, and the result carries the host load ----------------------------
+PERF_SETTINGS = {"auto_audit": False, "step_timeout_ms": 12000}
+CALM = {"load1": 0.4, "cpus": 8, "per_cpu": 0.05, "busy": False}
+BUSY = {"load1": 55.0, "cpus": 8, "per_cpu": 6.88, "busy": True}
+CART_ONCE = "name: Cart\nsteps:\n  - goto: /shop/cart\n  - audit: [perf]\n"
+CART_ALWAYS = "name: Cart\nsteps:\n  - goto: /shop/cart?shift=always\n  - audit: [perf]\n"
+
+
+def _perf_issues(detail: dict, metric: str) -> list[dict]:
+    return [i for i in detail["issues"] if i["kind"] == "perf" and i["details"].get("metric") == metric]
+
+
+def _log_lines(core: LeanQA, detail: dict) -> list[str]:
+    return [e.get("message", "") for e in _events(core.db, detail["id"])]
+
+
+async def test_a_layout_shift_that_does_not_come_back_on_reload_is_not_filed(core, site):
+    _, base = site
+    detail = await run(core, base, CART_ONCE, PERF_SETTINGS)
+    assert _perf_issues(detail, "cls") == [], _perf_issues(detail, "cls")
+    lines = [m for m in _log_lines(core, detail) if m.startswith("perf:") and "cls was" in m]
+    assert len(lines) == 1 and "not filed" in lines[0], lines
+    assert "and 0, 0 when measured again" in lines[0], lines[0]  # the two later loads, named
+    assert not any("cls" in m and "filed at" in m for m in _log_lines(core, detail))
+
+
+async def test_a_layout_shift_on_every_load_is_filed_from_the_median_with_its_samples(core, site, monkeypatch):
+    from leanqa.engine import hostload
+
+    monkeypatch.setattr(hostload, "sample", lambda: CALM)
+    _, base = site
+    detail = await run(core, base, CART_ALWAYS, PERF_SETTINGS)
+    [issue] = _perf_issues(detail, "cls")
+    samples = issue["details"]["samples"]
+    assert len(samples) == 3 and all(value > 0.1 for value in samples), samples
+    assert "Median of 3 loads" in issue["description"], issue["description"]
+    assert issue["details"]["value"] == sorted(samples)[1]
+    assert issue["details"]["metrics"]["cls"] == samples[0]  # details.metrics stays the first load
+    assert issue["severity"] in ("low", "medium") and not issue["details"].get("busy_host")
+    assert issue["details"]["host_load"] == CALM
+
+
+async def test_the_host_load_is_attached_where_the_system_gives_one(core, site):
+    from leanqa.engine import hostload
+
+    _, base = site
+    detail = await run(core, base, CART_ALWAYS, PERF_SETTINGS)
+    [issue] = _perf_issues(detail, "cls")
+    if hostload.sample() is None:
+        pytest.skip("this system has no load average")
+    assert set(issue["details"]["host_load"]) == {"load1", "cpus", "per_cpu", "busy"}
+    assert set(detail["summary"]["host"]) == {"load_start", "load_max", "load_end", "cpus", "busy"}
+
+
+async def test_a_busy_machine_makes_a_timing_issue_info_and_the_report_says_so(core, site, monkeypatch):
+    from leanqa.engine import hostload
+    from leanqa.mcp.server import run_report
+
+    monkeypatch.setattr(hostload, "sample", lambda: BUSY)
+    _, base = site
+    detail = await run(core, base, CART_ALWAYS, PERF_SETTINGS)
+    [issue] = _perf_issues(detail, "cls")
+    assert issue["severity"] == "info" and issue["details"]["busy_host"] is True
+    assert "Measured while this machine was busy (load 55 on 8 CPUs)" in issue["description"]
+    assert issue["details"]["host_load"] == BUSY
+    assert detail["summary"]["host"]["busy"] is True and detail["summary"]["host"]["load_max"] == 55.0
+    assert [n["code"] for n in detail["summary"]["notices"]].count("busy-host") == 1
+    report = run_report(core, detail["id"], "http://panel")
+    assert "HOST: this machine was busy during the run (load up to 55 on 8 CPUs); timings were filed as info only." \
+        in report
+    assert any("this machine is busy (load 55 on 8 CPUs)" in m and "unreliable" in m for m in _log_lines(core, detail))
+
+
+async def test_an_idle_machine_is_in_the_summary_and_not_in_the_report(core, site, monkeypatch):
+    from leanqa.engine import hostload
+    from leanqa.mcp.server import run_report
+
+    loads = iter([0.2, 0.9, 0.5] + [0.5] * 50)
+    monkeypatch.setattr(hostload, "sample", lambda: {**CALM, "load1": next(loads)})
+    _, base = site
+    detail = await run(core, base, CART_ALWAYS, PERF_SETTINGS)
+    host = detail["summary"]["host"]
+    assert host["load_start"] == 0.2 and host["load_max"] == 0.9 and host["cpus"] == 8 and host["busy"] is False
+    assert "load_end" in host
+    assert "busy-host" not in [n["code"] for n in detail["summary"]["notices"]]
+    assert "HOST:" not in run_report(core, detail["id"], "http://panel")
+    [issue] = _perf_issues(detail, "cls")
+    assert issue["severity"] != "info"
+
+
+def test_the_load_sample_is_none_where_the_system_has_no_load_average(monkeypatch):
+    import os
+
+    from leanqa.engine import hostload
+
+    def refuse():
+        raise OSError("no load average")
+
+    monkeypatch.setattr(os, "getloadavg", refuse)
+    assert hostload.sample() is None
+    monkeypatch.delattr(os, "getloadavg")
+    assert hostload.sample() is None
+
+
+def test_the_load_sample_is_per_cpu_and_busy_above_one_and_a_half(monkeypatch):
+    import os
+
+    from leanqa.engine import hostload
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(os, "getloadavg", lambda: (5.0, 1.0, 1.0))
+    assert hostload.sample() == {"load1": 5.0, "cpus": 4, "per_cpu": 1.25, "busy": False}
+    monkeypatch.setattr(os, "getloadavg", lambda: (6.126, 1.0, 1.0))
+    busy = hostload.sample()
+    assert busy == {"load1": 6.13, "cpus": 4, "per_cpu": 1.53, "busy": True}
+
+
+def test_the_run_keeps_the_start_the_highest_and_the_latest_load(monkeypatch):
+    from types import SimpleNamespace
+
+    from leanqa.engine import hostload
+
+    ctx = SimpleNamespace(host_load={})
+    for load in (1.0, 9.0, 2.0):
+        monkeypatch.setattr(hostload, "sample", lambda load=load: {"load1": load, "cpus": 2, "per_cpu": load / 2,
+                                                                  "busy": load / 2 > 1.5})
+        hostload.note(ctx)
+    assert ctx.host_load == {"load_start": 1.0, "load_max": 9.0, "load_end": 2.0, "cpus": 2, "busy": True}
+
+
+SLOW_PAGE = "name: Slow\nsteps:\n  - goto: {path}\n  - wait: 5000\n"
+
+
+def _slow_calls(detail: dict) -> list[dict]:
+    return [i for i in detail["issues"] if i["kind"] == "perf" and i["title"].startswith("Slow API call")]
+
+
+async def test_an_api_call_slow_only_once_is_not_filed(core, site):
+    module, base = site
+    detail = await run(core, base, SLOW_PAGE.format(path="/slow-page"), PERF_SETTINGS)
+    assert _slow_calls(detail) == [], _slow_calls(detail)
+    lines = [m for m in _log_lines(core, detail) if m.startswith("api: GET") and "not filed" in m]
+    assert len(lines) == 1 and "/api/slow" in lines[0] and "when asked again" in lines[0], lines
+    assert module.STATE["slow_calls"] == 3  # the page's call and the two it was asked again
+
+
+async def test_an_api_call_slow_every_time_is_filed_with_every_measurement(core, site):
+    module, base = site
+    detail = await run(core, base, SLOW_PAGE.format(path="/slow-page-always"), PERF_SETTINGS)
+    [issue] = _slow_calls(detail)
+    assert "Median of 3 calls" in issue["description"], issue["description"]
+    assert len(issue["details"]["samples"]) == 3 and all(ms >= 3000 for ms in issue["details"]["samples"])
+    assert module.STATE["slow_calls"] == 3
+
+
+def _fake_call(method: str, ms: int, replay_ms: list[int] | None = None):
+    """What ``ApiChecks._timing`` reads: a finished response with a timing, and a page whose context can ask again."""
+    from types import SimpleNamespace
+
+    asked: list[str] = []
+    notes: list[str] = []
+    answers = iter(replay_ms or [])
+
+    class Answer:
+        ok, status = True, 200
+
+        async def body(self):
+            return b""
+
+        async def dispose(self):
+            return None
+
+    class Client:
+        async def get(self, url, headers=None, timeout=None):
+            asked.append(url)
+            await asyncio.sleep(next(answers) / 1000)
+            return Answer()
+
+    async def finished():
+        return None
+
+    async def all_headers():
+        return {"accept": "*/*", ":authority": "x", "host": "x", "cookie": "a=b"}
+
+    ctx = SimpleNamespace(log=lambda message, level="info": notes.append(message), throttled_until=0, host_load={},
+                          notice=lambda *a, **k: None)
+    from leanqa.engine.checks.api import ApiChecks
+
+    watch = ApiChecks(ctx)
+    watch.endpoints["k"] = {}
+    monitor = SimpleNamespace(pending=[], remeasuring=0,
+                              page=SimpleNamespace(context=SimpleNamespace(request=Client())))
+    request = SimpleNamespace(method=method, timing={"responseEnd": ms}, all_headers=all_headers, headers={})
+    response = SimpleNamespace(url="http://x/api/slow", finished=finished, status=200)
+    return watch, monitor, request, response, asked, notes
+
+
+async def test_a_slow_write_is_not_sent_again_and_says_it_was_measured_once(monkeypatch):
+    from leanqa.engine import hostload
+
+    monkeypatch.setattr(hostload, "sample", lambda: CALM)
+    watch, monitor, request, response, asked, notes = _fake_call("POST", 4000)
+    await watch._timing(monitor, request, response, "k", "POST http://x/api/slow", "http://x/")
+    assert asked == []
+    [finding] = monitor.pending
+    assert "(measured once: a write is not sent again)" in finding.description
+    assert finding.details["samples"] == [4000] and finding.severity == "low"
+    assert any("a write is not sent twice" in m for m in notes)
+
+
+async def test_a_slow_read_that_fails_when_asked_again_keeps_the_first_measure(monkeypatch):
+    from leanqa.engine import hostload
+
+    monkeypatch.setattr(hostload, "sample", lambda: CALM)
+    watch, monitor, request, response, asked, notes = _fake_call("GET", 4000)
+
+    class Refusing:
+        async def get(self, *args, **kwargs):
+            raise RuntimeError("connection reset")
+
+    monitor.page.context.request = Refusing()
+    await watch._timing(monitor, request, response, "k", "GET http://x/api/slow", "http://x/")
+    [finding] = monitor.pending
+    assert "(could not be measured again)" in finding.description and finding.details["samples"] == [4000]
+
+
+async def test_a_busy_machine_makes_a_slow_write_info(monkeypatch):
+    from leanqa.engine import hostload
+
+    monkeypatch.setattr(hostload, "sample", lambda: BUSY)
+    watch, monitor, request, response, asked, notes = _fake_call("PUT", 9000)
+    await watch._timing(monitor, request, response, "k", "PUT http://x/api/slow", "http://x/")
+    [finding] = monitor.pending
+    assert finding.severity == "info" and finding.details["busy_host"] is True
+    assert "Measured while this machine was busy (load 55 on 8 CPUs)" in finding.description

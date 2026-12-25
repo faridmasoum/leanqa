@@ -90,6 +90,7 @@ class PageMonitor:
         self.submissions: list[dict[str, Any]] = []
         self.rate_limits: dict[str, dict[str, float]] = {}  # "POST /path" -> {"limit", "remaining", "at"}
         self._tasks: set[asyncio.Future[Any]] = set()
+        self.remeasuring = 0  # slow API calls being asked again right now (checks.api): settle waits for them
         self._writes: dict[Request, dict[str, Any]] = {}  # write requests waiting for their answer
         self._handlers = {
             "console": self._on_console, "pageerror": self._on_page_error, "response": self._on_response,
@@ -594,6 +595,11 @@ class PageMonitor:
         """Wait for answers still being read (an Inertia response's validation errors)."""
         pending = [t for t in self._tasks if not t.done()]
         if pending:
+            if self.remeasuring:
+                # A slow call is being asked again before it is filed (round 18): its finding belongs to this
+                # scenario, so wait out the asks (they stop at their cap) instead of losing it.
+                timeout = max(timeout, 6.0)
+                self.ctx.log(f"waiting up to {timeout:g}s for {self.remeasuring} slow API call(s) being measured again")
             await asyncio.wait(pending, timeout=timeout)
 
     def _track_submission(self, request: Request, response: Response, status: int) -> None:
