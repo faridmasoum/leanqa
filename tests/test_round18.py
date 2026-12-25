@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -330,7 +331,9 @@ async def test_the_rest_twin_and_the_cli_take_both_options():
 
     from leanqa.cli import app
 
-    helped = CliRunner().invoke(app, ["run", "--help"]).output
+    # The help is drawn with colours and wrapped to the terminal on CI: read it plain and wide.
+    raw = CliRunner().invoke(app, ["run", "--help"], env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"}).output
+    helped = re.sub(r"\x1b\[[0-9;]*m", "", raw)
     assert "--signin" in helped and "--skip-check" in helped, helped
 
 
