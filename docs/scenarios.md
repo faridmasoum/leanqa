@@ -272,6 +272,10 @@ badge); anything else is refused before a digit is typed. A decline is reported 
 | `keyboard_nav` | Press Tab through the page like a keyboard-only user. |
 | `not_found` | Open an address that cannot exist and check the answer. |
 | `slow_network` | Load the page on an emulated slow connection (about 400 kbit/s, 400 ms latency). |
+| `throttle: slow-3g` | Slow the network and CPU for the rest of the scenario (until the next `throttle` or its end, when everything is reset): `slow-3g`, `fast-3g`, `slow-4g`, `offline`, `none`; or `{network: slow-4g, cpu: 4}` (cpu is a slowdown from 1 to 20), or `{latency_ms: 300, down_kbps: 800, up_kbps: 300, cpu: 6}`. Chromium. See [checks.md](checks.md#conditions-throttle-offline). |
+| `offline: [/pricing]` | Open each page with the connection cut (a service worker may serve it; otherwise an info note), then click one safe control while offline: the page must not break. No list: the open page. |
+| `unused_code: [/]` | Load each page with code coverage on and report JavaScript and CSS of the page's own host that is loaded but never runs (Chromium). |
+| `memory: {path: /list, rounds: 5, mode: spa}` | Open a page again and again (or, with `mode: spa`, click its first safe control) and read the JavaScript heap after each visit: does it keep growing? Rounds 1 to 10 (Chromium). |
 | `nav_resilience` | Back, forward and reload in the middle of a journey. |
 | `ask_agent: {kind: db_query, question: "..."}` | Hand one check to the coding agent that started the run (a database query after an order, a seeder, a command), within the capabilities it declared. See [protocol.md](protocol.md). |
 

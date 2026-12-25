@@ -128,16 +128,39 @@ Measured in the browser on the real page.
 | Largest contentful paint | over 2.5 s | over 4 s |
 | Cumulative layout shift | over 0.1 | over 0.25 |
 | Time to first byte | over 800 ms | over 1800 ms |
+| First contentful paint | over 1.8 s | over 3 s |
+| Total blocking time (long tasks after the first paint, each counted above 50 ms) | over 200 ms | over 600 ms |
+| Interaction to next paint (approximated; only when something was clicked or typed on the page) | over 200 ms | over 500 ms |
 | Data transferred | over 2.5 MB | over 5 MB (the largest resources are listed) |
+
+Two more findings: a single long task over 250 ms is **low** when the total blocking time was not already filed
+(one cause, one issue), and a JavaScript heap over 100 MB is **info** (a fact, not a defect). Every value is
+`null` when the browser does not give it: a page nobody clicked has no interaction measure (`inp` is `null`, not
+0). The stored metrics hold `fcp`, `long_tasks`, `long_task_max`, `tbt`, `inp` and `js_heap_mb` next to the
+older ones.
 
 False positives: the numbers depend on the machine and the network the test runs on.
 
 A timing is filed only after it was measured again: the page's timings are measured twice more, each on a fresh
-page, and the median decides. The issue lists its samples (`details.samples`). Page weight is not a timing and is
+page, and the median decides. The interaction measure is the exception: a fresh load has no click, so its one
+measure stands. The issue lists its samples (`details.samples`). Page weight is not a timing and is
 filed from one measurement. Every run records the machine's load (`summary.host`: `load_start`, `load_max`,
 `load_end`, `cpus`, `busy`). When the load per CPU is above 1.5, timing issues are filed as `info`, a notice
 `busy-host` says so, and the report has a line starting `HOST:`. On systems without a load average (Windows)
-`summary.host` is absent.
+`summary.host` is absent. A development server (php -S, Werkzeug, uvicorn, Vite, ...) also makes server response,
+paint, blocking and interaction timings `info`.
+
+#### Budgets
+
+A project can set its own limits in `leanqa.yml` (`budgets`, see the project file reference): `lcp_ms`, `fcp_ms`,
+`inp_ms`, `tbt_ms`, `cls`, `ttfb_ms`, `transfer_kb`, `requests` and `js_kb` (bytes of script on the wire, read from the
+run's request log; not judged, with a line in the run log and a notice, when `capture_network` is off). `paths` sets
+other limits for pages whose path matches a glob (`"/checkout*"`). A value over its budget is a **medium** issue
+titled "Over the LCP budget" (one title per metric) that names the value, the budget and where it comes from. A
+budget replaces the built-in threshold for that metric on that page, whether it passes or not: one metric, one
+finding. Budgeted timings are measured again and judged on the median, and are `info` on a busy machine or a
+development server, like the built-in ones; page weight, request count and `js_kb` are not timings. An unknown key
+under `budgets` is refused with the list of valid keys.
 
 ### `network`: how the page is sent (once per page)
 
@@ -345,6 +368,97 @@ requests settle.
 
 A click that leads to another page ends the check. What it cannot see (an image or a colour that changes) needs
 `ask_vision`.
+
+## Conditions (`throttle`, `offline`)
+
+How the app behaves on a slow phone, on a bad connection and with none. Neither is in the default checks: name
+`offline` in `checks`, ask for it in the goal ("does it work offline", "service worker", "connection drops"), or
+use the steps below. They need Chromium for the slowdowns; `offline` works on any engine.
+
+### `throttle`: slower network and CPU for the rest of a scenario
+
+A step, not a check. It changes the conditions until the next `throttle` step or the end of the scenario, when
+everything is put back (also when a step failed).
+
+```yaml
+- throttle: slow-3g                       # slow-3g | fast-3g | slow-4g | offline | none
+- throttle: {network: slow-4g, cpu: 4}    # cpu: how many times slower than this machine, 1 to 20
+- throttle: {latency_ms: 300, down_kbps: 800, up_kbps: 300, cpu: 6}   # your own numbers
+```
+
+| Preset | Latency | Down | Up |
+|---|---|---|---|
+| `slow-3g` | 400 ms | 400 kbit/s | 400 kbit/s |
+| `fast-3g` | 150 ms | 1.6 Mbit/s | 750 kbit/s |
+| `slow-4g` | 60 ms | 4 Mbit/s | 3 Mbit/s |
+| `offline` | no connection | | |
+
+The numbers follow the values the browsers' developer tools use for the same names. An unknown preset, or a `cpu`
+outside 1 to 20, is refused when the scenario is read. A `throttle` step replaces the earlier one (`{cpu: 6}` after
+`slow-3g` leaves the network unthrottled). While throttled, timings (LCP, load times) are not comparable with an
+unthrottled run; the run records the conditions (`{network, cpu}`) so the perf audit can say so.
+
+### Works offline (`offline`)
+
+Step `offline: [/pricing]` (no list: the open page), or `checks: [offline]`. For each page:
+
+1. The page is loaded, then the connection is cut and the page is reloaded.
+   - A service worker controls the page and it shows content: passes (the log says "works offline").
+   - The browser shows its own error page and the app has no service worker: this is normal for most sites, so it
+     is reported as **info** only: "The page does not work offline", with a line on what an offline fallback is.
+2. Back online and loaded again, the first control a click can safely use (the controls the click exploration
+   uses; never one whose label changes data, a submit, a dialog opener or a link away) is clicked with the connection
+   cut, and LeanQA waits two seconds.
+
+| Finding | Kind | Severity | False positives? |
+|---|---|---|---|
+| The page does not work offline | network | info | No: it describes what happened |
+| The page breaks when the connection drops (an uncaught error, or a blank main area, after the click) | network | low | A page that fails loudly on purpose, rare. A visible message ("You are offline") passes. |
+
+A page with no safe control skips the second half; the coverage says why (`offline:in-page`). The connection is
+always put back, also when the check fails.
+
+## Code weight (`unused_code`, `memory`)
+
+Both read what Chromium knows (the DevTools protocol), so on another browser they are skipped with "not measurable
+on this browser" and file nothing. Neither is in the default checks: name them in `checks`, in the goal ("unused
+code", "bundle size", "memory leak"), or use the steps.
+
+### Code a page does not use (`unused_code`)
+
+Step `unused_code: [/, /shop]` (no list: the open page). Each page is loaded with code coverage on, the network is
+waited for, and the page is scrolled once to the bottom so lazy code runs. For every script and style sheet
+the page loads from a file, LeanQA counts how many characters ran (for scripts: the function and block ranges V8
+reports, the innermost range deciding; for CSS: the rules some element matched). Only files on the page's own host
+count towards a finding; other hosts are listed apart in the details (`other_hosts`).
+
+| Finding | Kind | Severity |
+|---|---|---|
+| N KB of JavaScript is loaded but not used on this page: at least 150 KB unused and at least half of the page's own JavaScript | perf | low, medium from 500 KB |
+| N KB of CSS is loaded but not used on this page: at least 50 KB unused and at least 60% of the page's own CSS | perf | low |
+
+The details list up to 8 files, worst first, with total, unused and unused percent. The run summary has
+`code_weight` per page (`{js: {total, unused}, css: {total, unused}}`, own files). False positives: code that a
+click, a route change or a later visit needs counts as unused, because only the load and one scroll are watched.
+Inline scripts and styles are not weighed.
+
+### Memory over repeated visits (`memory`)
+
+Step `memory: {path: /list, rounds: 5}` (rounds 1 to 10, default 5; no path: the open page). The page is opened,
+a garbage collection is forced and the JavaScript heap is read; then, `rounds` times, the page is left for the
+start page and opened again by address (no clicks, no forms), with a garbage collection and a reading each time.
+`mode: spa` stays in one document instead: each visit is a click on the first safe control of the page, which a
+single-page app answers by redrawing a view. DOM nodes and event listeners are read as well.
+
+| Finding | Kind | Severity |
+|---|---|---|
+| Memory grows each time the page is opened (N MB after R visits): from the first to the last reading the heap grew at least 10 MB and at least 50%, and rose (by more than 1 MB) in most of the visits | perf | low, medium from 50 MB |
+
+A single-page app that keeps state on purpose (a cache, a store filled once) grows once and stays level: that is
+why a single jump is not enough, and the heap must keep rising. The readings (`heap_mb`, `dom_nodes`,
+`event_listeners`, one per visit) are in the issue's details and, for every page measured, in the run summary under
+`memory`. False positives: an app that fills a cache on each of its first few visits, and a page whose
+first visits warm up code (try more `rounds`).
 
 ## Console errors (`console`)
 

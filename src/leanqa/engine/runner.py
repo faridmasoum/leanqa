@@ -21,7 +21,7 @@ from ..scenarios.model import SCOPED_TEXT, SECRET_FIELD, VIEWPORTS, Scenario, St
 from . import auth, fields, hostload, human, js, overlays, sidefx, steps
 from .auth import session_ended
 from .browser import BrowserManager, BrowserSession
-from .checks import flows
+from .checks import flows, weight
 from .checks.forms import forms_allowed, fuzz_forms
 from .checks.monitor import PageMonitor
 from .checks.page import audit_page
@@ -40,7 +40,8 @@ from .netlog import NetLog
 from .network import NetworkGuard
 
 NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
-NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision"}
+NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision",
+              "offline", "unused_code", "memory", "inspect"}
 
 
 class StepFailed(Exception):
@@ -738,9 +739,10 @@ def _coverage_summary(ctx: RunContext) -> dict[str, Any]:
 
 # Steps that run a check of the same name (scope.STEP_CHECKS): a step never reached explains a check that never ran.
 STEP_CHECK_ACTIONS = {"keyboard_nav": "keyboard", "slow_network": "slow_network", "nav_resilience": "nav_resilience",
-                      "not_found": "not_found", "fuzz_forms": "forms"}
+                      "not_found": "not_found", "fuzz_forms": "forms", "offline": "offline",
+                      "unused_code": "unused_code", "memory": "memory"}
 # Checks that record on every page they run on (ctx.cover), so "no record anywhere" means they never ran.
-RECORDED_CHECKS = (*scoping.PAGE_AUDITS, "clicks", "forms", "keyboard", "flicker")
+RECORDED_CHECKS = (*scoping.PAGE_AUDITS, "clicks", "forms", "keyboard", "flicker", "offline", "unused_code", "memory")
 
 
 def _never_ran(ctx: RunContext) -> dict[str, str]:
@@ -1228,6 +1230,8 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         **({"audits": list(ctx.project_settings["audits"])} if ctx.project_settings.get("audits") is not None
            else {}),
         **({"api": ctx.api_checks.summary()} if ctx.api_checks is not None else {}),
+        **({"code_weight": ctx.code_weight} if ctx.code_weight else {}),  # unused_code: own JS and CSS per page
+        **({"memory": ctx.memory_readings} if ctx.memory_readings else {}),  # memory: heap readings per page
         **({"api_access": ctx.api_access} if ctx.api_access else {}),
         "blocked": ctx.guard.summary() if ctx.guard is not None else [],
         **({"network": ctx.netlog.summary()} if getattr(ctx, "netlog", None) is not None else {}),
@@ -1544,6 +1548,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 fingerprint=f"assertion|{scenario.name}|setup",
             )
     finally:
+        await flows.reset_conditions(ctx)  # a throttle step lasts to the end of its scenario, also a failed one
         trace = ""
         if tracing:
             try:
@@ -2086,6 +2091,13 @@ def _moved_from(ctx: RunContext, url: str, expected: str) -> str:
     return next((urlsplit(c).path.rstrip("/") or "/" for c in candidates if names(c)), "")
 
 
+def _flow_urls(ctx: RunContext, page: Page, value: Any) -> list[str]:
+    """The pages a flow check (offline, unused_code) runs on: the paths the step lists, else the open page."""
+    if isinstance(value, list) and value:
+        return [ctx.resolve(str(path)) for path in value]
+    return [page.url if page.url.startswith("http") and ctx.same_origin(page.url) else ctx.resolve("/")]
+
+
 async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor,
                    record: dict[str, Any] | None = None) -> str:
     """Perform one step. Returns a short note (for example how an element was healed). ``record`` is the step's
@@ -2607,6 +2619,14 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             await flows.not_found(page, ctx, monitor)
         case "slow_network":
             await flows.slow_network(page, ctx, page.url if ctx.same_origin(page.url) else ctx.resolve("/"))
+        case "throttle":
+            await flows.throttle(page, ctx, value)
+        case "offline":
+            await flows.offline(page, ctx, monitor, _flow_urls(ctx, page, value))
+        case "unused_code":
+            await weight.unused_code(page, ctx, _flow_urls(ctx, page, value))
+        case "memory":
+            await weight.memory(page, ctx, value if isinstance(value, dict) else {})
         case "nav_resilience":
             urls = [e["url"] for e in ctx.sitemap.values() if e.get("status", 200) < 400][:2]
             if len(urls) < 2:
@@ -3215,7 +3235,7 @@ async def _unblocked(page: Page, ctx: RunContext, act: Any) -> None:
 
 # Steps that look at many pages: an exception on one of them is reported as an issue, not as this step failing.
 WIDE_STEPS = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "not_found", "slow_network", "nav_resilience",
-              "ask_vision", "ask_agent"}
+              "ask_vision", "ask_agent", "offline", "unused_code", "memory"}
 MAIN_EMPTY_JS = r"""() => {
   const main = document.querySelector('main, [role=main], #root, #app, #wpbody-content, .wrap');
   if (!main) return '';

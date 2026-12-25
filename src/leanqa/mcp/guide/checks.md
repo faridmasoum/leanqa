@@ -20,6 +20,10 @@ Flow checks (their own steps):
 - forms: empty, invalid, hostile (XSS) and double submissions; field rules. Needs consent (approve_side_effects, or it asks).
 - keyboard: Tab order, focus traps, visible focus.
 - slow_network: the page on a slow mobile connection.
+- offline: the page with the connection cut: works offline (service worker), or info; breaks when a click fetches offline (low).
+- unused_code: JavaScript and CSS a page loads but does not run (Chromium coverage), per file.
+- memory: the page opened again and again; memory that keeps growing after garbage collection.
+These three are not in the default set: name them in checks=[...], or use the steps. The step throttle: slow-3g | fast-3g | slow-4g | offline, or {network, cpu: 1-20}, slows the rest of a scenario; speed findings made under it say so.
 - nav_resilience: back, forward and reload in the middle of a journey.
 - not_found: how the site answers an address that does not exist.
 - api: the app's own API calls: errors, leaked stack traces or secrets, answers without sign-in.

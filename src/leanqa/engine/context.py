@@ -121,6 +121,13 @@ class RunContext:
     throttled_until: float = 0.0  # the app answered 429: no new page before this time
     throttle_wait_s: float = 0.0  # the longest wait the app asked for (Retry-After, or retry_after in its answer)
     throttle_url: str = ""
+    # The throttle step (not the 429 back-off above): {network, cpu} while the scenario runs on a slowed network
+    # or CPU, else None. The perf audit reads it, because timings taken throttled are not comparable.
+    conditions: dict[str, Any] | None = None
+    conditions_cdp: Any = None  # the DevTools session that holds those conditions (flows.throttle)
+    conditions_context: Any = None  # the browser context cut off by throttle: offline (service workers included)
+    code_weight: dict[str, dict[str, Any]] = field(default_factory=dict)  # page path -> js/css total and unused bytes
+    memory_readings: dict[str, dict[str, Any]] = field(default_factory=dict)  # page path -> heap readings per visit
     extra_delay_ms: int = 0  # added after the app rate-limited the test
     calm_pages: int = 0  # pages in a row without being rate-limited: the extra delay is halved every few
     client_address: str = ""  # the current conversation's address (network.client_address), "" = none

@@ -421,7 +421,8 @@ test_website(url, paths=["/checkout", "/cart"], checks=["forms", "a11y", "api"],
 - `paths`: pages to test; `/admin` also covers what is under it, `/orders/:id` one level. Nothing else is
   opened, and routes outside the paths are not reported as untested.
 - `checks`: any of `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`, `network`,
-  `clicks`, `forms`, `keyboard`, `slow_network`, `nav_resilience`, `not_found`, `api`, `mobile`, `tablet`.
+  `clicks`, `forms`, `keyboard`, `slow_network`, `nav_resilience`, `not_found`, `api`, `mobile`, `tablet`;
+  not run unless named: `offline`, `unused_code`, `memory`.
   Default: every page check plus `clicks`, `forms`, `keyboard` and `api`; without `approve_side_effects`,
   `forms` is left out unless named. `checks=["scenarios"]` (also
   `"none"` or `[]`) runs only the scenarios you pass, with no audit. Console errors and failed requests are

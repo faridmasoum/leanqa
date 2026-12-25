@@ -254,6 +254,25 @@ HELPERS = r"""
     new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) q.cls += e.value; })
       .observe({ type: 'layout-shift', buffered: true });
   } catch (e) {}
+  // Speed measures read by PERF. null means "the browser does not give it (yet)", never 0.
+  q.fcp = null; q.longtasks = null; q.inp = null;
+  try {
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) if (e.name === 'first-contentful-paint') q.fcp = e.startTime;
+    }).observe({ type: 'paint', buffered: true });
+  } catch (e) {}
+  try {
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) if (q.longtasks.length < 2000) q.longtasks.push({ s: e.startTime, d: e.duration });
+    }).observe({ type: 'longtask', buffered: true });
+    q.longtasks = [];
+  } catch (e) {}
+  try {
+    // Only entries of a real interaction (click, key press) have an interactionId; the slowest one is kept.
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) if (e.interactionId > 0 && e.duration > (q.inp || 0)) q.inp = e.duration;
+    }).observe({ type: 'event', buffered: true, durationThreshold: 16 });
+  } catch (e) {}
   Object.defineProperty(window, '__leanqa', { value: q, enumerable: false, configurable: false });
 })();
 """
@@ -303,7 +322,11 @@ HEAL_CANDIDATES = r"""
 PERF = r"""
 () => new Promise((resolve) => {
   const q = window.__leanqa || {};
-  setTimeout(() => {
+  const paintEntry = () => {
+    const e = performance.getEntriesByName('first-contentful-paint')[0];
+    return e ? e.startTime : null;
+  };
+  const read = () => {
     const nav = performance.getEntriesByType('navigation')[0] || {};
     const res = performance.getEntriesByType('resource');
     let bytes = nav.transferSize || 0;
@@ -313,17 +336,44 @@ PERF = r"""
       if ((r.transferSize || 0) > 300 * 1024) heavy.push({ url: r.name, kb: Math.round(r.transferSize / 1024) });
     }
     heavy.sort((a, b) => b.kb - a.kb);
+    const fcp = q.fcp != null ? q.fcp : paintEntry();
+    // Total blocking time: what long tasks kept the page from answering after the first paint (all of them when
+    // the first paint is unknown).
+    let tasks = null, taskMax = null, tbt = null;
+    if (Array.isArray(q.longtasks)) {
+      tasks = q.longtasks.length; taskMax = 0; tbt = 0;
+      for (const t of q.longtasks) {
+        taskMax = Math.max(taskMax, t.d);
+        if (fcp === null || t.s >= fcp) tbt += Math.max(t.d - 50, 0);
+      }
+    }
+    const heap = performance.memory && performance.memory.usedJSHeapSize;
     resolve({
       ttfb: Math.round(nav.responseStart || 0),
       dom_content_loaded: Math.round(nav.domContentLoadedEventEnd || 0),
       load: Math.round(nav.loadEventEnd || 0),
       lcp: Math.round(q.lcp || 0),
       cls: Math.round((q.cls || 0) * 1000) / 1000,
+      fcp: fcp === null ? null : Math.round(fcp),
+      long_tasks: tasks,
+      long_task_max: taskMax === null ? null : Math.round(taskMax),
+      tbt: tbt === null ? null : Math.round(tbt),
+      inp: q.inp ? Math.round(q.inp) : null,  // null: nothing was clicked or typed, which is not "fast"
+      js_heap_mb: heap ? Math.round(heap / 104857.6) / 10 : null,
       requests: res.length + 1,
       transfer_kb: Math.round(bytes / 1024),
       dom_nodes: document.getElementsByTagName('*').length,
       heavy: heavy.slice(0, 5),
     });
+  };
+  setTimeout(() => {
+    // A page that paints late (or never) has no first paint yet: wait a little for it, never for good.
+    const until = performance.now() + 3000;
+    const wait = () => {
+      if (q.fcp != null || paintEntry() !== null || performance.now() > until) read();
+      else setTimeout(wait, 100);
+    };
+    wait();
   }, 250);
 })
 """

@@ -227,6 +227,36 @@ class RoutesSpec(_Strict):
     params_file: str = ""  # JSON written by setup, in the same shape as ``params`` (relative to the project)
 
 
+class BudgetLimits(_Strict):
+    """Limits for the speed audit; each one is optional. A value over its limit is a medium issue, and the limit
+    replaces LeanQA's built-in threshold for that metric on that page."""
+    lcp_ms: float | None = Field(default=None, gt=0)  # largest contentful paint
+    fcp_ms: float | None = Field(default=None, gt=0)  # first contentful paint
+    inp_ms: float | None = Field(default=None, gt=0)  # interaction to next paint (only when something was clicked)
+    tbt_ms: float | None = Field(default=None, ge=0)  # total blocking time
+    cls: float | None = Field(default=None, ge=0)  # layout shift
+    ttfb_ms: float | None = Field(default=None, gt=0)  # time to first byte
+    transfer_kb: float | None = Field(default=None, gt=0)  # bytes the page transferred
+    requests: float | None = Field(default=None, gt=0)  # number of requests
+    js_kb: float | None = Field(default=None, gt=0)  # bytes of script on the wire (needs the run's request log)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known_keys(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            valid = list(cls.model_fields)
+            unknown = [str(k) for k in data if k not in cls.model_fields]
+            if unknown:
+                raise ValueError(f"unknown budget key {', '.join(repr(k) for k in unknown)}; the keys are "
+                                 f"{', '.join(valid)}")
+        return data
+
+
+class BudgetsSpec(BudgetLimits):
+    # Other limits for some pages: a glob on the path ("/checkout*") -> limits that replace the general ones there
+    paths: dict[str, BudgetLimits] = Field(default_factory=dict)
+
+
 class ReportSpec(_Strict):
     min_severity: Literal["critical", "high", "medium", "low", "info"] = "info"
     fail_on: Literal["", "critical", "high", "medium", "low", "info"] = ""
@@ -249,6 +279,7 @@ class ProjectFile(_Strict):
     commands: CommandsSpec = Field(default_factory=CommandsSpec)
     shared: SharedSpec = Field(default_factory=SharedSpec)
     load: LoadSection = Field(default_factory=LoadSection)
+    budgets: BudgetsSpec = Field(default_factory=BudgetsSpec)
     # Other addresses of the same app (a public tunnel next to localhost): the pages a run opened signed out are
     # opened there too, and buttons or links shown on one host only are reported (a license tied to one host).
     also_hosts: list[str] = Field(default_factory=list)
@@ -616,6 +647,18 @@ scope:
                                   # SEO, speed) are "site" whenever a scope is declared. Every issue in every export
                                   # carries origin (own | third_party | site) and third_party: true|false; only own
                                   # issues count for pass/fail.
+budgets:                    # limits for the speed audit (all optional); a value over its limit is a medium issue,
+  lcp_ms: 2500              # and the limit replaces LeanQA's own threshold for that metric on that page
+  fcp_ms: 1800
+  inp_ms: 200               # judged only on a page where something was clicked or typed
+  tbt_ms: 300
+  cls: 0.1
+  ttfb_ms: 800
+  transfer_kb: 1500
+  requests: 80
+  js_kb: 400                # script bytes on the wire, from the run's request log (capture_network not off)
+  paths:                    # other limits for some pages: globs on the path
+    "/checkout*": {lcp_ms: 3000}
 load:                       # load and stress tests (get_load_test_format)
   allow_hosts: [staging.example.com]        # hosts outside this machine that may receive load
   profiles: {peak: {kind: load, users: 50, duration_s: 300, thresholds: {p95_ms: 800}}}

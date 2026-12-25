@@ -116,6 +116,14 @@ Smart steps  - crawl: {max_pages: 25, depth: 3}   visit every reachable page and
              - keyboard_nav         tab through the page like a keyboard-only user
              - not_found            how the site answers an unknown address
              - slow_network         first render on a slow connection
+             - throttle: slow-3g    slower network and CPU for the rest of the scenario (slow-3g, fast-3g, slow-4g,
+                         offline, none; or {network: slow-4g, cpu: 4}, {latency_ms: 300, down_kbps: 800, cpu: 6}:
+                         cpu is a slowdown from 1 to 20). Page timings taken meanwhile are marked throttled.
+             - offline: [/pricing]  the page opened with no connection (a service worker may serve it: otherwise an
+                                    info note), then one safe in-page action while offline must not break it
+             - unused_code: [/]     JavaScript and CSS a page loads but never runs (Chromium only)
+             - memory: {path: /list, rounds: 5, mode: spa}   the JS heap after each visit: does it keep growing?
+                                    (Chromium only; mode: spa clicks an in-page control instead of reloading)
              - nav_resilience       back, forward and reload
 Vision       - ask_vision: "yes/no question about how the page looks"   (needs a vision model; else skipped)
 Agent        - ask_agent: {kind: db_query, question: "How many orders does user demo have?", expect: "3"}

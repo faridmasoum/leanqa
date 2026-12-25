@@ -239,6 +239,29 @@ Every route that was not tested gets a reason: `needs_signin`, `needs another ro
   A run with nothing new answers in a few lines.
 - `report.min_severity` keeps lower findings out of the default answer; `list_issues` still shows them.
 
+## Speed budgets
+
+```yaml
+budgets:                # every key is optional
+  lcp_ms: 2500
+  fcp_ms: 1800
+  inp_ms: 200           # judged only on a page where something was clicked or typed
+  tbt_ms: 300
+  cls: 0.1
+  ttfb_ms: 800
+  transfer_kb: 1500
+  requests: 80
+  js_kb: 400            # bytes of script on the wire, from the run's request log (capture_network not off)
+  paths:                # other limits for pages whose path matches a glob
+    "/checkout*": {lcp_ms: 3000}
+```
+
+A value over its budget is a medium `perf` issue ("Over the LCP budget", "Over the page weight budget", ...) that
+names the value, the budget and where the budget comes from. A budget replaces LeanQA's own threshold for that
+metric on that page. Timings are measured again and are `info` on a busy machine or a development server, as the
+built-in ones are. An unknown key under `budgets` (or under a `paths` entry) is refused with the list of valid keys.
+See [checks](checks.md#budgets).
+
 ## Testing only what changed
 
 `run_project(..., changed_files=[...])` or `leanqa run --changed a.php b.vue` / `--since main` maps

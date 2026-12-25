@@ -7,12 +7,12 @@ import re
 import unicodedata
 from typing import Any
 
-from .model import VIEWPORTS, Scenario, Step, Target
+from .model import BYTES_PER_KBIT, VIEWPORTS, Scenario, Step, Target, resolve_throttle
 
 log = logging.getLogger("leanqa.export")
 
 SMART = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "not_found", "slow_network", "nav_resilience", "ask_vision",
-         "ask_agent"}
+         "ask_agent", "offline", "unused_code", "memory"}
 
 
 def _comment(text: Any) -> str:
@@ -123,6 +123,19 @@ def _code(step: Step) -> str:
             return f"page.set_viewport_size({size!r})"
         case "screenshot":
             return f"page.screenshot(path={str(value or 'screenshot') + '.png'!r})"
+        case "throttle":
+            # One line (the exported test indents line by line); Chromium only, like the step itself.
+            spec = resolve_throttle(value)
+
+            def speed(kbps: float | None) -> int:
+                return -1 if kbps is None else int(kbps * BYTES_PER_KBIT)
+
+            network = {"offline": spec["offline"], "latency": spec["latency_ms"],
+                       "downloadThroughput": speed(spec["down_kbps"]), "uploadThroughput": speed(spec["up_kbps"])}
+            return ("cdp = page.context.new_cdp_session(page); "
+                    f"cdp.send('Network.emulateNetworkConditions', {network!r}); "
+                    f"cdp.send('Emulation.setCPUThrottlingRate', {{'rate': {spec['cpu']:g}}})  "
+                    "# Chromium only; set both back to unlimited and 1 to end it")
         case "inspect":
             return "# inspect: LeanQA saves the page's markup, text, outline, speed numbers and storage here"
         case "expect_text" if step.target is not None:

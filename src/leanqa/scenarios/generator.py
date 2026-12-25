@@ -81,6 +81,29 @@ SMART_PACKS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Packs only a goal can ask for, by words (they are not in SMART_PACKS: a run without a goal, and a goal that asks
+# for everything, never runs them; their checks need Chromium and are opt-in).
+OPT_IN_PACKS: dict[str, dict[str, Any]] = {
+    "offline": {
+        "name": "Works without a connection",
+        "description": "Opens the home page with the connection cut and clicks one safe control while offline: a "
+                       "service worker may serve the page, and a failed request must not break it.",
+        "tags": ["smart", "offline"],
+        "steps": [{"offline": ["/"]}],
+    },
+    "unused_code": {
+        "name": "Unused JavaScript and CSS",
+        "description": "Loads the home page with code coverage on and lists what the page downloads but never runs.",
+        "tags": ["smart", "perf"],
+        "steps": [{"unused_code": ["/"]}],
+    },
+    "memory": {
+        "name": "Memory over repeated visits",
+        "description": "Opens the home page several times and reads the JavaScript heap after each visit.",
+        "tags": ["smart", "perf"],
+        "steps": [{"memory": {"path": "/"}}],
+    },
+}
 # What a goal says when it asks for forms by name ("test the contact form validation").
 FORMS_PATTERN = r"\bforms?\b|validation|xss|inject|sanitiz|input (fields?|validation)"
 # Words in a plain-language request -> which packs / audits answer it. Checked before any model is asked, on the
@@ -102,6 +125,9 @@ GOAL_KEYWORDS: list[tuple[str, list[str], list[str]]] = [
     (r"console|javascript error|js error|exception|network (error|request)|failed requests?|5\d\d", [], []),
     (r"keyboard|focus|tab order", ["keyboard"], []),
     (r"back button|reload|refresh|history", ["resilience"], []),
+    (r"offline|no connection|connection (drops?|lost)|lose the connection|\bpwa\b|service worker", ["offline"], []),
+    (r"unused|dead code|bundle size|coverage of (the )?code|code coverage", ["unused_code"], []),
+    (r"\bmemory\b|\bleak|\bheap\b", ["memory"], []),
 ]
 EVERYTHING = re.compile(r"everything|full|complete|whole|entire|all (the )?(tests|checks|pages)|smoke|sanity|regression|"
                         r"end.to.end|e2e|thorough|comprehensive|health", re.I)
@@ -154,7 +180,8 @@ def default_scenarios(analysis: dict[str, Any]) -> list[dict[str, Any]]:
 
 # What a goal's packs are called as checks (see scenarios.scope.CHECKS); its audits have the same names there.
 PACK_CHECKS = {"keyboard": "keyboard", "slow": "slow_network", "mobile": "mobile", "tablet": "tablet",
-               "forms": "forms", "not_found": "not_found", "resilience": "nav_resilience"}
+               "forms": "forms", "not_found": "not_found", "resilience": "nav_resilience", "offline": "offline",
+               "unused_code": "unused_code", "memory": "memory"}
 
 
 def checks_for_goal(goal: str) -> list[str]:
@@ -198,7 +225,7 @@ def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
         label = ", ".join(audits) if audits else "console and network errors"
         scenarios.append(Scenario.from_dict({"name": f"Explore the site: {label}", "tags": ["smart", "goal"],
                                              "steps": [{"crawl": crawl}]}))
-    scenarios += [Scenario.from_dict(SMART_PACKS[key]) for key in packs]
+    scenarios += [Scenario.from_dict(SMART_PACKS.get(key) or OPT_IN_PACKS[key]) for key in packs]
     if not scenarios and not needs_flow:
         # A goal that names nothing known audits the page it points at, not the whole site (round 14: a goal
         # about one storefront became "Explore every page"). The full audit is for an empty goal.
@@ -209,7 +236,7 @@ def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
 
 def pack_key(name: str) -> str:
     """The smart pack a scenario of that name is ("" for any other)."""
-    return next((key for key, pack in SMART_PACKS.items() if pack["name"] == name), "")
+    return next((key for key, pack in {**SMART_PACKS, **OPT_IN_PACKS}.items() if pack["name"] == name), "")
 
 
 def pack_dropped(origin: str, skipped: list[str]) -> bool:

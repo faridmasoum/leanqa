@@ -62,7 +62,7 @@ Target: {role: button, name: Sign in} | {label: Email} | {placeholder: ...} | {t
 
 There is no assert_* step: the checks are the expect_* steps and wait_for. Other steps (hover, dblclick, upload, back,
 reload, viewport, expect_value, expect_title, expect_response, reload_keeps, command, fuzz_forms, keyboard_nav,
-not_found, slow_network, nav_resilience, stripe_test_pay, ask_vision) and scenario keys (role, setup, teardown, each,
+not_found, slow_network, offline, unused_code, memory, throttle, inspect, nav_resilience, stripe_test_pay, ask_vision) and scenario keys (role, setup, teardown, each,
 variables, viewport, fresh) are in get_scenario_format.
 
 ## Secrets

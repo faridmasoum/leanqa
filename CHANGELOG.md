@@ -10,6 +10,14 @@ change below only adds to it.
 ## [Unreleased]
 
 ### Added
+- The speed audit measures first contentful paint, total blocking time, interaction to next paint (after a click
+  or a key press), long tasks and the JS heap, each re-measured and judged on the median like LCP.
+- `budgets:` in `leanqa.yml` sets a project's own limits (LCP, FCP, INP, TBT, CLS, TTFB, page weight, request
+  count, script size), also per path pattern. A budget replaces the built-in limit for its metric.
+- The scenario step `throttle` (`slow-3g`, `fast-3g`, `slow-4g`, `offline`, or a CPU slowdown) slows the rest of a
+  scenario; speed findings made under it say so and are kept apart from normal ones.
+- Opt-in checks `offline` (works offline, or breaks when the connection drops), `unused_code` (JavaScript and CSS
+  loaded but not run, per file) and `memory` (memory that keeps growing as a page is opened again and again).
 - `inspect_page(url)` (MCP) looks at one page the way a browser's developer tools do, read-only: title and
   structure, speed numbers, every request, console messages, the names and flags of cookies and storage keys
   (never their values), and files with the markup, the visible text, the accessibility outline and a screenshot.

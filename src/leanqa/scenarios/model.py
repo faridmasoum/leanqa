@@ -73,6 +73,10 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "keyboard_nav": (False, True),
     "not_found": (False, True),
     "slow_network": (False, True),
+    "throttle": (False, True),  # slower network and CPU for the rest of the scenario (or offline)
+    "offline": (False, True),  # the page with the connection cut: reload, then an in-page action
+    "unused_code": (False, True),  # JavaScript and CSS a page loads but never runs (Chromium)
+    "memory": (False, True),  # the JavaScript heap after each visit of a page (Chromium)
     "nav_resilience": (False, True),
     "ask_vision": (False, True),
     # handed to the coding agent behind the run (see leanqa.mcp.protocol)
@@ -398,7 +402,136 @@ def _text_scope(action: str, body: dict[str, Any]) -> tuple[Target, Any]:
     return target, body.get("text")
 
 
+# The network presets of the throttle step. They follow the values the browsers' developer tools use for the same
+# names (latency in ms, speeds in kbit/s; "offline" has none). Kept in one place: the throttle step, the slow_network
+# check and the docs read this dict, so a preset is never described with numbers other than the ones applied.
+NETWORK_PRESETS: dict[str, dict[str, Any]] = {
+    "slow-3g": {"latency_ms": 400, "down_kbps": 400, "up_kbps": 400},
+    "fast-3g": {"latency_ms": 150, "down_kbps": 1600, "up_kbps": 750},
+    "slow-4g": {"latency_ms": 60, "down_kbps": 4000, "up_kbps": 3000},
+    "offline": {"offline": True},
+    "none": {},
+}
+BYTES_PER_KBIT = 128  # one kbit/s in bytes per second, counted the way the browsers' developer tools count it
+CPU_SLOWDOWN_RANGE = (1, 20)  # throttle cpu: how many times slower than this machine (CDP setCPUThrottlingRate)
+THROTTLE_KEYS = ("network", "cpu", "latency_ms", "down_kbps", "up_kbps")
+CUSTOM_NETWORK_KEYS = ("latency_ms", "down_kbps", "up_kbps")
+MAX_MEMORY_ROUNDS = 10
+MEMORY_MODES = ("navigate", "spa")
+
+
+def _number(action: str, key: str, value: Any, *, minimum: float, strict: bool = False) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{action} {key} needs a number, got {value!r}")
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{action} {key} needs a number, got {value!r}") from None
+    if number < minimum or (strict and number == minimum):
+        raise ValueError(f"{action} {key} must be {'above' if strict else 'at least'} {minimum:g}, got {number:g}")
+    return number
+
+
+def resolve_throttle(value: Any) -> dict[str, Any]:
+    """What a throttle step asks for, as numbers: ``{network, offline, latency_ms, down_kbps, up_kbps, cpu}``.
+    ``network`` names the preset ("custom" for given numbers, "none" for an unthrottled network); ``down_kbps`` and
+    ``up_kbps`` are None for unlimited; ``cpu`` is the slowdown factor (1 = none). Raises ValueError, saying what
+    is wrong and what is accepted."""
+    presets = ", ".join(NETWORK_PRESETS)
+    if isinstance(value, str):
+        value = {"network": value}
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"throttle needs a preset ({presets}) or {{network: PRESET, cpu: 1-{CPU_SLOWDOWN_RANGE[1]}}} "
+                         "or {latency_ms, down_kbps, up_kbps, cpu}")
+    unknown = [k for k in value if k not in THROTTLE_KEYS]
+    if unknown:
+        raise ValueError(f"throttle does not know {', '.join(map(str, unknown))}{did_you_mean(unknown[0], THROTTLE_KEYS)}; "
+                         f"it takes {', '.join(THROTTLE_KEYS)}")
+    custom = [k for k in CUSTOM_NETWORK_KEYS if value.get(k) is not None]
+    if value.get("network") is not None and custom:
+        raise ValueError(f"throttle takes a network preset or custom numbers ({', '.join(CUSTOM_NETWORK_KEYS)}), "
+                         "not both")
+    network = {"offline": False, "latency_ms": 0.0, "down_kbps": None, "up_kbps": None}
+    label = "none"
+    if value.get("network") is not None:
+        label = str(value["network"]).strip().lower().replace("_", "-").replace(" ", "-")
+        if label not in NETWORK_PRESETS:
+            raise ValueError(f"throttle network {str(value['network'])!r} is not a preset"
+                             f"{did_you_mean(label, NETWORK_PRESETS)}; the presets are {presets}")
+        network.update(NETWORK_PRESETS[label])
+    elif custom:
+        label = "custom"
+        network["latency_ms"] = _number("throttle", "latency_ms", value.get("latency_ms", 0), minimum=0)
+        for key in ("down_kbps", "up_kbps"):
+            if value.get(key) is not None:
+                network[key] = _number("throttle", key, value[key], minimum=0, strict=True)
+    cpu = 1.0
+    if value.get("cpu") is not None:
+        low, high = CPU_SLOWDOWN_RANGE
+        cpu = _number("throttle", "cpu", value["cpu"], minimum=low)
+        if cpu > high:
+            raise ValueError(f"throttle cpu is a slowdown factor from {low} to {high} (6 = six times slower than "
+                             f"this machine), got {cpu:g}")
+    return {"network": label, **network, "cpu": cpu}
+
+
+def _throttle_value(value: Any) -> Any:
+    """The throttle value as it is stored (and written back by to_yaml): checked, otherwise as given."""
+    resolve_throttle(value)
+    return value.strip().lower() if isinstance(value, str) else dict(value)
+
+
+def _paths_value(action: str, value: Any) -> list[str]:
+    """offline / unused_code: no value (the page the scenario is on), a path, or a list of paths."""
+    if isinstance(value, dict):
+        unknown = set(value) - {"paths", "path"}
+        if unknown:
+            raise ValueError(f"{action} takes a list of paths: {action}: [/pricing, /about] (or none: the open page)")
+        value = value.get("paths", value.get("path"))
+    if value in (None, ""):
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(p, str) and p.strip().startswith(("/", "http")) for p in value):
+        raise ValueError(f"{action} takes a list of paths: {action}: [/pricing, /about] (or none: the open page)")
+    return [p.strip() for p in value[:20]]
+
+
+def _memory_value(value: Any) -> dict[str, Any]:
+    """memory: {path, rounds, mode}: all optional."""
+    if isinstance(value, str):
+        value = {"path": value}
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError("memory takes {path: /list, rounds: 5, mode: navigate|spa}, or nothing")
+    unknown = set(value) - {"path", "rounds", "mode"}
+    if unknown:
+        raise ValueError(f"memory does not know {', '.join(sorted(map(str, unknown)))}; it takes path, rounds and mode")
+    out: dict[str, Any] = {}
+    if value.get("path") not in (None, ""):
+        out["path"] = str(value["path"]).strip()
+    if value.get("rounds") is not None:
+        rounds = _number("memory", "rounds", value["rounds"], minimum=1)
+        if rounds != int(rounds) or rounds > MAX_MEMORY_ROUNDS:
+            raise ValueError(f"memory rounds is a whole number from 1 to {MAX_MEMORY_ROUNDS}, got {value['rounds']!r}")
+        out["rounds"] = int(rounds)
+    if value.get("mode") is not None:
+        mode = str(value["mode"]).strip().lower()
+        if mode not in MEMORY_MODES:
+            raise ValueError(f"memory mode is navigate (leave the page and come back) or spa (click an in-page link "
+                             f"that redraws the view), got {value['mode']!r}")
+        out["mode"] = mode
+    return out
+
+
 def _check_value(action: str, value: Any) -> Any:
+    if action == "throttle":
+        return _throttle_value(value)
+    if action in ("offline", "unused_code"):
+        return _paths_value(action, value)
+    if action == "memory":
+        return _memory_value(value)
     if action == "wait":
         if value is None or isinstance(value, str) and "${" in value:
             return value  # no value: the default pause; ${name}: checked when it is filled in

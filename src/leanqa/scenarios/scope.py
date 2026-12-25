@@ -30,6 +30,10 @@ CHECKS: dict[str, str] = {
     "forms": "empty, invalid, hostile (XSS) and double submissions; field rules; a valid submission. Needs consent",
     "keyboard": "Tab order, focus traps, visible focus",
     "slow_network": "the page on a slow mobile connection",
+    "offline": "the page with the connection cut: opened offline, then an in-page action that fetches. Opt-in",
+    "unused_code": "JavaScript and CSS the page loads but never runs, own files and third-party apart "
+                   "(Chromium). Opt-in",
+    "memory": "the JavaScript heap after each of several visits: does it keep growing? (Chromium). Opt-in",
     "nav_resilience": "back, forward and reload in the middle of the journey",
     "not_found": "how the site answers an address that does not exist",
     "api": "the app's own API calls: errors, leaked stack traces or secrets, answers without sign-in",
@@ -49,6 +53,9 @@ CHECK_HINTS = {
     "requests": "network", "accessibility": "a11y", "axe": "a11y", "contrast": "a11y", "responsive": "layout",
     "performance": "perf", "speed": "perf", "lighthouse": "perf", "tab": "keyboard", "focus": "keyboard",
     "headers": "security", "security_headers": "security", "broken_links": "links", "404": "not_found",
+    "pwa": "offline", "service_worker": "offline", "no_connection": "offline", "leak": "memory",
+    "memory_leak": "memory", "heap": "memory", "dead_code": "unused_code", "bundle_size": "unused_code",
+    "code_coverage": "unused_code",
 }
 DEFAULT_CHECKS = (*PAGE_AUDITS, "clicks", "forms", "keyboard", "api")
 # checks=["scenarios"] / ["none"] / [] (explicitly empty): run only the given scenarios, no audits. Stored as NONE.
@@ -178,7 +185,7 @@ def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bo
 
 
 # Checks that only run as a step of their own (a crawl's page audits never run them).
-STEP_CHECKS = ("keyboard", "slow_network", "nav_resilience", "not_found")
+STEP_CHECKS = ("keyboard", "slow_network", "nav_resilience", "not_found", "offline", "unused_code", "memory")
 
 
 def _label(openable: list[str], whole: bool) -> str:
@@ -231,6 +238,13 @@ def _step_checks(openable: list[str], checks: list[str],
             steps += [_visit(path, expected), {"keyboard_nav": None}]
         if "slow_network" in checks:
             steps += [_visit(path, expected), {"slow_network": None}]
+    # These open the pages themselves (offline and memory reload or leave them, unused_code needs the load).
+    if "offline" in checks:
+        steps.append({"offline": list(openable)})
+    if "unused_code" in checks:
+        steps.append({"unused_code": list(openable)})
+    if "memory" in checks:
+        steps += [{"memory": {"path": path}} for path in openable]
     if "nav_resilience" in checks:
         steps += [_visit(openable[0], expected), {"nav_resilience": None}]
     if "not_found" in checks:

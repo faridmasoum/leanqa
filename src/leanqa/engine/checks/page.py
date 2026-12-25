@@ -21,6 +21,7 @@ from ...ai.router import parse_json
 from .. import hostload, js
 from ..context import RunContext, route_key, url_key
 from ..safety import unsafe_url
+from . import budgets as budget_rules
 from . import network_rules as net
 
 AXE_PATH = Path(__file__).resolve().parent.parent.parent / "vendor" / "axe.min.js"
@@ -221,12 +222,19 @@ def dev_server(ctx: RunContext, url: str) -> str:
     return next((name for name, test in DEV_SERVERS if test(headers)), "")
 
 
-TIMINGS = ("lcp", "cls", "ttfb")  # what a busy machine or a one-off stall changes; page weight is not a timing
+# What a busy machine or a one-off stall changes; page weight is not a timing.
+TIMINGS = ("lcp", "cls", "ttfb", "fcp", "tbt", "inp")
+# INP cannot be measured again: it needs a click or a key press, and a fresh load has none. Its one measure stands.
+REMEASURABLE = tuple(t for t in TIMINGS if t != "inp")
+DEV_TIMINGS = ("ttfb", "lcp", "fcp", "tbt", "inp")  # what a development server's slowness and bundles change
 REMEASURE = 2  # how many more times a page is loaded when its first timings look bad
 
 
-def _perf_problems(m: dict[str, Any]) -> list[tuple[str, str, str, str, Any]]:
-    """(severity, title, metric, measured, description) for each measure over its limit."""
+def _perf_problems(m: dict[str, Any], limits: budget_rules.Limits | None = None
+                   ) -> list[tuple[str, str, str, str, Any]]:
+    """(severity, title, metric, measured, description) for each measure over its limit. A metric the project set a
+    budget for (``limits``) is judged against the budget only: the built-in threshold is not applied to it."""
+    limits = limits or {}
     problems: list[tuple[str, str, str, str, Any]] = []
     if m["lcp"] > 4000:
         problems.append(("medium", "Slow largest contentful paint", "lcp", f"{m['lcp'] / 1000:.1f}s",
@@ -252,7 +260,37 @@ def _perf_problems(m: dict[str, Any]) -> list[tuple[str, str, str, str, Any]]:
     elif m["transfer_kb"] > 2500:
         problems.append(("low", "Heavy page", "transfer_kb", f"{m['transfer_kb'] / 1024:.1f} MB transferred",
                          _heavy(m)))
-    return problems
+    fcp, tbt, inp = m.get("fcp"), m.get("tbt"), m.get("inp")
+    if fcp is not None and fcp > 3000:
+        problems.append(("medium", "Slow first contentful paint", "fcp", f"{fcp / 1000:.1f}s",
+                         "The first text or image took over 3 seconds to appear. Good is under 1.8s."))
+    elif fcp is not None and fcp > 1800:
+        problems.append(("low", "First contentful paint needs improvement", "fcp", f"{fcp / 1000:.1f}s",
+                         "The first text or image took over 1.8 seconds to appear."))
+    if tbt is not None and tbt > 600:
+        problems.append(("medium", "Page blocked by long scripts", "tbt", f"{tbt}ms blocked",
+                         "Scripts kept the page from answering for over 600ms in total after its first paint. "
+                         "Good is under 200ms."))
+    elif tbt is not None and tbt > 200:
+        problems.append(("low", "Some blocking time while loading", "tbt", f"{tbt}ms blocked",
+                         "Scripts kept the page from answering for over 200ms in total after its first paint."))
+    if inp is not None and inp > 500:
+        problems.append(("medium", "Slow response to a click or key press", "inp", f"INP {inp}ms",
+                         "The page took over 500ms to show the result of an interaction. Good is under 200ms."))
+    elif inp is not None and inp > 200:
+        problems.append(("low", "Response to an interaction could be faster", "inp", f"INP {inp}ms",
+                         "The page took over 200ms to show the result of an interaction."))
+    longest = m.get("long_task_max")
+    # One cause, one issue: a blocking-time finding (built-in or a budget on it) already covers the long task.
+    if longest is not None and longest > 250 and not (tbt is not None and tbt > 200) and "tbt" not in limits:
+        problems.append(("low", "A long task blocks the page", "long_task_max", f"{longest}ms longest task",
+                         f"One script task ran for {longest}ms without letting the page answer. Split long work "
+                         "into smaller pieces."))
+    heap = m.get("js_heap_mb")
+    if heap is not None and heap > 100:
+        problems.append(("info", "High JavaScript memory use", "js_heap_mb", f"{heap:g} MB of JavaScript heap",
+                         "The page's scripts hold over 100 MB of memory. A fact to look at, not a defect by itself."))
+    return [p for p in problems if p[2] not in limits] + budget_rules.findings(m, limits)
 
 
 def _shown(values: list[Any]) -> str:
@@ -309,34 +347,83 @@ async def _remeasure(page: Page, ctx: RunContext) -> list[dict[str, Any]]:
     return more
 
 
+def _median(values: list[Any]) -> Any:
+    """The median of the measures the browser gave (None when it gave none)."""
+    given = [v for v in values if v is not None]
+    return statistics.median_low(given) if given else None
+
+
+async def _script_kb(page: Page, ctx: RunContext) -> float | None:
+    """Bytes of script this page loaded on the wire, from the run's request log; None (said once) without a log."""
+    log = getattr(ctx, "netlog", None)
+    if log is None:
+        if "budget-js-kb" not in ctx.notices:
+            ctx.log("perf: the js_kb budget cannot be judged: capture_network is off, so there is no request log")
+            ctx.notice("budget-js-kb", "The js_kb budget was not judged",
+                       "It reads the run's request log, which is not kept while capture_network is off.",
+                       url=page.url, level="info")
+        return None
+    await log.settle()  # sizes of requests that finished a moment ago are read in the background
+    mine = page_requests(log.entries, urlsplit(page.url).path or "/")
+    return round(sum(e["response_bytes"] or 0 for e in mine if e["resource_type"] == "script") / 1024, 1)
+
+
 async def audit_perf(page: Page, ctx: RunContext) -> None:
     m: dict[str, Any] = await page.evaluate(js.PERF)
     dev = dev_server(ctx, page.url)
+    declared = getattr(getattr(ctx, "spec", None), "budgets", None)
+    limits = budget_rules.limits_for(declared.model_dump() if declared is not None else None,
+                                     urlsplit(page.url).path or "/")
+    if limits:
+        ctx.log(f"perf: {page.url} has budgets: " + ", ".join(f"{k} {v[0]:g} ({v[1]})" for k, v in limits.items()))
+        if "js_kb" in limits:
+            kb = await _script_kb(page, ctx)
+            if kb is not None:
+                m["js_kb"] = kb
     entry = ctx.sitemap.get(url_key(page.url))
     if entry is not None:
         entry["perf"] = m
     # One load is one sample: a busy machine or a stall shifts a timing that is fine on the next load. A timing that
     # looks bad is measured again, and what is judged is the median (page weight is no timing: one sample is enough).
-    suspect = [p[2] for p in _perf_problems(m) if p[2] in TIMINGS]
+    suspect = [p[2] for p in _perf_problems(m, limits) if p[2] in REMEASURABLE]
     samples = [m]
-    if suspect:
+    conditions = getattr(ctx, "conditions", None)  # a throttle step slowed the network or the CPU on purpose
+    if suspect and conditions:
+        # The extra loads run on a tab of their own, which the throttle does not reach: their timings would not be
+        # comparable, so a throttled page is judged on its one load.
+        ctx.log(f"perf: {page.url} measured under throttling ({_conditions_text(conditions)}): judged on this load "
+                "only, not measured again on an unthrottled tab")
+    elif suspect:
         ctx.log(f"perf: {page.url} {', '.join(suspect)} looked bad on the first load; measuring it {REMEASURE} "
                 "more times before filing")
         samples += await _remeasure(page, ctx)
-    judged = {**m, **{k: statistics.median_low([s[k] for s in samples]) for k in TIMINGS}} if len(samples) > 1 else m
+    judged = ({**m, **{k: _median([s[k] for s in samples]) for k in REMEASURABLE}} if len(samples) > 1 else m)
     host = hostload.note(ctx)  # how loaded this machine was while the page was measured
     # The title says what is wrong and stays the same from page to page and run to run (exports group by it); the
     # measured value is in the description and in details.value.
-    problems = _perf_problems(judged)
+    problems = _perf_problems(judged, limits)
     filed = {p[2] for p in problems}
     for metric in suspect:
         if metric not in filed:
             ctx.log(f"perf: {page.url} {metric} was {m[metric]:g} on the first load and "
-                    f"{_shown([s[metric] for s in samples[1:]])} when measured again: not filed")
+                    f"{_shown([s[metric] for s in samples[1:] if s.get(metric) is not None])} when measured again: "
+                    "not filed")
+    for metric, (limit, source) in limits.items():
+        value = judged.get(metric)
+        if value is None:
+            if metric != "js_kb":  # js_kb said why once
+                ctx.log(f"perf: {page.url} {metric} is not known (the browser gave none, or nothing was clicked): "
+                        f"not judged against its budget of {limit:g}")
+        elif metric in filed:
+            ctx.log(f"perf: {page.url} {metric} {value:g} is over its budget of {limit:g} ({source})")
+        elif not (metric == "lcp" and not value):
+            ctx.log(f"perf: {page.url} {metric} {value:g} is within its budget of {limit:g} ({source})")
     for severity, title, metric, measured, description in problems:
         extra: dict[str, Any] = {}
+        if metric in limits and title == budget_rules.TITLES[metric]:
+            extra["budget"], extra["budget_source"] = limits[metric]
         if metric in TIMINGS:
-            values = [s[metric] for s in samples]
+            values = [s[metric] for s in samples if s.get(metric) is not None]
             extra["samples"] = values
             if len(values) > 1:
                 description += f" Median of {len(values)} loads ({_shown(values)})."
@@ -349,7 +436,7 @@ async def audit_perf(page: Page, ctx: RunContext) -> None:
                 hostload.busy_notice(ctx)
             else:
                 ctx.log(f"perf: {page.url} {metric} filed at {severity}: samples {_shown(values)}")
-        if dev and metric in ("ttfb", "lcp"):
+        if dev and metric in DEV_TIMINGS:
             # A development server answers slowly by design (php -S serves one request at a time): information only.
             severity, extra["dev_server"] = "info", dev
             description += (f" Measured on a development server ({dev}), which does not show how fast the app is in "
@@ -359,12 +446,30 @@ async def audit_perf(page: Page, ctx: RunContext) -> None:
                 ctx.notice("dev-server", f"Speed measured on a development server ({dev})",
                            "Server response and page-load timings are reported as info only: a development server "
                            "is not what production runs.", level="info")
+        if metric in ("transfer_kb", "requests") and title == budget_rules.TITLES[metric]:
+            description += "\n" + _heavy(m)
         if host is not None:
             extra["host_load"] = host
+        if conditions:
+            extra["conditions"] = dict(conditions)
+            description += f" Measured under throttling ({_conditions_text(conditions)}), as the scenario asked."
+        # A throttled measurement is its own finding: it must not be compared with, or close, the normal one.
+        under = f"|{_conditions_text(conditions)}" if conditions else ""
         await ctx.add_issue("perf", severity, title, f"Measured: {measured}. {description}", page=page,
                             details={"metrics": m, "metric": metric, "value": judged[metric], "measured": measured,
                                      **extra},
-                            fingerprint=f"perf|{title}|{url_key(page.url)}|{ctx.viewport}")
+                            fingerprint=f"perf|{title}|{url_key(page.url)}|{ctx.viewport}{under}")
+
+
+def _conditions_text(conditions: dict[str, Any]) -> str:
+    """"network slow-3g, CPU 4x slower" for a throttle step's conditions."""
+    parts = []
+    network = conditions.get("network")
+    if network:
+        parts.append(f"network {network}" if isinstance(network, str) else "custom network")
+    if (conditions.get("cpu") or 1) > 1:
+        parts.append(f"CPU {conditions['cpu']:g}x slower")
+    return ", ".join(parts) or "throttled"
 
 
 def _heavy(m: dict[str, Any]) -> str:
