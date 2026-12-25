@@ -992,7 +992,9 @@ class LeanQA:
                     items.append((row["id"], row["source"], Scenario.from_yaml(row["yaml"])))
                 except ScenarioError:
                     continue
-        items = self._focus_on_changes(project, items, options, keep=bool(scenarios))
+        # The caller's own scenarios are kept as given; a plan LeanQA wrote itself gives way to the changed pages.
+        items = self._focus_on_changes(project, items, options,
+                                       keep=bool(scenarios) and not options.pop("planned_only", False))
         if not items:
             raise ValueError("there is nothing to run: no enabled scenarios")
         items = [(sid, source, row) for sid, source, s in items for row in s.expand_rows()]  # each: one per row
@@ -1107,6 +1109,8 @@ class LeanQA:
         if not options.get("only_changed") or not paths or unmapped or keep:
             return items
         crawl = {"start": paths, "max_pages": len(paths) + 2, "depth": 0, "use_routes": False}
+        serverlock.log(self.settings.home, f"run of {project['id']}: only_changed, so only the {len(paths)} page(s) "
+                       f"the changed files map to are tested: {', '.join(paths[:8])}")
         focused = [
             Scenario.from_dict({"name": "Changed pages", "tags": ["changed"], "steps": [{"crawl": crawl}, {"fuzz_forms": {"max_forms": 4}}]}),
             Scenario.from_dict({"name": "Changed pages on a phone", "viewport": "mobile", "tags": ["changed"],

@@ -236,8 +236,10 @@ The agent's workflow:
    public pages asks for no account and no form permission. A project is bound by its folder: another
    checkout once served at the same URL gets a project of its own, so each run reports the commit of the
    folder you named;
-2. every report ends with `STATE`, `PROGRESS` (percent and time left) and `NEXT`; `wait_run` holds until
+2. every report has a `STATE` and a `NEXT` line, and `PROGRESS` (percent and time left) while the run is going; `wait_run` holds until
    the run finishes or needs the agent, so waiting costs no tokens (`leanqa wait RUN_ID` from a shell);
+   a failed call ends with `CODE:` and `NEXT:`, which say what was wrong and what to call instead, and
+   `get_guide()` gives the agent short how-to topics with real replies, so it needs no other documentation;
 3. LeanQA hands the agent only what it cannot do itself (a test account, a code in the database), as a
    `REQUEST #id` answered with `answer_request`. A sign-in screen it has no details for is a `SIGNIN #id`
    (`answer_signin`; the two answer tools take each other's requests). A test account the agent gives is

@@ -30,7 +30,7 @@ from ..config import Settings, mask_secret
 from ..core import ACTIVE, EDITABLE_SETTINGS, LeanQA, NotFound
 from ..engine.context import issue_origin
 from ..load.model import DEFAULT_DURATION, DEFAULT_USERS, KIND_HELP, KINDS, Kind
-from ..mcp import protocol
+from ..mcp import guide, protocol
 from ..mcp.server import INSTRUCTIONS, agent_connect, build_mcp, delegate_test, set_context
 from ..scenarios.model import ACTIONS, AUDITS, VIEWPORTS, Scenario, ScenarioError
 from ..scenarios.reference import DSL_REFERENCE
@@ -323,7 +323,12 @@ def create_app(settings: Settings | None = None, core: LeanQA | None = None) -> 
             f"GET {panel_url}/api/agent/runs/RUN_ID?wait_seconds=60 to wait; "
             f'POST {panel_url}/api/agent/requests/REQUEST_ID with {{"answer": "..."}} or {{"decline": true}}.\n\n'
             f"## Scenario format\n\n{DSL_REFERENCE}"
+            f"\n\n## Guide\n\n{guide.index_text()}\nOver HTTP without MCP: GET {panel_url}/llms/TOPIC.md"
         )
+
+    @app.get("/llms/{topic}.md", response_class=PlainTextResponse)
+    async def llms_topic(topic: str) -> str:
+        return guide.topic_text(topic)
 
     @app.get("/api/settings")
     async def get_settings_() -> dict[str, Any]:

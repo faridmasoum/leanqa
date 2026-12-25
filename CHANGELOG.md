@@ -10,6 +10,16 @@ change below only adds to it.
 ## [Unreleased]
 
 ### Added
+- The MCP server teaches its own use. `get_guide(topic)` and the resources `leanqa://guide/<topic>` serve nine
+  short topics with real replies (`quickstart`, `flow`, `requests`, `checks`, `scenarios`, `load`, `errors`,
+  `report-fields`, `recipes`); the prompts `test_my_site`, `verify_fix`, `speed_review` and `triage_failures` name
+  the calls for common jobs. `/llms.txt` lists the topics and `GET /llms/<topic>.md` serves one.
+- Every MCP tool has a title and hints (read-only, destructive, idempotent, reaches outside), and its schema names
+  the values a parameter takes (`severity`, `min_severity`, `origin`, `format`, `cause`, load `kind`, `signin`)
+  and the types of `settings`, `changed_files` and `routes`.
+- A failed tool call ends with `CODE:` (one of ten fixed codes such as `not_found`, `invalid_scenario`,
+  `needs_user_consent`, `wrong_state`) and `NEXT:` (the call or action that resolves it).
+- `start_load_test` says `LIMIT:` when it runs fewer visitors than asked.
 - `test_website` (also `POST /api/agent/test` and `leanqa run --signin`, `--skip-check`) takes `signin`
   (`skip`: never sign in and never ask for an account; `ask`: ask whatever the goal says) and `skip_checks` (check
   names to leave out, after `checks`, the defaults and the goal's additions are worked out).
@@ -86,6 +96,12 @@ change below only adds to it.
   `GET /api/load/defaults`.
 
 ### Changed
+- A finished run report always has a `NEXT` line, also when there is nothing new to fix. `PROGRESS` is printed
+  only while a run is going.
+- `leanqa wait` exits 2 for a run a person paused (it was 1) and 6 for an incomplete run (it was 1).
+- A value outside a parameter's fixed set (for example `severity="urgent"`) is now refused by the schema with the
+  list of valid values, before the tool runs.
+- `cancel_run` on an unknown run id answers `not_found` (it said "Cancel requested").
 - What a goal rules out is honoured: "skip sign-in" and "public pages only" skip sign-in, "do not submit or fuzz
   forms" and "read-only" plan no forms check. A negated phrase no longer plans what it names.
 - Without `approve_side_effects`, no forms check is planned unless the caller names it (`checks=[..., "forms"]` or
@@ -192,6 +208,11 @@ change below only adds to it.
 - Security: scenario names and step labels with line breaks can no longer become code in the exported pytest file.
 
 ### Fixed
+- `test_website` with `changed_files` and `only_changed=true` tests only the changed pages. It ran the whole plan,
+  because the plan LeanQA wrote itself counted as the caller's own scenarios.
+- The agent instructions name the `incomplete` outcome, the `look` request kind and the `view_images` capability;
+  the tool table in `docs/agents.md` lists every tool with its real arguments; `set_project_context` says that
+  the test account's password is stored with the project.
 - A run whose `url` had a path could end `passed` without opening that page (a goal that named forms only to rule
   them out planned the forms pack, which mapped the site from `/`). The requested page is now the page the run
   opens first, pre-flight and sign-in discovery look at it instead of the front page, the run returns to it after a

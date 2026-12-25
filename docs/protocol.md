@@ -64,6 +64,20 @@ PROGRESS: 42% (scenario 3/7 “Checkout”, step 5/12), 2 issues so far, about 8
 NEXT: wait_run('3fa9c1', wait_seconds=90)
 ```
 
+`STATE` and `NEXT` are in every report. `PROGRESS` is there while the run is going; a finished report
+(`STATE: done`) leaves it out. A finished run with nothing new to fix still has a `NEXT` line, which says so.
+
+A call that fails (an unknown id, a missing or invalid argument, a refused action, a missing consent) answers
+with the sentence that says what was wrong, then two fixed lines:
+
+```text
+CODE: not_found | missing_argument | invalid_argument | invalid_scenario | invalid_settings |
+      needs_user_consent | not_allowed | wrong_state | nothing_to_do | not_available
+NEXT: the call or action that resolves it
+```
+
+`needs_user_consent` always means: ask the user, and repeat the call with the flag it names only on their yes.
+
 | STATE | Run status | What the agent does |
 |---|---|---|
 | `running` | queued, starting, running | call what `NEXT` says (a `wait_run`) |
@@ -103,10 +117,11 @@ until the run finishes or needs input, prints the report, and exits with:
 |---|---|
 | 0 | the run passed |
 | 1 | the run found problems (or failed, or was cancelled) |
-| 2 | the run waits for the agent or the user: read the report |
+| 2 | the run waits for the agent or the user, or a person paused it: read the report |
 | 3 | `--timeout` passed (default 3600 seconds) |
 | 4 | the server is not reachable, or the run does not exist |
 | 5 | the run was interrupted (the server stopped, the browser did not start): `resume_run` finishes it |
+| 6 | the run is incomplete: no app defect was found, but some scenarios could not be judged (the report says which and why) |
 
 Progress lines go to stderr while it waits (`--quiet` turns them off); the report goes to stdout.
 

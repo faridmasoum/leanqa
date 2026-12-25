@@ -879,7 +879,8 @@ def wait(
 ) -> None:
     """Block until a run finishes or needs input, then print its report. For agents: run it in the background
     and spend no tokens while the run works. Exit code: 0 passed, 1 problems found, 2 waiting for the agent or the
-    user, 3 timed out, 4 server not reachable, 5 interrupted (resume_run finishes it)."""
+    user (or paused by a person), 3 timed out, 4 server not reachable, 5 interrupted (resume_run finishes it),
+    6 incomplete (no app defect, but some scenarios could not be judged)."""
     raise typer.Exit(asyncio.run(_wait_run(run_id, server, timeout, quiet)))
 
 
@@ -913,13 +914,24 @@ async def _wait_run(run_id: str, server: str | None, timeout: int, quiet: bool) 
                     print(progress, file=sys.stderr, flush=True)
                 continue
             print(report)
-            if state.startswith("running"):
-                return 3
-            if state.startswith(("needs_agent", "needs_user")):
-                return 2
-            if state.startswith("interrupted"):
-                return 5
-            return 0 if lines and lines[0].split(":", 1)[-1].strip().upper().startswith("PASSED") else 1
+            return wait_exit_code(report)
+
+
+def wait_exit_code(report: str) -> int:
+    """The exit code `leanqa wait` gives for a report: 0 passed, 1 problems, 2 waits for someone, 3 still running,
+    5 interrupted, 6 incomplete. A paused run waits for the person who paused it, so it is 2 and not a problem."""
+    lines = report.splitlines()
+    state = next((line.split(":", 1)[1].strip() for line in lines if line.startswith("STATE:")), "done")
+    if state.startswith("running"):
+        return 3
+    if state.startswith(("needs_agent", "needs_user", "paused")):
+        return 2
+    if state.startswith("interrupted"):
+        return 5
+    outcome = lines[0].split(":", 1)[-1].strip().upper() if lines else ""
+    if outcome.startswith("INCOMPLETE"):
+        return 6  # nothing failed in the app, but some scenarios could not be judged
+    return 0 if outcome.startswith("PASSED") else 1
 
 
 @app.command()

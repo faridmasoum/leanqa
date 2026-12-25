@@ -1,0 +1,613 @@
+[
+  {
+    "name": "accept_baseline",
+    "parameters": [
+      "issue_ids",
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "add_scenario",
+    "parameters": [
+      "project_id",
+      "scenario_yaml"
+    ],
+    "required": [
+      "project_id",
+      "scenario_yaml"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "adjust_load",
+    "parameters": [
+      "extend_s",
+      "next_stage",
+      "rps",
+      "run_id",
+      "users"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "analyze_project",
+    "parameters": [
+      "path"
+    ],
+    "required": [
+      "path"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "answer_permission",
+    "parameters": [
+      "allow",
+      "permission_id",
+      "remember",
+      "request_id"
+    ],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "answer_question",
+    "parameters": [
+      "answer",
+      "question_id"
+    ],
+    "required": [
+      "answer",
+      "question_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "answer_request",
+    "parameters": [
+      "answer",
+      "decline",
+      "request_id"
+    ],
+    "required": [
+      "request_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "answer_requests",
+    "parameters": [
+      "answers"
+    ],
+    "required": [
+      "answers"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "answer_run_setup",
+    "parameters": [
+      "run_id",
+      "signin",
+      "start_app",
+      "submit_forms"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {
+      "signin": [
+        "",
+        "skip",
+        "ask"
+      ]
+    }
+  },
+  {
+    "name": "answer_signin",
+    "parameters": [
+      "code",
+      "extra",
+      "identifier",
+      "password",
+      "remember",
+      "request_id",
+      "skip"
+    ],
+    "required": [
+      "request_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "cancel_run",
+    "parameters": [
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "clear_baseline",
+    "parameters": [
+      "project_id"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "connect",
+    "parameters": [
+      "agent_name",
+      "capabilities",
+      "context",
+      "project_path",
+      "url"
+    ],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "delete_project",
+    "parameters": [
+      "project_id"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "delete_scenario",
+    "parameters": [
+      "scenario_id"
+    ],
+    "required": [
+      "scenario_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "doctor",
+    "parameters": [
+      "project_path"
+    ],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "export_report",
+    "parameters": [
+      "format",
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {
+      "format": [
+        "json",
+        "xml",
+        "junit",
+        "junit.xml",
+        "html"
+      ]
+    }
+  },
+  {
+    "name": "find_app_url",
+    "parameters": [
+      "project_id"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "get_ai_status",
+    "parameters": [],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "get_capabilities",
+    "parameters": [],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "get_coverage",
+    "parameters": [
+      "only_gaps",
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "get_guide",
+    "parameters": [
+      "topic"
+    ],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "get_issue",
+    "parameters": [
+      "id",
+      "issue_id",
+      "run_id"
+    ],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "get_load_stats",
+    "parameters": [
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "get_load_test_format",
+    "parameters": [],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "get_project_file_format",
+    "parameters": [
+      "base_url",
+      "project_path"
+    ],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "get_run",
+    "parameters": [
+      "run_id",
+      "wait_seconds"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "get_run_summary",
+    "parameters": [
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "get_scenario_format",
+    "parameters": [],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "get_settings",
+    "parameters": [
+      "project_id"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "get_user_actions",
+    "parameters": [
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "list_issues",
+    "parameters": [
+      "format",
+      "group",
+      "kind",
+      "limit",
+      "min_severity",
+      "new_only",
+      "origin",
+      "run_id",
+      "severity",
+      "third_party"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {
+      "format": [
+        "text",
+        "json"
+      ],
+      "min_severity": [
+        "",
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info"
+      ],
+      "origin": [
+        "own",
+        "third_party",
+        "site",
+        "all"
+      ],
+      "severity": [
+        "",
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info"
+      ]
+    }
+  },
+  {
+    "name": "list_projects",
+    "parameters": [],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "list_scenarios",
+    "parameters": [
+      "project_id"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "list_untested",
+    "parameters": [
+      "reason",
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "pause_run",
+    "parameters": [
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "resume_run",
+    "parameters": [
+      "run_id",
+      "secrets"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "run_project",
+    "parameters": [
+      "approve_side_effects",
+      "changed_files",
+      "checks",
+      "follow_links",
+      "only_changed",
+      "paths",
+      "project_id",
+      "routes",
+      "scenario_ids",
+      "secrets",
+      "selector",
+      "settings",
+      "unattended",
+      "wait_seconds"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "set_failure_cause",
+    "parameters": [
+      "cause",
+      "note",
+      "run_id",
+      "scenario",
+      "step"
+    ],
+    "required": [
+      "cause",
+      "run_id",
+      "scenario"
+    ],
+    "enums": {
+      "cause": [
+        "app",
+        "scenario",
+        "tool",
+        "environment",
+        "unclear"
+      ]
+    }
+  },
+  {
+    "name": "set_project_context",
+    "parameters": [
+      "account_identifier",
+      "account_password",
+      "base_url",
+      "capabilities",
+      "notes",
+      "project_id",
+      "start_command",
+      "user_confirmed"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "start_load_test",
+    "parameters": [
+      "browser_probe",
+      "duration_s",
+      "kind",
+      "paths",
+      "profile",
+      "project_id",
+      "role",
+      "rounds",
+      "rps",
+      "secrets",
+      "stages",
+      "targets",
+      "think_ms",
+      "thresholds",
+      "user_confirmed",
+      "users",
+      "wait_seconds"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {
+      "kind": [
+        "smoke",
+        "load",
+        "stress",
+        "spike",
+        "soak",
+        "burst"
+      ]
+    }
+  },
+  {
+    "name": "suggest_scenarios",
+    "parameters": [
+      "goal",
+      "project_id"
+    ],
+    "required": [
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "test_website",
+    "parameters": [
+      "approve_side_effects",
+      "changed_files",
+      "checks",
+      "follow_links",
+      "goal",
+      "include_json",
+      "only_changed",
+      "paths",
+      "project_path",
+      "save_scenarios",
+      "scenarios",
+      "secrets",
+      "selector",
+      "settings",
+      "signin",
+      "skip_checks",
+      "unattended",
+      "url",
+      "wait_seconds"
+    ],
+    "required": [
+      "url"
+    ],
+    "enums": {
+      "signin": [
+        "",
+        "skip",
+        "ask"
+      ]
+    }
+  },
+  {
+    "name": "update_project_settings",
+    "parameters": [
+      "changes",
+      "project_id",
+      "user_confirmed"
+    ],
+    "required": [
+      "changes",
+      "project_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "update_scenario",
+    "parameters": [
+      "enabled",
+      "scenario_id",
+      "scenario_yaml"
+    ],
+    "required": [
+      "scenario_id"
+    ],
+    "enums": {}
+  },
+  {
+    "name": "validate_scenarios",
+    "parameters": [
+      "scenarios"
+    ],
+    "required": [],
+    "enums": {}
+  },
+  {
+    "name": "wait_run",
+    "parameters": [
+      "run_id",
+      "wait_seconds"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  }
+]

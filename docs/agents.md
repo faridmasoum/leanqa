@@ -139,22 +139,22 @@ installed only in a project's virtual environment, run it through that environme
 
 | Tool | What it does |
 |---|---|
-| `connect(project_path?, url?, capabilities?, context?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
-| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. A `start_command` that is not an ordinary dev-server command is kept only with `user_confirmed=true`. |
+| `connect(project_path?, url?, capabilities?, context?, agent_name?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
+| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?, user_confirmed?)` | Give what `connect` listed as missing; remembered for every run. A `start_command` that is not an ordinary dev-server command is kept only with `user_confirmed=true`. |
 | `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, signin?, settings?, unattended?, paths?, checks?, skip_checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?, save_scenarios?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
-| `validate_scenarios(scenarios)` | Check scenarios (YAML, step names, values) without opening a browser. |
+| `validate_scenarios(scenarios?)` | Check scenarios (YAML, step names, values) without opening a browser. |
 | `get_run_summary(run_id)` | A finished run as JSON: verdicts for scenarios and audit, failed scenarios, new findings on the changed pages and elsewhere. |
 | `wait_run(run_id, wait_seconds?)` | Wait for a run without spending tokens: returns when it finishes or needs input. |
 | `get_run(run_id, wait_seconds?)` | Status and report of a run; with `wait_seconds` it waits like `wait_run`. |
-| `list_issues(run_id, severity?, kind?, limit?, new_only?, group?, min_severity?, format?)` | Issues of a run, worst first, one line per rule (with its pages) by default. `new_only`: only issues not in the baseline. `format='json'`: the machine-readable list (`id, severity, rule, url, selector, role, evidence` per issue), the same as `GET /api/runs/{run_id}/issues`. |
-| `get_issue(issue_id)` | Full detail of one issue, including the screenshot's URL and file path. |
+| `list_issues(run_id, severity?, kind?, limit?, new_only?, group?, min_severity?, format?, third_party?, origin?)` | Issues of a run, worst first, one line per rule (with its pages) by default. `new_only`: only issues not in the baseline. `format='json'`: the machine-readable list (`id, severity, rule, url, selector, role, evidence` per issue), the same as `GET /api/runs/{run_id}/issues`. |
+| `get_issue(issue_id?, id?, run_id?)` | Full detail of one issue, including the screenshot's URL and file path. |
 | `answer_request(request_id, answer?, decline?)` | Answer a `REQUEST #id` a paused run sent the agent, or decline it. |
 | `answer_requests(answers)` | Answer several requests in one call. |
 | `answer_question(question_id, answer)` | Older name of `answer_request`. |
-| `answer_permission(permission_id, allow, remember?)` | Relay the user's decision on a permission request. |
+| `answer_permission(permission_id?, allow?, remember?, request_id?)` | Relay the user's decision on a permission request. |
 | `answer_signin(request_id, identifier?, password?, code?, extra?, skip?, remember?)` | Give the sign-in details the user supplied. |
 | `cancel_run(run_id)` | Stop a run (only when the user asks). |
-| `pause_run(run_id)` / `resume_run(run_id)` | Hold or continue a run (only when the user asks). |
+| `pause_run(run_id)` / `resume_run(run_id, secrets?)` | Hold or continue a run (only when the user asks). `resume_run` also finishes an interrupted run; pass the same `secrets` again. |
 | `get_scenario_format()` | The scenario YAML format (call once, then write scenarios yourself). |
 | `analyze_project(path)` | Read a project folder (stack, start command, routes, tests) and register it. |
 | `list_projects()` | Projects known to LeanQA and their last result. |
@@ -162,14 +162,15 @@ installed only in a project's virtual environment, run it through that environme
 | `list_scenarios(project_id)` | Scenarios of a project. |
 | `add_scenario(project_id, scenario_yaml)` | Save a journey so it runs on every future run. |
 | `run_project(project_id, scenario_ids?, wait_seconds?, approve_side_effects?, secrets?, settings?, unattended?, changed_files?, routes?, only_changed?, paths?, checks?, selector?, follow_links?)` | Run a project's saved scenarios, or only one part of it. With a `leanqa.yml` or `settings`, it starts the app, signs in per role and stops the app itself. |
-| `start_load_test(project_id, kind?, users?, duration_s?, paths?, targets?, stages?, thresholds?, rps?, role?, profile?, user_confirmed?, secrets?)` | Start a load, stress, spike, soak or burst test as a run. |
+| `start_load_test(project_id, kind?, users?, duration_s?, paths?, targets?, stages?, thresholds?, rps?, role?, profile?, user_confirmed?, secrets?, think_ms?, rounds?, browser_probe?, wait_seconds?)` | Start a load, stress, spike, soak or burst test as a run. |
 | `get_load_stats(run_id)` | Live numbers of a load test (visitors, requests/s, p50/p95/p99, failures, 429s, stage), or its result per stage. |
 | `adjust_load(run_id, users?, rps?, extend_s?, next_stage?)` | Change a running load test. |
 | `get_load_test_format()` | Each kind of load test, its defaults, thresholds and safety rules. |
-| `get_project_file_format(project_path?)` | The `leanqa.yml` format; with a path, a file suggested from that project's code. |
+| `get_project_file_format(project_path?, base_url?)` | The `leanqa.yml` format; with a path, a file suggested from that project's code. |
 | `answer_run_setup(run_id, start_app?, submit_forms?, signin?)` | Answer every decision of a run in one call, before the browser opens. |
 | `accept_baseline(run_id, issue_ids?)` | Accept a run's issues as known: later reports show only new ones. |
-| `list_untested(run_id)` | Routes that were not tested, each with its reason. |
+| `list_untested(run_id, reason?)` | Routes that were not tested, each with its reason. |
+| `get_guide(topic?)` | How to use LeanQA, by topic, with real replies: `quickstart`, `flow`, `requests`, `checks`, `scenarios`, `load`, `errors`, `report-fields`, `recipes`. Without a topic it lists them. The same texts are the resources `leanqa://guide/<topic>` and `GET /llms/<topic>.md`; the prompts `test_my_site`, `verify_fix`, `speed_review` and `triage_failures` name the calls for common jobs. |
 | `get_capabilities()` | Every kind of check, how to test one part, the settings, and what LeanQA does not test. |
 | `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. For WordPress: REST routes left out as public (by code, or called by the visitor page) and `register_rest_route` calls LeanQA could not read. |
 | `get_user_actions(run_id)` | Everything a person did during the run, with where the run was and the effect. |
@@ -274,7 +275,7 @@ When the user says "connect to LeanQA":
    `set_project_context`.
 2. Call `test_website(url, goal)`; for a specific journey, call `get_scenario_format` once and pass
    `scenarios`.
-3. Every report ends with `STATE`, `PROGRESS` and `NEXT`. While `STATE: running`, call the `wait_run`
+3. Every report has a `STATE` and a `NEXT` line, and a `PROGRESS` line while the run is going. While `STATE: running`, call the `wait_run`
    that `NEXT` gives (or run `leanqa wait RUN_ID` in a background shell): waiting costs no tokens.
 4. `STATE: needs_agent`: answer each `REQUEST #id` with `answer_request`, or decline it.
    `STATE: needs_user`: ask the user and relay the answer.
