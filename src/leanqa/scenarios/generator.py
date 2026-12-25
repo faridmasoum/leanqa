@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..ai.router import AiRouter
+from .intent import without_negated
 from .model import Scenario, ScenarioError, Step
 from .reference import DSL_REFERENCE
 
@@ -80,12 +81,15 @@ SMART_PACKS: dict[str, dict[str, Any]] = {
     },
 }
 
-# Words in a plain-language request -> which packs / audits answer it. Checked before any model is asked.
+# What a goal says when it asks for forms by name ("test the contact form validation").
+FORMS_PATTERN = r"\bforms?\b|validation|xss|inject|sanitiz|input (fields?|validation)"
+# Words in a plain-language request -> which packs / audits answer it. Checked before any model is asked, on the
+# goal without its negated clauses (intent.without_negated: "do not fuzz forms" asks for no forms pack).
 GOAL_KEYWORDS: list[tuple[str, list[str], list[str]]] = [
     (r"accessib|a11y|wcag|screen ?reader|contrast|aria", ["keyboard"], ["a11y"]),
     (r"perform|speed|slow|fast|load time|lighthouse|web vitals|lcp|cls", ["slow"], ["perf"]),
     (r"mobile|responsive|phone|tablet|small screen|viewport", ["mobile", "tablet"], []),
-    (r"\bforms?\b|validation|xss|inject|sanitiz|input (fields?|validation)", ["forms"], []),
+    (FORMS_PATTERN, ["forms"], []),
     (r"broken link|dead link|\blinks?\b|404|not found", ["not_found"], ["links", "images"]),
     (r"\bimages?\b|picture|photo|blurry", [], ["images"]),
     (r"\bseo\b|meta|search engine", [], ["seo"]),
@@ -99,7 +103,7 @@ GOAL_KEYWORDS: list[tuple[str, list[str], list[str]]] = [
 EVERYTHING = re.compile(r"everything|full|complete|whole|entire|all (the )?(tests|checks|pages)|smoke|sanity|regression|"
                         r"end.to.end|e2e|thorough|comprehensive|health", re.I)
 FLOW_HINT = re.compile(
-    r"log ?in|sign ?(in|up)|register|check ?out|add to cart|purchase|\bclick|\bfill|\btype\b|should (see|show|be|go|redirect)"
+    r"log[ -]?in|sign[ -]?(in|up)|register|check ?out|add to cart|purchase|\bclick|\bfill|\btype\b|should (see|show|be|go|redirect)"
     r"|verify that|make sure|\bthen\b|after (i|the user)|user can|can (i|the user)|workflow|\bflow\b|submit(s|ting)? the|creates? an?|"
     r"search for|upload|delete an?|edit an?"
     # Round 14: "a dish can be opened and added to the cart, and the cart shows it" is a journey too.
@@ -154,7 +158,7 @@ def checks_for_goal(goal: str) -> list[str]:
     """The checks a plain-language goal names ("also check contrast on a phone" -> a11y, keyboard, mobile, tablet),
     for a run whose pages and checks were given exactly: the goal can add checks to it, never pages. A goal that
     asks for everything, or names nothing known, gives none."""
-    goal = (goal or "").strip()
+    goal = without_negated((goal or "").strip())  # what the goal says not to do asks for nothing
     if not goal or EVERYTHING.search(goal):
         return []
     found: list[str] = []
@@ -170,9 +174,10 @@ def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
     Returns ``(scenarios, needs_flow)``. ``needs_flow`` is true when the request also describes a
     specific user journey that only a model (or the requesting agent) can turn into steps.
     """
-    goal = (goal or "").strip()
+    asked = (goal or "").strip()
+    goal = without_negated(asked)  # "Do NOT submit any form" asks for no forms pack (round 18)
     needs_flow = bool(FLOW_HINT.search(goal))
-    if not goal or EVERYTHING.search(goal):
+    if not asked or EVERYTHING.search(goal):
         return [Scenario.from_dict(SMART_PACKS[key]) for key in SMART_PACKS], needs_flow
     packs: list[str] = []
     audits: list[str] = []
@@ -197,6 +202,46 @@ def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
         log.info("goal names no known check or journey: auditing the start page only")
         scenarios = [Scenario.from_dict(START_PAGE_ONLY)]
     return scenarios, needs_flow
+
+
+def pack_key(name: str) -> str:
+    """The smart pack a scenario of that name is ("" for any other)."""
+    return next((key for key, pack in SMART_PACKS.items() if pack["name"] == name), "")
+
+
+def pack_dropped(origin: str, skipped: list[str]) -> bool:
+    """Is the smart pack ``origin`` the one a skipped check names?"""
+    return PACK_CHECKS.get(origin, "") in skipped
+
+
+def drop_checks(scenarios: list[Scenario], skipped: list[str]) -> list[Scenario]:
+    """The scenarios of a goal or of the default packs without the checks the caller asked to skip: the pack of a
+    skipped check goes, and a skipped page audit (or the clicking) is taken out of the crawls that remain."""
+    from .scope import PAGE_AUDITS
+
+    if not skipped:
+        return scenarios
+    kept: list[Scenario] = []
+    for scenario in scenarios:
+        key = pack_key(scenario.name)
+        if key and pack_dropped(key, skipped):
+            log.info("skip_checks: the %s pack (%s) is left out", key, PACK_CHECKS[key])
+            continue
+        first = scenario.steps[0] if scenario.steps else None
+        narrows = "clicks" in skipped or any(c in PAGE_AUDITS for c in skipped)
+        if first is not None and first.action == "crawl" and "smart" in scenario.tags and narrows:
+            value = dict(first.value or {})
+            audits = [a for a in (value.get("audits") if value.get("audits") is not None else PAGE_AUDITS)
+                      if a not in skipped]
+            if "clicks" in skipped:
+                value["interact"] = False
+            if not audits and not value.get("interact") and "goal" in scenario.tags:
+                log.info("skip_checks: %r is left out, nothing but a visit would remain", scenario.name)
+                continue
+            value["audits"] = audits
+            first.value = value
+        kept.append(scenario)
+    return kept
 
 
 def goal_addresses(goal: str) -> list[str]:

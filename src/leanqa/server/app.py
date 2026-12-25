@@ -127,6 +127,8 @@ class AgentTest(BaseModel):
     changed_files: Any = None
     only_changed: bool = False
     save_scenarios: bool = False
+    signin: str = ""
+    skip_checks: Any = None
 
 
 class RunSetup(BaseModel):

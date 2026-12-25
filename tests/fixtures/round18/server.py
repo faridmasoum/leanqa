@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-STATE: dict = {"log": [], "cart_loads": 0, "slow_calls": 0}
+STATE: dict = {"log": [], "cart_loads": 0, "slow_calls": 0, "private_root": False}
 _LOCK = threading.Lock()
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 SLOW_SECONDS = 3.5
@@ -25,6 +25,7 @@ def reset() -> None:
         STATE["log"] = []
         STATE["cart_loads"] = 0
         STATE["slow_calls"] = 0
+        STATE["private_root"] = False
 
 
 def writes() -> list[dict]:
@@ -128,7 +129,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.record()
         query = parse_qs(urlsplit(self.path).query)
-        if path == "/":
+        if path == "/" and STATE["private_root"]:  # an app whose front page sends everyone to sign in
+            self.send("", 302, headers={"Location": "/login"})
+        elif path == "/":
             self.send(page("Round 18 shop", "Round 18 shop",
                            '<nav><a href="/shop/cart">Cart</a> <a href="/login">Sign in</a> '
                            '<a href="/reports">Reports</a></nav><p>Welcome to the shop.</p>'))

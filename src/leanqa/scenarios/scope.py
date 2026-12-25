@@ -93,6 +93,30 @@ def split_checks(checks: Any) -> tuple[list[str], list[str]]:
     return known, unknown
 
 
+def split_skipped(skip: Any) -> tuple[list[str], list[str]]:
+    """The checks a caller asked to leave out (same names as ``checks``), and the unknown names. Nothing asked:
+    nothing left out. Raises ScopeError when no name is known: a typo must not start a run that still has the
+    check the caller wanted skipped."""
+    if skip in (None, "", []):
+        return [], []
+    known, unknown = split_checks(skip)
+    return [c for c in known if c != NONE], unknown
+
+
+def signin_choice(signin: Any, goal: str = "") -> str:
+    """``"skip"`` when the caller asked not to sign in (the ``signin`` argument, or a goal that says so), else "".
+    ``"ask"`` is today's behaviour and overrides the goal. Raises ScopeError for another value."""
+    from .intent import read_goal
+
+    value = str(signin or "").strip().lower()
+    if value not in ("", "skip", "ask"):
+        raise ScopeError(f"signin must be \"skip\" (do not sign in) or \"ask\" (ask for an account when a page "
+                         f"needs one), or empty; got “{str(signin)[:40]}”")
+    if value == "ask":
+        return ""
+    return "skip" if value == "skip" or read_goal(goal)["signin"] == "skip" else ""
+
+
 def clean_checks(checks: Any) -> list[str]:
     """The known check names asked for (see split_checks); unknown ones are left out."""
     return split_checks(checks)[0]

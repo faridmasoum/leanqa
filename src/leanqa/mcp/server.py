@@ -559,6 +559,10 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         from ..scenarios.scope import describe
 
         lines.append(f"SCOPE: {describe(options['scope'], summary.get('visited'), summary.get('audits'))}.")
+    not_opened = summary.get("requested_not_opened") or {}
+    if not_opened:
+        lines.append(f"NOT OPENED: {not_opened['path']} was never opened ({not_opened['why']}), so this run says "
+                     "nothing about it.")
     load = summary.get("maybe_load") or {}
     if load:
         why = []
@@ -1000,7 +1004,7 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
                         settings: Any = None, unattended: bool = False, paths: Any = None, checks: Any = None,
                         selector: str = "", follow_links: bool = False, secrets: dict[str, str] | None = None,
                         changed_files: Any = None, only_changed: bool = False, include_json: bool = False,
-                        save_scenarios: bool = False) -> str:
+                        save_scenarios: bool = False, signin: str = "", skip_checks: Any = None) -> str:
     """Shared by the MCP tool and the REST endpoint for agents without MCP."""
     if not url or not url.startswith(("http://", "https://")):
         return "Give the URL where the app is running, including http:// (for example http://localhost:3000)."
@@ -1009,6 +1013,9 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         custom = parse_scenarios(scenarios)
     except ScenarioError as exc:
         return scenario_error(exc)
+    from .. import serverlock
+    from ..scenarios import intent
+    from ..scenarios import scope as scoping
     from ..scenarios.scope import CHECKS, ScopeError
 
     try:
@@ -1017,6 +1024,13 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         return (str(exc).split(" Known: ")[0] + " Nothing was started. Each check: "
                 + "; ".join(f"{k}: {v}" for k, v in CHECKS.items())
                 + ". Or \"scenarios\" (also \"none\") to run only the given scenarios.")
+    try:
+        signin_mode = scoping.signin_choice(signin, goal)
+        skipped, skip_unknown = scoping.split_skipped(skip_checks)
+    except ScopeError as exc:  # a value that means nothing must not start a run that does the opposite
+        return str(exc).split(" Known: ")[0].rstrip(".") + ". Nothing was started. Checks: " + ", ".join(CHECKS) + "."
+    wants = intent.read_goal(goal)
+    named_checks = [str(c).strip().lower() for c in (_as_list(checks) if isinstance(checks, str) else checks or [])]
 
     base = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
     try:
@@ -1031,6 +1045,63 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
     # Given scenarios are the selection: a goal never adds pages or packs to them (it stays the run's description).
     planned, needs_flow = generator.scenarios_for_goal(goal) if not custom and not scope else ([], False)
     notes: list[str] = [f"Note: {bound}."] if bound else []
+    if skip_unknown:
+        notes.append(f"Note: unknown check name {scoping.unknown_text(skip_unknown)} in skip_checks left out; the "
+                     "others were skipped.")
+        serverlock.log(core.settings.home, f"test_website: unknown skip_checks left out: {skip_unknown}")
+    if signin_mode == "skip":
+        why = "signin=\"skip\"" if str(signin).strip().lower() == "skip" else "your goal says so"
+        notes.append(f"PLAN: sign-in is skipped ({why}); pages that need it are reported as not tested. "
+                     "Pass signin=\"ask\" to be asked for an account instead.")
+        serverlock.log(core.settings.home, f"test_website: sign-in skipped ({why})")
+    # Forms need permission to submit test data: not planned unless the caller named them or approved the side
+    # effects, and never when the goal says no form is to be submitted (round 18).
+    named_forms = "forms" in named_checks or bool(re.search(generator.FORMS_PATTERN, intent.without_negated(goal), re.I))
+    if wants["forms"] is False:
+        drop_forms = "the goal says no form is to be submitted"
+    elif not approve_side_effects and not named_forms and not _declared_submit(project, settings, base):
+        drop_forms = ("approve_side_effects is false. Pass approve_side_effects=true to run it, or "
+                      "checks=[..., \"forms\"] to be asked first")
+    else:
+        drop_forms = ""
+    leave_out = [*skipped, *(["forms"] if drop_forms else [])]
+    if planned and leave_out:
+        before = [s.name for s in planned]
+        planned = generator.drop_checks(planned, leave_out)
+        gone = [n for n in before if n not in [s.name for s in planned]]
+        if gone:
+            serverlock.log(core.settings.home, f"test_website: left out of the plan: {gone} ({leave_out})")
+        if drop_forms and any(generator.pack_key(n) == "forms" for n in gone):
+            notes.append(f"PLAN: the forms check was left out: {drop_forms}.")
+        if skipped and gone:
+            notes.append("PLAN: skip_checks left out: " + ", ".join(gone) + ".")
+        if not planned and not custom and not needs_flow:
+            return ("skip_checks (and the forms rule) left out every check this run would have run, so nothing was "
+                    "started. Skipped: " + ", ".join(leave_out) + ".")
+    if skipped and custom and not scope:
+        notes.append("PLAN: skip_checks changes nothing here: only your scenarios run.")
+    pruned = False
+
+    def prune_scope() -> str:
+        """The scope's checks without what was skipped and without forms the run may not submit; run once, after
+        the checks, the defaults and the goal's additions are worked out. A message when nothing is left."""
+        nonlocal pruned
+        if pruned or not scope or scoping.scenarios_only(scope["checks"]):
+            return ""
+        pruned = True
+        dropped = [c for c in skipped if c in scope["checks"]]
+        if dropped:
+            scope["checks"] = [c for c in scope["checks"] if c not in dropped]
+            notes.append(f"PLAN: skip_checks left out {', '.join(dropped)}.")
+            serverlock.log(core.settings.home, f"test_website: skip_checks left {dropped} out of the scope")
+        if drop_forms and "forms" in scope["checks"]:
+            scope["checks"] = [c for c in scope["checks"] if c != "forms"]
+            notes.append(f"PLAN: the forms check was left out: {drop_forms}.")
+            serverlock.log(core.settings.home, f"test_website: the forms check was left out: {drop_forms}")
+        if not scope["checks"]:
+            return ("skip_checks (and the forms rule) left out every check of this run, so nothing was started. "
+                    "Skipped: " + ", ".join(leave_out) + ".")
+        return ""
     if scope and scope.get("ignored"):
         from ..scenarios.scope import unknown_text
 
@@ -1043,8 +1114,6 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         notes.append(f"PLAN: only your {rows} scenario{'s' if rows != 1 else ''} (the goal adds nothing to them).")
     elif goal and scope:
         # paths decide the pages; the goal may name checks that were left out of `checks`, and those are added.
-        from ..scenarios import scope as scoping
-
         if scoping.scenarios_only(scope["checks"]):
             notes.append("PLAN: checks asks for scenarios only and none were given, so the goal added nothing.")
         else:
@@ -1053,7 +1122,9 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
             notes.append("PLAN: paths/checks decide what runs; your goal also names "
                          + (f"{', '.join(added)}, added to the checks." if added else
                             "no check beyond them, so it added nothing (it stays the run's description)."))
-        if generator.FLOW_HINT.search(goal) and not scoping.scenarios_only(scope["checks"]):
+            if message := prune_scope():
+                return message
+        if generator.FLOW_HINT.search(intent.without_negated(goal)) and not scoping.scenarios_only(scope["checks"]):
             # The goal names a journey: plan it inside the paths, or stop before anything runs with a stub.
             from .. import serverlock
 
@@ -1085,6 +1156,8 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         notes.append("PLAN: your goal was read as: " + (", ".join(s.name for s in planned) or "a user journey")
                      + (" + a user journey" if needs_flow and planned else "")
                      + ". For an exact selection pass paths=[...] and/or checks=[...] instead of a goal.")
+    if message := prune_scope():  # a scope without a goal, or with given scenarios: the same rules
+        return message
     if needs_flow and not custom:
         router = core.router()
         flows = await generator.plan_with_ai(router, project, goal) if router.text_enabled else []
@@ -1115,10 +1188,15 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
                 scenario.steps[0].value = value
     if scope and urlsplit(url).path not in ("", "/"):
         scope["start"] = _path(url)  # every pass over the scope (desktop, phone, tablet) starts at the page given
+    start = _path(url) if urlsplit(url).path not in ("", "/") else ""
+    if start:  # the run opens this page first, whatever scenarios it plans or was given (round 18)
+        serverlock.log(core.settings.home, f"test_website: the page {start} is the run's start page")
     try:
         run = await core.start_run(project["id"], scenarios=custom + planned, options={
             "agent": True, "goal": goal, "auto_approve": approve_side_effects,
             "bound_by": "folder" if project_path else "address",
+            **({"start": start} if start else {}), **({"signin": "skip"} if signin_mode == "skip" else {}),
+            **({"no_forms": True} if wants["forms"] is False else {}),
             **({"given_only": True} if custom and not scope else {}),
             "settings": _with_unattended(settings, unattended), **({"scope": scope} if scope else {}),
             **({"changed_files": _as_list(changed_files), "only_changed": only_changed} if changed_files else {}),
@@ -1221,6 +1299,20 @@ def issue_text(core: LeanQA, issue: dict[str, Any], panel_url: str) -> str:
             lines.append(f"- run {other['run_id']} ({_when(other.get('created_at'))})"
                          + (f": step {step}" if step else "") + f": {other['title'][:120]}")
     return "\n".join(lines)
+
+
+def _declared_submit(project: dict[str, Any], settings: Any, base: str) -> bool:
+    """Does the project file (or the run's settings) say that test data may be submitted into forms? That counts
+    as the approval approve_side_effects would give."""
+    try:
+        for_file, _ = projectfile.split_settings(settings)
+        stored = (project.get("settings") or {}).get("project_file") or {}
+        if stored:
+            for_file = projectfile._merge(stored, for_file)
+        spec = projectfile.resolve(project.get("path") or "", for_file or None)
+    except Exception:  # a broken file is reported by start_run, with its own message
+        return False
+    return spec is not None and spec.decided("submit_forms", base) is True
 
 
 def _with_unattended(settings: Any, unattended: bool) -> Any:
@@ -1585,7 +1677,8 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                            selector: str = "", follow_links: bool = False,
                            secrets: dict[str, str] | None = None, changed_files: list[str] | None = None,
                            only_changed: bool = False, include_json: bool = False,
-                           save_scenarios: bool = False) -> str:
+                           save_scenarios: bool = False, signin: str = "",
+                           skip_checks: list[str] | None = None) -> str:
         """Test a running web app in a real browser and get a short defect report.
 
         To test only part of the project (exactly that, nothing else is opened):
@@ -1594,11 +1687,19 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                 ["scenarios"] (or "none", or []): run only the scenarios given, no audits.
         selector: one component on those pages (CSS selector): accessibility, clicks and forms stay inside it.
         follow_links: also test the pages those pages link to, inside the same paths.
+        skip_checks: checks to leave out, same names as checks, e.g. ["forms", "clicks"]; removed after the
+                checks, the defaults and the goal's additions are worked out. Without paths or checks it removes
+                the matching packs from the plan. A name LeanQA does not know is reported, not ignored.
         The report then says, per page and check, what ran and what did not and why (get_coverage).
 
-        url: where the app runs, e.g. http://localhost:3000 (a deeper path starts the crawl there).
+        url: where the app runs, e.g. http://localhost:3000 (a deeper path is the page the run opens first,
+              also after sign-in was skipped or declined; a run that never opened it ends incomplete).
         goal: plain language, e.g. "everything", "forms and validation", "accessibility on mobile",
-              "broken links". Empty = full check. Recognised goals cost no AI at all.
+              "broken links". Empty = full check. Recognised goals cost no AI at all. What the goal rules out
+              is honoured: "skip sign-in", "public pages only" mean signin="skip"; "do not submit or fuzz
+              forms", "read-only" plan no forms check.
+        signin: "skip" = never sign in and never ask for an account (pages behind sign-in are reported as not
+              tested); "ask" = ask when a page needs one, whatever the goal says; empty = as the goal says.
         scenarios: optional user journeys to run, as YAML text or a list of objects in the LeanQA
               format (call get_scenario_format once). Write them yourself for exact, free tests.
         project_path: optional absolute path of the source folder; lets LeanQA use the project's
@@ -1606,7 +1707,8 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         wait_seconds: how long to wait for the result (max LEANQA_AGENT_WAIT_MAX_S, default 300). If the
               run is still going you get a run_id to wait on with wait_run.
         approve_side_effects: true if the user agreed that LeanQA may submit test data into forms
-              and start the app. Otherwise the run pauses and asks (or follows leanqa.yml).
+              and start the app. Otherwise the run pauses and asks (or follows leanqa.yml); and no forms
+              check is planned unless you name it (checks=[..., "forms"] or "forms" in the goal).
         settings: optional, for this run: leanqa.yml keys (get_project_file_format), which win over the file,
               and project settings such as {"headless": true} (get_capabilities lists them).
         unattended: never wait for a person; anything not declared gets the safe answer.
@@ -1624,7 +1726,8 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                                    panel_url=panel_url, settings=settings, unattended=unattended, paths=paths,
                                    checks=checks, selector=selector, follow_links=follow_links, secrets=secrets,
                                    changed_files=changed_files, only_changed=only_changed,
-                                   include_json=include_json, save_scenarios=save_scenarios)
+                                   include_json=include_json, save_scenarios=save_scenarios, signin=signin,
+                                   skip_checks=skip_checks)
 
     @mcp.tool()
     async def connect(project_path: str = "", url: str = "", capabilities: list[str] | None = None,

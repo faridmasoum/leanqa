@@ -240,14 +240,20 @@ async def _open(page: Page, url: str, index: int, ctx: RunContext,
 # A goal that asks for any of these wants forms typed into; one that does not is read-only (round 14: "confirm the
 # menu loads and the cart shows it" was asked for permission to submit test data into forms).
 GOAL_WANTS_FORMS = re.compile(r"\bforms?\b|validation|xss|inject|sanitiz|input|submit|\bfill|\btype\b|\benter\b|"
-                              r"contact|sign ?up|register|message|chat|comment|review|subscribe|newsletter|book|"
+                              r"contact|sign[ -]?up|register|message|chat|comment|review|subscribe|newsletter|book|"
                               r"search|edit|create|post\b|upload|check ?out|pay", re.I)
 
 
 def read_only_goal(ctx: RunContext) -> bool:
-    """The run has a goal, and nothing in it or in its checks asks for forms to be filled."""
+    """The run has a goal, and nothing in it or in its checks asks for forms to be filled. A goal that says to
+    submit nothing ("Do NOT submit any form", "read-only") is read-only whatever else it names."""
+    from ...scenarios.intent import read_goal, without_negated
+
     goal = str(ctx.options.get("goal") or "")
-    return bool(goal) and not GOAL_WANTS_FORMS.search(goal) and "forms" not in (ctx.scope.get("checks") or [])
+    if ctx.options.get("no_forms") or read_goal(goal)["read_only"]:
+        return True  # "contact" in "Public storefront: home, contact. Do NOT submit any form" is a page, not a form
+    return (bool(goal) and not GOAL_WANTS_FORMS.search(without_negated(goal))
+            and "forms" not in (ctx.scope.get("checks") or []))
 
 
 async def forms_allowed(ctx: RunContext, *, asked_for: bool = False) -> bool:

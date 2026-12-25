@@ -719,32 +719,64 @@ def _secret_label(step: Step) -> str:
     return step.label()
 
 
+def _start_page(ctx: RunContext) -> str:
+    """The page the caller pointed at, as a path with its query: the url's own path, else the first page of the
+    scope that can be opened as it is ("" for a run that starts at the site's front page)."""
+    start = str(ctx.options.get("start") or "")
+    if start:
+        return start
+    return next((p for p in ctx.scope.get("paths") or [] if ":" not in p and "*" not in p), "")
+
+
+def _start_url(ctx: RunContext) -> str:
+    """Where the run starts: the requested page, else the app's address."""
+    start = _start_page(ctx)
+    return ctx.resolve(start) if start else ctx.base_url
+
+
 async def _auto_signin(ctx: RunContext, session: BrowserSession) -> None:
     """Without sign-in steps: when the start page is a sign-in screen, sign in now, before any scenario. When only
     the agent's own scenarios run, this uses known details only and never asks (see auth._not_asking)."""
     if not ctx.base_url.startswith("http") or ctx.project_settings.get("auto_signin") is False:
         return
+    if ctx.options.get("signin") == "skip":
+        # The caller asked for no sign-in: the page is not even looked at for a sign-in screen (the notice is for
+        # a page that really asks, see auth.signin_skipped).
+        ctx.log("not looking for a sign-in screen: the caller asked to skip sign-in")
+        return
+    target = _start_url(ctx)
     page = await session.acquire_page()
     monitor = PageMonitor(page, ctx)
     monitor.muted = True
     ctx.scenario = "Sign in"
     try:
-        if url_key(page.url) != url_key(ctx.base_url) or not ctx.same_origin(page.url):
+        if url_key(page.url) != url_key(target) or not ctx.same_origin(page.url):
             # The pre-flight normally left the start page open: it is checked as it is, without loading it again.
             try:
-                await page.goto(ctx.base_url, wait_until="domcontentloaded")
+                await page.goto(target, wait_until="domcontentloaded")
             except Exception:
                 return
             await settle(page, quiet_ms=2000)
         if not ctx.same_origin(page.url):
             return
-        redirected = url_key(page.url) != url_key(ctx.base_url)
+        redirected = url_key(page.url) != url_key(target)
         screen = await auth.detect(page, ctx, redirected=redirected)
         if screen is None:
             return
         ctx.page = page
         ctx.event({"type": "screen", "action": "attach"})
-        await auth.ensure_signed_in(page, ctx, session, screen, verify=ctx.base_url if redirected else "")
+        await auth.ensure_signed_in(page, ctx, session, screen, verify=target if redirected else "")
+        state = ctx.auth
+        if (state is not None and (state.skipped or state.failed) and _start_page(ctx)
+                and auth.SIGNIN_PATH.search(urlsplit(page.url).path) and url_key(page.url) != url_key(target)):
+            # Signing in was skipped or declined: the browser is still on the sign-in page. Back to the page the
+            # caller asked for, so nothing else is taken for it (round 18).
+            ctx.log(f"signing in was not done; going back to the requested page {_start_page(ctx)}")
+            try:
+                await page.goto(target, wait_until="domcontentloaded")
+                await settle(page, quiet_ms=2000)
+            except Exception as exc:
+                ctx.log(f"could not go back to {_start_page(ctx)}: {str(exc).splitlines()[0][:160]}", "warning")
     finally:
         ctx.page, ctx.scenario = None, ""
         monitor.detach()
@@ -781,6 +813,9 @@ async def _report_pages_behind_signin(ctx: RunContext) -> None:
             title = f"{len(sources)} pages are behind sign-in and were not tested"
             if state is not None and state.failed:
                 why = f"Signing in failed: {state.failed}. Check the sign-in details in the project's settings."
+            elif state is not None and state.skipped and ctx.options.get("signin") == "skip":
+                why = ("Sign-in was skipped because the run was started that way (signin=\"skip\", or a goal that "
+                       "says so). Start it with signin=\"ask\" or declare an account to test these pages.")
             elif state is not None and state.skipped:
                 why = ("No sign-in details were given when LeanQA asked. Add them in the project's settings "
                        "(Settings → Sign in) or answer the sign-in request during the next run.")
@@ -835,10 +870,17 @@ async def preflight(ctx: RunContext, session: BrowserSession) -> None:
 
     page.on("requestfailed", on_failed)
     try:
+        # The page the caller pointed at, not the front page: an app whose "/" sends to its sign-in page is not
+        # "private" for a run that asked for a public page (round 18).
+        opening = _start_url(ctx)
         try:
-            answer = await page.goto(ctx.base_url, wait_until="domcontentloaded")
+            answer = await page.goto(opening, wait_until="domcontentloaded")
+            if opening != ctx.base_url and answer is not None and answer.status >= 400:
+                ctx.log(f"pre-flight: the requested page {_start_page(ctx)} answered HTTP {answer.status}; looking "
+                        "at the app's front page instead", "warning")
+                answer = await page.goto(ctx.base_url, wait_until="domcontentloaded")
         except Exception as exc:
-            ctx.log(f"pre-flight: {ctx.base_url} did not open ({str(exc).splitlines()[0][:200]})", "warning")
+            ctx.log(f"pre-flight: {opening} did not open ({str(exc).splitlines()[0][:200]})", "warning")
             return
         from .auth import SIGNIN_PATH
 
@@ -919,6 +961,44 @@ def _maybe_load(ctx: RunContext) -> dict[str, Any]:
             "succeeded_elsewhere": succeeded[:10], "concurrent_runs": ctx.concurrent}
 
 
+def _requested_not_opened(ctx: RunContext) -> dict[str, str] | None:
+    """The page the caller's url named, when no scenario opened it (and not as a page the app moved it to): ``None``
+    when it was opened, or when the url named no page. ``why`` says what stood in the way."""
+    start = str(ctx.options.get("start") or "")
+    if not start or ctx.options.get("given_only"):
+        return None  # only the caller's scenarios run: they are the selection, and may open other pages by design
+
+    def path_of(url: str) -> str:
+        return urlsplit(url).path.rstrip("/") or "/"
+
+    path = path_of(start)
+    entries = [e for e in ctx.sitemap.values() if e.get("url")]
+    # (a sign-in page counts only when the url named that very page)
+    usable = {path_of(e["url"]) for e in entries if int(e.get("status") or 200) < 400
+              and (path_of(e["url"]) == path or not auth.SIGNIN_PATH.search(urlsplit(e["url"]).path))}
+    if path in ctx.opened or path in usable:
+        return None
+    # The app moved the address (a redirect, or a client-side router): what it landed on counts when it was opened.
+    for landed, asked in ctx.moved.items():
+        if asked == path and (landed in ctx.opened or landed in usable) and not auth.SIGNIN_PATH.search(landed):
+            return None
+    for landing, sources in ctx.redirects.items():
+        entry = ctx.sitemap.get(landing) or {}
+        if any(path_of(source) == path for source in sources) and path_of(entry.get("url") or landing) in usable:
+            return None
+    failed = [int(e.get("status") or 0) for e in entries if path_of(e["url"]) == path]
+    if failed:
+        why = f"it answered {failed[0]}"
+    elif str((ctx.untested.get(route_key(start)) or {}).get("reason") or "").startswith("needs_signin") or any(
+            path_of(source) == path and auth.SIGNIN_PATH.search(urlsplit((ctx.sitemap.get(landing) or {}).get("url")
+                                                                         or landing).path)
+            for landing, sources in ctx.redirects.items() for source in sources):
+        why = "it redirects to sign-in"
+    else:
+        why = "no scenario opened it"
+    return {"path": path, "why": why}
+
+
 def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, cancelled: bool) -> dict[str, Any]:
     by_severity: dict[str, int] = {}
     by_kind: dict[str, int] = {}
@@ -961,6 +1041,14 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
     status = "cancelled" if cancelled else (
         "failed" if failed_for_sure or blocking or roles_failed or nothing_ran else
         "incomplete" if unchecked or harness else "passed")
+    # The page the url named was never opened: whatever passed says nothing about it (round 18).
+    requested = None if cancelled else _requested_not_opened(ctx)
+    if requested is not None:
+        ctx.log(f"the requested page {requested['path']} was never opened ({requested['why']}); the run says nothing "
+                "about it", "warning")
+        if status == "passed":
+            status = "incomplete"
+            ctx.log(f"run is incomplete, not passed: {requested['path']} was never opened")
     if status == "incomplete" and unchecked:
         ctx.log(f"run is incomplete, not passed: {len(unchecked)} scenario(s) end on an unchecked action: "
                 + ", ".join(unchecked[:5]))
@@ -979,6 +1067,7 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
                      **({"roles": "failed" if roles_failed else "passed"} if declared_roles(ctx) else {})},
         **({"roles_failed": roles_failed} if roles_failed else {}),
         **({"harness_only": harness} if harness and not failed_for_sure else {}),
+        **({"requested_not_opened": requested} if requested is not None else {}),
         # A role whose sign-in was blocked (a captcha, a missing secret): none of its scenarios tested anything.
         **({"roles_not_tested": untested_roles} if (untested_roles := {
             role: {"why": why, "scenarios": [r["name"] for r in results
@@ -2208,7 +2297,10 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             scoped = [p for p in ctx.scope.get("paths") or [] if ":" not in p and "*" not in p]
             if not any(e.get("forms") is not None for e in ctx.sitemap.values()):
                 # Nothing has mapped the site in this run yet: find the forms first, without auditing.
-                await crawl(page, ctx, monitor, start=scoped or ["/"],
+                # Without paths the map starts at the page the url named (round 18: from "/" it found only the
+                # sign-in page an app sends its front page to), then at the front page.
+                requested = str(ctx.options.get("start") or "")
+                await crawl(page, ctx, monitor, start=scoped or [*([requested] if requested else []), "/"],
                             guessed=[] if scoped else _static_routes(ctx),
                             max_pages=int(options.get("max_pages", 15)), max_depth=0 if scoped else 2, audits=[])
             urls = [e["url"] for e in ctx.sitemap.values() if e.get("forms") and ctx.in_scope(e["url"])] \

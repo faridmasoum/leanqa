@@ -101,6 +101,10 @@ def run(
                                            "\"scenarios\" for the scenarios alone). Repeat for several."),
     selector: str = typer.Option("", "--selector", help="Test only this part of each page (a CSS selector)."),
     follow_links: bool = typer.Option(False, "--follow-links", help="With --path: also open the pages they link to."),
+    signin: str = typer.Option("", "--signin", help="skip: never sign in and never ask for an account; ask: ask "
+                               "when a page needs one, whatever the goal says. Default: as the goal says."),
+    skip_check: list[str] | None = typer.Option(None, "--skip-check", help="Leave this check out (same names as "
+                                                "--check, e.g. forms or clicks). Repeat for several."),
 ) -> None:
     """Test a project or URL once, in the terminal. Exit code 1 when problems are found (with --fail-on: only new
     issues at that severity or worse), 2 when the run could not start or every failure was the harness's (the
@@ -112,7 +116,8 @@ def run(
                                  changed=list(changed or []), since=since, only_changed=only_changed,
                                  unattended=unattended, settings_json=settings_json, project_id=project_id,
                                  secrets=_cli_secrets(secret, env_file),
-                                 scope=_cli_scope(path, check, selector, follow_links)))
+                                 scope=_cli_scope(path, check, selector, follow_links),
+                                 signin=signin, skip_checks=list(skip_check or [])))
     raise typer.Exit(exit_code)
 
 
@@ -185,10 +190,22 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
                as_json: bool, report: Path | None, *, fail_on: str | None = None, changed: list[str] | None = None,
                since: str | None = None, only_changed: bool = False, unattended: bool = False,
                settings_json: str | None = None, project_id: str | None = None,
-               secrets: dict[str, str] | None = None, scope: dict[str, Any] | None = None) -> int:
+               secrets: dict[str, str] | None = None, scope: dict[str, Any] | None = None, signin: str = "",
+               skip_checks: list[str] | None = None) -> int:
     from .core import LeanQA, NotFound
     from .reports import render_report
     from .scenarios import generator
+    from .scenarios import scope as scoping
+
+    try:  # the same reading of both options as test_website's
+        signin_mode = scoping.signin_choice(signin, goal)
+        skipped, skip_unknown = scoping.split_skipped(skip_checks)
+    except scoping.ScopeError as exc:
+        console.print(f"[red]{escape(str(exc).split(' Known: ')[0])}[/]")
+        return 2
+    if skip_unknown:
+        console.print(f"[yellow]unknown check name {escape(scoping.unknown_text(skip_unknown))} left out of "
+                      "--skip-check; the others were skipped.[/]")
 
     settings = get_settings().model_copy(update={"headless": not headed, "extension": headed and get_settings().extension})
     core = LeanQA(settings)
@@ -217,10 +234,27 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
         return 2
 
     scenarios = None
+    scenario_ids: list[str] | None = None
     if goal:
         scenarios, needs_flow = generator.scenarios_for_goal(goal)
         if needs_flow and core.router().text_enabled:
             scenarios = await generator.plan_with_ai(core.router(), project, goal) + scenarios
+    if skipped:
+        if scope and not scoping.scenarios_only(scope["checks"]):
+            kept = [c for c in (scope["checks"] or scoping.DEFAULT_CHECKS) if c not in skipped]
+            scope = {**scope, "checks": kept}
+            left = bool(kept)
+        elif scenarios:
+            scenarios = generator.drop_checks(scenarios, skipped)
+            left = bool(scenarios)
+        else:  # the project's saved scenarios: the smart packs of a skipped check are left out
+            rows = [r for r in core.scenarios(project["id"]) if r["enabled"]]
+            keep = [r["id"] for r in rows if not (r["source"] == "smart" and generator.pack_dropped(r["origin"], skipped))]
+            scenario_ids = keep if len(keep) != len(rows) else None
+            left = bool(keep)
+        if not left:
+            console.print("[red]--skip-check left out every check of this run, so nothing was started.[/]")
+            return 2
     queue = core.hub.subscribe()
 
     async def printer() -> None:
@@ -255,9 +289,9 @@ async def _run(target: str, url: str | None, goal: str, ai: str | None, headed: 
 
     printing = asyncio.create_task(printer())
     try:
-        started = await core.start_run(project["id"], scenarios=scenarios, options={
+        started = await core.start_run(project["id"], scenarios=scenarios, scenario_ids=scenario_ids, options={
             "ai_mode": ai, "auto_approve": yes, "settings": settings_override, "changed_files": changed or [],
-            "bound_by": "address" if is_url else "folder",
+            "bound_by": "address" if is_url else "folder", **({"signin": "skip"} if signin_mode == "skip" else {}),
             "only_changed": only_changed, **({"scope": scope} if scope else {})}, secrets=secrets or None)
         finished = await core.wait_run(started["id"])
         await asyncio.sleep(0.1)

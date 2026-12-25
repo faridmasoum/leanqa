@@ -2103,6 +2103,10 @@ class LeanQA:
                               note: str = "") -> dict[str, str] | None:
         """Pause the run until someone types the sign-in details the page asks for. ``None``: continue without."""
         ctx = self.contexts.get(run_id)
+        if ctx is not None and ctx.options.get("signin") == "skip":
+            # The caller asked for no sign-in (also without a project file): nobody is asked.
+            ctx.log(f"{url} asks to sign in; continuing without: the caller asked to skip sign-in", "info")
+            return None
         if ctx is not None and ctx.spec is not None:
             choice = ctx.decisions.get("signin") or ctx.spec.signin.on_missing
             if ctx.spec.unattended or choice == "skip" or (choice is None and ctx.spec.signin.roles):
