@@ -567,6 +567,9 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     if not_opened:
         lines.append(f"NOT OPENED: {not_opened['path']} was never opened ({not_opened['why']}), so this run says "
                      "nothing about it.")
+    if summary.get("unverified_expectations"):
+        lines.append(f"UNVERIFIED: {summary['unverified_expectations']} expectation(s) written by a model failed "
+                     "without ever having held; they are listed as unverified, not as app defects.")
     load = summary.get("maybe_load") or {}
     if load:
         why = []
@@ -702,7 +705,9 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
             continue
         lines.append(f"Failed scenarios, {CAUSES[cause]}:" if len(by_cause) > 1 or cause != "app"
                      else "Failed scenarios:")
-        lines += [f"- {r['name']}: {clip(r['error'] or '', 400)}" + _reclassified(r) for r in group[:5]]
+        lines += [f"- {r['name']}: {clip(r['error'] or '', 400)}" + _reclassified(r)
+                  + (" [unverified expectation, not an app defect]" if failure_cause(r)[1].get("unverified") else "")
+                  for r in group[:5]]
     lines.append(f"Panel: {panel_url}/runs/{run_id}")
     lines.append(f"STATE: {state}")
     shown = compare["shown"] if compare is not None else run["issues"]

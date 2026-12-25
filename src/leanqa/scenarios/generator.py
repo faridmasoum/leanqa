@@ -343,7 +343,9 @@ async def plan_with_ai(router: AiRouter, project: dict[str, Any], goal: str, *, 
         "Rules: only user journeys (the crawl and audits already run separately); use targets that exist "
         "in the application description when possible; 3-10 steps each; end with an assertion; assert only text "
         "the application description shows, and for an amount check the number and the name as separate "
-        "expect_text steps (the app may write “40 × Kebab” where you would write “Kebab x40”).\n"
+        "expect_text steps (the app may write “40 × Kebab” where you would write “Kebab x40”). "
+        "Never assert text inside a collapsed, hidden or not-yet-opened part of a page before the step that opens "
+        "it, and assert an address as it is after redirects, not the one you opened.\n"
         'Answer with JSON only: {"scenarios": [{"name": "...", "steps": [...]}]}'
     )
     answer = await router.ask_text(

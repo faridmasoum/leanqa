@@ -56,12 +56,14 @@ Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - che
 Assertions   Each waits up to the step timeout for the page to match, then fails. A check passes only on what it
              names: it is never matched by similarity (a failed one names the closest element on the page instead).
              - expect_text: "words"     the page's visible text contains the words (case-insensitive substring;
-                                        no regex). Also {text: "words"}.
+                                        no regex). Also {text: "words"}. Text in a collapsed or hidden part
+                                        is not visible: open that part first.
              - expect_no_text: "words"  the visible text does not contain them (waits for it to go)
              Both take {text: "words", within: TARGET, last: N}: only the text of the elements TARGET
                matches (the last N of them), e.g. the newest chat reply, not the whole transcript:
                expect_no_text: {text: "Saturday", within: {css: .message}, last: 1}
-             - expect_url: /part        the address contains /part; re:REGEX matches a regular expression
+             - expect_url: /part        the address contains /part; re:REGEX matches a regular expression.
+                                        It is the address after redirects: name where a route lands.
              - expect_title: "words"    the title contains the words; re:REGEX allowed
              - wait_for: TARGET         an element is visible (e.g. wait_for: {text: "Order received"});
                                         wait_for: {url: /dashboard} waits for the address (= wait_until url)

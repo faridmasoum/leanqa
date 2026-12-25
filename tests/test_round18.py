@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from leanqa.core import LeanQA
+from leanqa.engine.runner import result_cause
 from leanqa.mcp.server import delegate_test
 from leanqa.scenarios.model import Scenario
 
@@ -596,3 +597,197 @@ async def test_a_declined_forms_permission_is_one_row_and_one_refusal_line(core,
                      "skipped: submitting forms was declined earlier in this run"], detail["results"][0]["steps"]
     refusals = [e for e in _events(core.db, run_id) if "permission to submit forms was denied" in e.get("message", "")]
     assert len(refusals) == 1, refusals
+
+
+# --- 7. a model's check is the app's defect only when it held before; expect_url understands a redirect ------------
+HIDDEN_HEADING = "name: Archive\n{tags}steps:\n  - goto: /admin/board\n  - expect_text: Archived tasks\n"
+
+
+def _assertion_issues(detail: dict) -> list[dict]:
+    return [i for i in detail["issues"] if i["kind"] == "assertion"]
+
+
+async def run_in(core: LeanQA, project_id: str, text: str, **options) -> dict:
+    """Another run of the same project (``run`` makes a new project each time)."""
+    started = await core.start_run(project_id, scenarios=[Scenario.from_yaml(text)], **options)
+    await core.wait_run(started["id"], timeout=120)
+    return core.run_detail(started["id"])
+
+
+async def test_a_model_check_on_text_in_a_collapsed_section_is_unverified_not_a_defect(core, site):
+    from leanqa.mcp.server import run_report
+
+    _, base = site
+    detail = await run(core, base, HIDDEN_HEADING.format(tags="tags: [ai]\n"))
+    result = detail["results"][0]
+    assert result["status"] == "failed"
+    # a closed <details> has no innerText, so LeanQA's lookup finds the heading absent rather than hidden
+    assert "expected to see the text “Archived tasks”" in result["error"], result["error"]
+    assert result["error"].split(": ", 1)[1].startswith("unverified expectation (written by a model"), result["error"]
+    assert result_cause(result) == "scenario"
+    (issue,) = _assertion_issues(detail)
+    assert issue["title"] == "Unverified expectation in scenario “Archive” (step 2)", issue["title"]
+    assert issue["severity"] == "medium"  # as every model-written failure: the label and the cause say more
+    assert issue["details"]["unverified"] is True and issue["details"]["cause"] == "scenario"
+    assert issue["description"].startswith("This check was written by a model and has never been seen to hold"), issue
+    assert detail["summary"]["unverified_expectations"] == 1
+    assert detail["status"] != "failed", detail["status"]
+    report = run_report(core, detail["id"], "http://panel")
+    assert "UNVERIFIED: 1 expectation(s) written by a model failed without ever having held" in report, report
+
+
+async def test_the_callers_own_check_on_hidden_text_still_fails_as_the_apps(core, site):
+    _, base = site
+    detail = await run(core, base, HIDDEN_HEADING.format(tags=""))
+    result = detail["results"][0]
+    assert result["status"] == "failed" and "expected to see the text “Archived tasks”" in result["error"]
+    assert "unverified" not in result["error"]
+    assert result_cause(result) == "app"
+    (issue,) = _assertion_issues(detail)
+    assert issue["title"] == "Scenario “Archive” failed at step 2" and issue["severity"] == "high", issue
+    assert "unverified" not in issue["details"] and "unverified_expectations" not in detail["summary"]
+    assert detail["status"] == "failed"
+
+
+@pytest.fixture(scope="module")
+def hidden_site():
+    """The round 9 site: its /hidden-text page holds text that is in the page but hidden (display: none, faded...)."""
+    spec = importlib.util.spec_from_file_location("round9_server_for_18",
+                                                  Path(__file__).parent / "fixtures" / "round9" / "server.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    httpd = module.make_server(0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+
+
+async def test_a_model_check_on_hidden_text_is_unverified_and_keeps_the_hidden_explanation(core, hidden_site):
+    text = "name: Offers\n{tags}steps:\n  - goto: /hidden-text\n  - expect_text: Secret offer\n"
+    detail = await run(core, hidden_site, text.format(tags="tags: [ai]\n"))
+    result = detail["results"][0]
+    assert result["status"] == "failed"
+    assert "the text is in the page, but hidden" in result["error"], result["error"]
+    assert result["error"].split(": ", 1)[1].startswith("unverified expectation"), result["error"]
+    assert result_cause(result) == "scenario"
+    (issue,) = _assertion_issues(detail)
+    assert issue["severity"] == "medium" and issue["details"]["unverified"] is True
+    assert detail["summary"]["unverified_expectations"] == 1 and detail["status"] != "failed"
+    # the caller's own check on the same hidden text is unchanged: it fails as the app's
+    detail = await run(core, hidden_site, text.format(tags=""))
+    result = detail["results"][0]
+    assert "the text is in the page, but hidden" in result["error"] and "unverified" not in result["error"]
+    assert result_cause(result) == "app" and detail["status"] == "failed"
+
+
+REDIRECT_PLAIN = "name: {name}\n{tags}steps:\n  - goto: {goto}\n  - expect_url: \"{expect}\"\n"
+
+
+async def test_a_model_address_that_a_redirect_replaces_is_a_scenario_problem_naming_it(core, site):
+    _, base = site
+    # "/reports?x=1" is the address the scenario opened; the app sends it to /reports/daily, query dropped
+    for expect in ("re:/reports$", "/reports?x=1"):
+        detail = await run(core, base, REDIRECT_PLAIN.format(name="Reports", tags="tags: [ai]\n",
+                                                             goto="/reports?x=1", expect=expect))
+        result = detail["results"][0]
+        assert result["status"] == "failed"
+        assert "the app redirects /reports to /reports/daily (it is " in result["error"], result["error"]
+        assert "unverified" not in result["error"]
+        assert result_cause(result) == "scenario", expect
+        assert detail["status"] != "failed"
+        (issue,) = _assertion_issues(detail)
+        assert issue["details"]["cause"] == "scenario" and not issue["details"].get("unverified")
+    # an address the redirect does not explain is a guess nobody saw hold, not an app defect either
+    detail = await run(core, base, REDIRECT_PLAIN.format(name="Weekly", tags="tags: [ai]\n", goto="/reports",
+                                                         expect="/reports/weekly"))
+    result = detail["results"][0]
+    assert "redirects" not in result["error"], result["error"]
+    assert result["error"].split(": ", 1)[1].startswith("unverified expectation"), result["error"]
+    assert result_cause(result) == "scenario"
+    assert detail["summary"]["unverified_expectations"] == 1
+
+
+async def test_the_callers_address_that_a_redirect_replaces_is_a_scenario_problem_naming_it(core, site):
+    _, base = site
+    detail = await run(core, base, REDIRECT_PLAIN.format(name="Reports", tags="", goto="/reports",
+                                                         expect="re:/reports$"))
+    result = detail["results"][0]
+    assert result["status"] == "failed"
+    assert "the app redirects /reports to /reports/daily" in result["error"], result["error"]
+    assert result_cause(result) == "scenario"
+    (issue,) = _assertion_issues(detail)
+    assert issue["details"]["cause"] == "scenario" and issue["severity"] == "medium", issue
+    assert "unverified_expectations" not in detail["summary"]
+    # a caller's address no redirect explains stays the app's, as before
+    detail = await run(core, base, REDIRECT_PLAIN.format(name="Weekly", tags="", goto="/reports",
+                                                         expect="/reports/weekly"))
+    assert result_cause(detail["results"][0]) == "app" and detail["status"] == "failed"
+
+
+BOARD_TITLE = "name: Board\ntags: [ai]\nsteps:\n  - goto: /admin/board\n  - expect_text: Board\n"
+
+
+async def test_a_model_check_that_held_in_an_earlier_run_is_a_regression_when_it_fails(core, site):
+    module, base = site
+    project = await core.create_project(base_url=base, with_outline=False)
+    core.update_project(project["id"], {"settings": QUIET})
+    first = await run_in(core, project["id"], BOARD_TITLE)
+    assert first["results"][0]["status"] == "passed", first["results"][0]["error"]
+    stored = core.project(project["id"])["analysis"]["held_expectations"]
+    assert stored and all(isinstance(t, float) for t in stored.values()), stored
+    module.STATE["board_title"] = "Tasks"
+    second = await run_in(core, project["id"], BOARD_TITLE)
+    result = second["results"][0]
+    assert result["status"] == "failed"
+    assert "(this expectation held before: in an earlier run)" in result["error"], result["error"]
+    assert "unverified" not in result["error"]
+    assert result_cause(result) == "app"
+    (issue,) = _assertion_issues(second)
+    assert issue["title"] == "Scenario “Board” failed at step 2" and not issue["details"].get("unverified"), issue
+    assert "unverified_expectations" not in second["summary"]
+    assert set(stored) <= set(core.project(project["id"])["analysis"]["held_expectations"])
+    # a project that never saw it hold treats the same failure as a guess
+    other = await run(core, base, BOARD_TITLE)
+    assert other["results"][0]["error"].split(": ", 1)[1].startswith("unverified expectation")
+
+
+async def test_a_check_that_held_earlier_in_the_run_is_a_regression_when_it_fails_later(core, site):
+    _, base = site
+    scenarios = [  # the caller's passing check proves "Ready" on the board; the model's later one then fails
+        Scenario.from_yaml("name: Looks\nsteps:\n  - goto: /admin/board\n  - expect_text: Ready\n"),
+        Scenario.from_yaml("name: Stale\ntags: [ai]\nsteps:\n  - goto: /admin/board\n  - click: Refresh\n"
+                           "  - expect_text: Ready\n"),
+    ]
+    project = await core.create_project(base_url=base, with_outline=False)
+    core.update_project(project["id"], {"settings": QUIET})
+    started = await core.start_run(project["id"], scenarios=scenarios)
+    await core.wait_run(started["id"], timeout=120)
+    detail = core.run_detail(started["id"])
+    stale = next(r for r in detail["results"] if r["name"] == "Stale")
+    assert stale["status"] == "failed" and stale["steps"][1]["status"] == "passed", stale["steps"]
+    assert "(this expectation held before: earlier in this run)" in stale["error"], stale["error"]
+    assert "unverified" not in stale["error"] and result_cause(stale) == "app"
+    assert "unverified_expectations" not in detail["summary"]
+
+
+async def test_a_run_stores_what_held_and_keeps_the_older_entries(core, site):
+    _, base = site
+    project = await core.create_project(base_url=base, with_outline=False)
+    core.update_project(project["id"], {"settings": QUIET})
+    await run_in(core, project["id"], BOARD_TITLE)
+    first = dict(core.project(project["id"])["analysis"]["held_expectations"])
+    await run_in(core, project["id"], "name: Cart\ntags: [ai]\nsteps:\n  - goto: /shop/cart?shift=always\n"
+                                      "  - expect_text: Your cart\n")
+    merged = core.project(project["id"])["analysis"]["held_expectations"]
+    assert set(first) < set(merged), (first, merged)
+
+
+def test_a_held_key_is_one_assertion_on_one_page():
+    from leanqa.engine.runner import held_key
+    from leanqa.scenarios.model import Step
+
+    a = Step.parse({"expect_text": "  Board  "})
+    assert held_key(a, "http://x/admin/board?y=1") == held_key(Step.parse({"expect_text": "board"}),
+                                                               "http://x/admin/board")
+    assert held_key(a, "http://x/admin/board") != held_key(a, "http://x/admin/other")
+    assert held_key(a, "http://x/") != held_key(Step.parse({"expect_no_text": "board"}), "http://x/")

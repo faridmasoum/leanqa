@@ -166,6 +166,11 @@ class RunContext:
     # the box and styles of the element a failed step was about (js q.box), attached to its issue
     failure_element: dict[str, Any] | None = None
     scenario_source: str = ""  # the running scenario's source ("ai": written by a model, its guesses unverified)
+    # Assertions seen to hold (round 18): a model's check that fails is the app's only when its key is here (earlier
+    # in this run) or in held_before (earlier runs of the project); otherwise it is an unverified guess.
+    held: set[str] = field(default_factory=set)
+    held_before: set[str] = field(default_factory=set)
+    goto_landed: str = ""  # where the scenario's last goto ended (an expect_url right after it asks what moved)
     scenario_moved: bool = False  # the running scenario opened or changed the page itself (see crawl)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     command_answers: dict[str, bool] = field(default_factory=dict)  # command step -> allowed, asked once a run

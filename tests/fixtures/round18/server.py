@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-STATE: dict = {"log": [], "cart_loads": 0, "slow_calls": 0, "private_root": False}
+STATE: dict = {"log": [], "cart_loads": 0, "slow_calls": 0, "private_root": False, "board_title": "Board"}
 _LOCK = threading.Lock()
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 SLOW_SECONDS = 3.5
@@ -26,6 +26,7 @@ def reset() -> None:
         STATE["cart_loads"] = 0
         STATE["slow_calls"] = 0
         STATE["private_root"] = False
+        STATE["board_title"] = "Board"
 
 
 def writes() -> list[dict]:
@@ -159,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
 <button type="submit">Send reset link</button>
 </form>"""))
         elif path == "/admin/board":
-            self.send(page("Board", "Board", BOARD_BODY, BOARD_SCRIPT))
+            self.send(page("Board", STATE["board_title"], BOARD_BODY, BOARD_SCRIPT))
         elif path == "/api/tasks":
             self.send_json({"tasks": [{"id": 1, "title": "Write tests"}]})
         elif path == "/reports":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -48,8 +49,13 @@ class EnvironmentProblem(StepFailed):
 
 
 class UnverifiedExpectation(StepFailed):
-    """A text check a model wrote failed, and nothing like its text is on the page: the guess is unverified, so
-    it says nothing about the app (cause "scenario")."""
+    """A check a model wrote failed and the same check has never been seen to hold (in this run or an earlier one):
+    the guess is unverified, so it says nothing about the app (cause "scenario")."""
+
+
+class RedirectedExpectation(StepFailed):
+    """An expect_url names an address the app moves away from by design (a redirect): the scenario expects what the
+    app replaces, whoever wrote it (cause "scenario")."""
 
 
 class StepSkipped(Exception):
@@ -79,6 +85,7 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
     ctx.session = session
     roles = declared_roles(ctx)
     await _install_guards(ctx, session)
+    _load_held(ctx)
     try:
         await preflight(ctx, session)
         ctx.progress.set_phase("signing in")
@@ -178,6 +185,7 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
             ctx.db.update("issues", issue["id"], {"details": issue["details"]})
     if ctx.sitemap:
         _save_sitemap(ctx)
+    _save_held(ctx)
     if not cancelled and not roles:
         await _report_pages_behind_signin(ctx)
     _deep_links(ctx)
@@ -1087,8 +1095,13 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
                 "LeanQA or the environment), not app defects: " + ", ".join(harness[:5]))
     not_reached = {r["name"]: [s["label"] for s in r.get("steps") or [] if s.get("status") == "not_reached"]
                    for r in results}
+    unverified = sum(1 for issue in ctx.issues.values() if (issue.get("details") or {}).get("unverified"))
+    if unverified:
+        ctx.log(f"{unverified} expectation(s) written by a model failed without ever having held: listed as unverified, "
+                "not as app defects")
     return {
         "status": status,
+        **({"unverified_expectations": unverified} if unverified else {}),
         # The verdicts behind the one status: the scenarios' own checks, what the audits found (critical/high), and
         # whether every declared role signed in as itself.
         "verdicts": {"scenarios": "failed" if failed_for_sure or nothing_ran else
@@ -1236,7 +1249,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
     ctx.viewport = scenario.viewport
     ctx.page_actions, ctx.variables, ctx.last_status = [], dict(scenario.variables), None
     ctx.idle_click, ctx.scenario_moved, ctx.signin_redirect = "", False, ""
-    ctx.typed = []
+    ctx.typed, ctx.goto_landed = [], ""
     from . import client_address
 
     address = client_address.choose(ctx, scenario)
@@ -1306,6 +1319,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
             ctx.current_step = f"step {number} ({label})"
             ctx.scenario_moved = bool(setup) or number > 1
             ctx.failure_element = None
+            judged = ""  # "unverified" or "regression": how a failed check a model wrote was classed
             try:
                 note = await _execute(page, step, ctx, monitor, record)
                 ctx.step_began = began
@@ -1314,6 +1328,8 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 crashed = await _crashed(page, ctx, step, monitor, crashes)
                 if crashed:
                     raise StepFailed(crashed)
+                if step.action in ASSERTIONS:  # it held: a later failure of the same check is the app's change
+                    _remember_held(ctx, step, page.url, note)
             except StepSkipped as exc:
                 record["status"], record["note"] = "skipped", str(exc)
                 if isinstance(exc, SignInBlocked):
@@ -1353,7 +1369,13 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                         f"\n\n(The step itself said: {record['error'][:300]})")
                     record["cause"] = "scenario"
                     ctx.log(f"step {number} failed after {ctx.signin_redirect}: said as a scenario problem")
-                record.setdefault("cause", failure_cause(exc, step, record["error"]))
+                culprit = exc
+                if "cause" not in record:  # a model's check that never held is a guess, not a defect
+                    culprit, record["error"], judged = _judge_model_check(
+                        ctx, step, exc, record["error"], page.url, number)
+                record.setdefault("cause", failure_cause(culprit, step, record["error"]))
+                if judged == "unverified":
+                    record["unverified"] = True
                 element = ctx.failure_element or await _element_box(page, step, ctx)
                 if element:
                     record["element"] = element
@@ -1386,18 +1408,23 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 cause = record.get("cause") or "unclear"
                 if cause == "tool":
                     ctx.log(f"step {number} failed on LeanQA's own lookup: medium, listed as a LeanQA problem")
-                if cause == "scenario":
+                if cause == "scenario" and judged != "unverified":
                     ctx.log(f"step {number} failed because of how the scenario is written ({record['error'][:120]}"
                             "): medium, listed under scenario problems")
+                unverified = judged == "unverified"
                 await ctx.add_issue(
-                    "assertion", "medium" if by_model or cause in ("scenario", "tool", "environment") else "high",
-                    f"Scenario “{scenario.name}” failed at step {number}",
-                    f"Step: {label}\n\n{record['error']}"
-                    + ("\n\nThis scenario was written by a model. Check that the expectation itself is right "
-                       "before treating this as a defect; edit or delete the scenario if it is not." if by_model else ""),
+                    "assertion",
+                    "medium" if by_model or cause in ("scenario", "tool", "environment") else "high",
+                    (f"Unverified expectation in scenario “{scenario.name}” (step {number})" if unverified
+                     else f"Scenario “{scenario.name}” failed at step {number}"),
+                    (UNVERIFIED_ISSUE + f"\n\nStep: {label}\n\n{record['error']}" if unverified else
+                     f"Step: {label}\n\n{record['error']}"
+                     + ("\n\nThis scenario was written by a model. Check that the expectation itself is right "
+                        "before treating this as a defect; edit or delete the scenario if it is not."
+                        if by_model else "")),
                     page=page, screenshot=shot,
                     details={"step": number, "steps": [scenario.step_label(n) for n in range(1, len(sequence) + 1)],
-                             "source": source, "cause": cause,
+                             "source": source, "cause": cause, **({"unverified": True} if unverified else {}),
                              **({"element": record["element"]} if record.get("element") else {}),
                              **({"call_log": record["call_log"]} if record.get("call_log") else {})},
                     fingerprint=f"assertion|{scenario.name}|{number}|{ctx.viewport}",
@@ -1734,6 +1761,10 @@ def result_cause(result: dict[str, Any]) -> str:
 SCENARIO_ERRORS = ("could not find element", "no such enabled control", "elements match", "is not on the page")
 
 
+def _crash_or_server_error(error: str) -> bool:
+    return "the page crashed" in error or re.search(r"answered with HTTP 5\d\d", error) is not None
+
+
 def failure_cause(exc: BaseException, step: Step, error: str) -> str:
     from ..secrets import MissingSecret
 
@@ -1743,9 +1774,10 @@ def failure_cause(exc: BaseException, step: Step, error: str) -> str:
         return "tool"  # LeanQA's own lookup missed what the browser shows: not the app, not the scenario
     if isinstance(exc, EnvironmentProblem):
         return "environment"  # the address did not answer fully, twice: a gateway, tunnel or network
-    if isinstance(exc, StepNotShown | UnverifiedExpectation):
-        return "scenario"  # a field on a step not opened yet; a model's guessed text: the scenario, not the app
-    if "the page crashed" in error or re.search(r"answered with HTTP 5\d\d", error):
+    if isinstance(exc, StepNotShown | UnverifiedExpectation | RedirectedExpectation):
+        # a field on a step not opened yet; a model's guess never seen to hold; an address the app replaces
+        return "scenario"
+    if _crash_or_server_error(error):
         return "app"
     if step.action in ASSERTIONS:
         return "app"  # a check that does not see what it names: the app does not show it (or the check is wrong)
@@ -1754,6 +1786,83 @@ def failure_cause(exc: BaseException, step: Step, error: str) -> str:
     if isinstance(exc, StepFailed):
         return "app"
     return "unclear"
+
+
+# --- what has held (round 18) ----------------------------------------------------------------------------------
+HELD_KEEP = 500  # how many held expectations a project remembers (the most recent)
+UNVERIFIED_PREFIX = "unverified expectation (written by a model, never seen to hold): "
+UNVERIFIED_ISSUE = ("This check was written by a model and has never been seen to hold, so its failure says nothing about "
+                    "the app yet. Confirm it by hand, then fix or delete the step.")
+
+
+def held_key(step: Step, url: str) -> str:
+    """One assertion on one page: the action, its value (lower case, single spaces), its target and the page's path
+    without the query. The same key holding once is what makes a later failure of it a regression."""
+    value = step.value
+    text = json.dumps(value, sort_keys=True, default=str) if isinstance(value, dict | list) else "" if value is None else str(value)
+    target = step.target.describe() if step.target is not None else ""
+    path = urlsplit(url).path or "/"
+    raw = f"{step.action}|{' '.join(text.lower().split())}|{target}|{path}"
+    return hashlib.sha1(raw.encode()).hexdigest()
+
+
+def _remember_held(ctx: RunContext, step: Step, url: str, note: str) -> None:
+    """A passing check proves its expectation, whoever wrote it, unless it passed only loosely or on the
+    scenario's own typed text (those do not show the app does what the check says)."""
+    if "another order or format" in note or note.startswith("weak evidence"):
+        ctx.log(f"{step.action} passed without holding as written ({note[:60]}): not counted as a held expectation")
+        return
+    ctx.held.add(held_key(step, url))
+
+
+def _judge_model_check(ctx: RunContext, step: Step, exc: BaseException, error: str, url: str,
+                       number: int) -> tuple[BaseException, str, str]:
+    """A failed check a model wrote is the app's only when the same check held before; else it is a guess nobody
+    verified. Returns the exception to take the cause from, the error text, and "regression", "unverified" or ""
+    (not a model's check, or a failure with a cause of its own: a missing tool, the environment, a crash)."""
+    if ctx.scenario_source != "ai" or step.action not in ASSERTIONS:
+        return exc, error, ""
+    if failure_cause(exc, step, error) != "app" or _crash_or_server_error(error):
+        return exc, error, ""
+    key = held_key(step, url)
+    where = "earlier in this run" if key in ctx.held else "in an earlier run" if key in ctx.held_before else ""
+    if where:
+        note = f" (this expectation held before: {where})"
+        mark = BEFORE_MARK.search(error)
+        error = error[:mark.start()] + note + error[mark.start():] if mark else error + note
+        ctx.log(f"step {number} {step.action} failed, but the same check held {where}: a regression, the app's")
+        return exc, error, "regression"
+    ctx.log(f"step {number} {step.action} is a model's unverified expectation: it failed and was never seen to hold "
+            "in this or an earlier run; listed as unverified, not as an app defect")
+    error = UNVERIFIED_PREFIX + error
+    return UnverifiedExpectation(error), error, "unverified"
+
+
+def _load_held(ctx: RunContext) -> None:
+    """The expectations earlier runs of the project saw hold (read from the stored project, not the run's copy)."""
+    project = ctx.db.get("projects", ctx.project["id"]) or {}
+    stored = (project.get("analysis") or {}).get("held_expectations") or {}
+    ctx.held_before = set(stored) if isinstance(stored, dict) else set()
+    ctx.log(f"{len(ctx.held_before)} expectation(s) held in earlier runs of this project")
+
+
+def _save_held(ctx: RunContext) -> None:
+    """Merge what held in this run into the project's record (the most recent HELD_KEEP are kept)."""
+    if not ctx.held:
+        ctx.log("no expectation held in this run: the project's record of held expectations is unchanged")
+        return
+    project = ctx.db.get("projects", ctx.project["id"])
+    if not project:
+        return
+    analysis = project.get("analysis") or {}
+    stored = analysis.get("held_expectations")
+    stored = dict(stored) if isinstance(stored, dict) else {}
+    now = time.time()
+    stored.update({key: now for key in ctx.held})
+    kept = dict(sorted(stored.items(), key=lambda item: item[1], reverse=True)[:HELD_KEEP])
+    analysis["held_expectations"] = kept
+    ctx.db.update("projects", project["id"], {"analysis": analysis})
+    ctx.log(f"{len(ctx.held)} expectation(s) held in this run; {len(kept)} stored for the project")
 
 
 async def _element_box(page: Page, step: Step, ctx: RunContext) -> dict[str, Any] | None:
@@ -1866,6 +1975,29 @@ def _matches(actual: str, expected: str) -> bool:
     return expected.lower() in actual.lower()
 
 
+def _moved_from(ctx: RunContext, url: str, expected: str) -> str:
+    """The address the app moved away from that ``expected`` names, when ``url`` is where it went: asked by the
+    scenario's goto (``ctx.moved``, or the goto right before this check) or redirected by the server
+    (``ctx.redirects``). "" when no redirect explains the mismatch."""
+    here = urlsplit(url)
+    here_path = here.path.rstrip("/") or "/"
+
+    def names(asked: str) -> bool:
+        path = urlsplit(asked).path.rstrip("/") or "/"
+        if expected.startswith("re:"):  # an address the pattern describes (the pattern is the caller's own words)
+            return path != here_path and _matches(path, expected)
+        wanted = urlsplit(expected).path.rstrip("/") if expected.startswith(("/", "http")) else ""
+        return bool(wanted) and wanted == path.rstrip("/") and path != here_path
+
+    candidates: list[str] = []
+    if ctx.last_goto and ctx.goto_landed == url and ctx.same_origin(url) and ctx.same_origin(ctx.last_goto):
+        candidates.append(ctx.last_goto)  # the goto right before: the page is where it left it
+    if ctx.moved.get(here_path):
+        candidates.append(ctx.moved[here_path])
+    candidates += sorted(ctx.redirects.get(url_key(url), ()))
+    return next((urlsplit(c).path.rstrip("/") or "/" for c in candidates if names(c)), "")
+
+
 async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor,
                    record: dict[str, Any] | None = None) -> str:
     """Perform one step. Returns a short note (for example how an element was healed). ``record`` is the step's
@@ -1955,6 +2087,7 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 where = landed_path + (f"?{urlsplit(page.url).query}" if urlsplit(page.url).query else "")
                 ctx.log(f"goto {asked_path}: the app moved to {where}")
                 note = "; ".join(filter(None, [note, f"the app moved to {where}"]))
+            ctx.goto_landed = page.url  # an expect_url right after this goto asks whether the app moved it
             moved = _signin_page_left(ctx, wanted, page.url)
             if moved:
                 ctx.signin_redirect = moved
@@ -2156,11 +2289,8 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 message = (f"expected to see the text “{text}” but it is not {where} after waiting "
                            f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer){hidden}"
                            + similar + await _scope_shows(page, target, ctx) + await _before(ctx, page))
-                if by_model and not hidden:
-                    ctx.log(f"expect_text “{text[:60]}” is a model's unverified expectation: nothing like it is "
-                            "on the page")
-                    raise UnverifiedExpectation("unverified expectation (written by a model, never checked against "
-                                                "the page): " + message)
+                # Whether a model's failed check is the app's or a guess is decided where the step's failure is
+                # classed (_judge_model_check): the same for every check, hidden text included.
                 raise StepFailed(message)
         case "expect_request" | "expect_response":
             from .checks.monitor import request_matches
@@ -2234,9 +2364,19 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                                  + await _scope_shows(page, target, ctx) + await _before(ctx, page))
         case "expect_url":
             expected = str(value)
+            # A client-side redirect still in flight must finish before the address is judged (as goto waits).
+            await route_settled(page, ROUTE_SETTLE_MS)
             async def url_ok() -> bool:
                 return _matches(page.url, expected)
             if not await _wait_until(url_ok, timeout):
+                asked = _moved_from(ctx, page.url, expected)
+                if asked:
+                    here = urlsplit(page.url).path or "/"
+                    ctx.log(f"expect_url “{expected[:60]}”: the app redirects {asked} to {here}, so the scenario "
+                            "expects an address the app replaces by design")
+                    raise RedirectedExpectation(
+                        f"expected the address to contain “{expected}” but the app redirects {asked} to {here} "
+                        f"(it is {page.url})" + await _before(ctx, page))
                 raise StepFailed(f"expected the address to contain “{expected}” but it is {page.url}"
                                  + await _before(ctx, page))
         case "expect_title":
