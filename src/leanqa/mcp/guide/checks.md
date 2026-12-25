@@ -14,6 +14,7 @@ Page audits (run on each page opened):
 - security: security headers, cookies, mixed content, password over http.
 - i18n: right-to-left text, garbled encoding, unrendered placeholders such as {{ name }}.
 - visual: pixel difference from the accepted baseline (first sight of a page stores it).
+- network: what makes a page slow or heavy on the wire, read from the run's request log: uncompressed text, files without caching, slow answers, redirect chains, repeated requests, heavy images, third-party weight, HTTP/1.1. Needs capture_network (default summary), else it says it did not run.
 Flow checks (their own steps):
 - clicks: every button, tab, menu and dialog is clicked once and its effect checked. Buttons whose label changes data are skipped without approval.
 - forms: empty, invalid, hostile (XSS) and double submissions; field rules. Needs consent (approve_side_effects, or it asks).
@@ -26,7 +27,7 @@ Flow checks (their own steps):
 - mobile, tablet: the same pages and checks again at phone or tablet size.
 - console: only open the pages in scope and watch errors; no other check.
 - flicker: content that goes blank while a click's requests are in flight. Opt-in, for scenario clicks.
-Default when checks is not given: a11y, perf, layout, images, links, seo, security, i18n, visual, clicks, forms, keyboard, api.
+Default when checks is not given: a11y, perf, layout, images, links, seo, security, i18n, visual, network, clicks, forms, keyboard, api.
 Forms is dropped from the default unless approved (the reply says "PLAN: the forms check was left out").
 
 Special values: checks=['scenarios'], ['none'] or [] run only the scenarios you gave, no audits. Aliases are

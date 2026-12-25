@@ -85,7 +85,7 @@ Each project has its own settings, edited in the panel (project page) or with
 | Setting | Default | Meaning |
 |---|---|---|
 | `setup_steps` | (none) | YAML list of steps run before every scenario, for example a login. See [scenarios.md](scenarios.md#setup-steps-log-in-before-every-scenario). |
-| `audits` | all | Which page audits run automatically: `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`. |
+| `audits` | all | Which page audits run automatically: `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`, `network`. |
 | `auto_audit` | `true` | Audit every page a scenario reaches. Turn off to run only what scenarios ask for. |
 | `allow_destructive` | `false` | Also test forms that look destructive (delete, pay, ...). |
 | `check_external_links` | `false` | Also check links to other websites. |

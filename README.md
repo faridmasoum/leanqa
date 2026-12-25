@@ -148,6 +148,7 @@ All local, no AI. Details, severities and false-positive notes: [docs/checks.md]
 | API | The app's own API calls, seen from the pages: leaked stack traces, SQL errors and server paths, secrets in JSON answers (password hashes, keys, card numbers), invalid JSON, errors reported with HTTP 200, slow calls, the account's data served without sign-in; with your consent, a broken JSON body to each write endpoint (a crash instead of 400 is reported). Documented endpoints (OpenAPI / Swagger) that no page called are listed as untested |
 | Performance | Largest contentful paint, layout shift, time to first byte, page weight (timings from a local development server such as `php -S` are reported as information only). A timing is filed only after it was measured again (the median decides), and as information while the machine is busy |
 | Dialogs | Install prompts, cookie banners, newsletters, tours and error dialogs are named, reported once and closed so the page under them is tested; unknown ones go to a text model or are flagged |
+| Network | Every request of the run is logged (`network.jsonl`, a HAR file with `capture_network: full`): text sent uncompressed, static files without caching, slow first bytes, redirect chains, the same request three times, images heavy on the wire, a page made mostly of third-party bytes; API endpoints with p50 / p95 timings and error counts in the summary |
 | Visual regression | Screenshots compared with accepted baselines, with a diff image |
 | Load and stress | Many simulated visitors at once: `smoke`, `load`, `stress` (step up until a threshold breaks: the breaking point), `spike` (and the recovery time), `soak` (slowing down over time) and `burst` (the same request at the same instant: races and double submissions). Percentiles per second, the rate at which HTTP 429 starts and which proxy sent it, optionally what a real browser page feels under that load |
 | Your journeys | YAML scenarios with assertions, and your existing Playwright / Cypress / Selenium / WebdriverIO tests, translated |
@@ -305,6 +306,12 @@ closing the test window, hiding the bar, allowing or refusing something, answeri
 sign-in details in the panel, changing settings mid-run: each appears in the next report under
 `USER ACTIONS` (who, where the run was, what it changes in the results), and `wait_run` returns at once
 so the agent can tell its user. The agent is told never to undo these or restart the run on its own.
+
+**Looking inside a page.** `inspect_page(url)` is one read-only look with what a browser's developer tools
+show: structure, speed numbers, every request, console messages, cookie and storage names (never values), and
+files with the markup, the visible text, the accessibility outline and a screenshot. `get_artifact(run_id, name)`
+reads any run's files through the server, screenshots as images. A failed step and an issue keep the page's
+markup too, so the agent reads the HTML behind a defect, not only a picture of it.
 
 **Settings per project.** `get_settings(project_id)` shows every setting with its value and where it comes
 from (project, global, default); `update_project_settings(project_id, {...})` changes one project only:

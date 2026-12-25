@@ -139,6 +139,31 @@ filed from one measurement. Every run records the machine's load (`summary.host`
 `busy-host` says so, and the report has a line starting `HOST:`. On systems without a load average (Windows)
 `summary.host` is absent.
 
+### `network`: how the page is sent (once per page)
+
+Read from the run's request log (`capture_network`: `off | summary | full`, default `summary`; `full` also writes
+`network.har` into the run's artifact folder). The audit makes no request and reads no body. It looks at the
+requests of the page it audits, from its last navigation on, and files at most one issue per rule and page, listing up
+to 8 requests and the total. These are improvements, not defects: severities stay low. With `capture_network: off`
+the audit files nothing and the coverage says "capture_network is off". Blocked and failed requests and answers of 400
+or more are left to the passive monitor.
+
+| Rule | Flagged when | Severity |
+|---|---|---|
+| Uncompressed text | own-host answers with status 200 and no `Content-Encoding`, of type document, stylesheet, script, fetch or xhr or with an html, css, javascript, json, xml, svg or plain content type, of at least 2 KB (size unknown: not flagged) | low; medium when the total is 100 KB or more; info on a development server |
+| Static files without caching | own-host stylesheet, script, image, font or media answers with status 200 and no `Cache-Control`, no `ETag` and no `Last-Modified`, or with `Cache-Control: no-store` (`max-age`, `immutable`, an ETag or a `Last-Modified` date is fine) | low; info on a development server |
+| Slow requests | own-host requests (not the page's own document, which `perf` measures) whose time to first byte is 1000 ms or more (known timings only) | low; medium at 3000 ms or more; info while the machine is busy |
+| Redirect chains | a request reached through 2 or more redirects in a row, or the page's own document reached through 2 or more (one redirect is normal) | low |
+| The same request repeatedly | the same GET to the same own-host address (query included), not a document, 3 or more times by one page (twice can be a preload plus a use) | low |
+| Heavy images | an image of 500 KB or more on the wire (`response_bytes`) | low; medium at 1.5 MB or more |
+| Too much third-party | requests to other hosts are more than 50% of the page's transferred bytes and more than 500 KB | info |
+| Old protocol | 20 or more own-host requests, all over HTTP/1.1, on an https page that is not a local address or development server | info |
+
+A development server (a local address with a Python, PHP, Werkzeug, Vite, webpack, uvicorn or Express signature) does
+not compress, cache or multiplex on purpose: its compression, caching and protocol findings are `info`. Third-party
+weight and the protocol are the site's setup: with a declared `scope` they get the origin `site`, as `perf` and the
+security headers do. The same finding on the same page has the same fingerprint in every run.
+
 ### `visual`: visual regression (per viewport)
 
 The first time a page is seen at a viewport (signed in and signed out count as different pages), its screenshot

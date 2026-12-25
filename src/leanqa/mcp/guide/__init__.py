@@ -29,6 +29,7 @@ TOPICS: dict[str, str] = {
     "flow": "every run state (STATE line) and the one call to make next; what PROGRESS and NEXT mean",
     "requests": "REQUEST, PERMISSION, SIGNIN and SETUP: the answer shapes, and what you may answer yourself",
     "checks": "every check and its name for checks=[...]; testing only part of a project (paths, selector...)",
+    "inspect": "inspect_page and get_artifact: a page's markup, text, outline, requests, console and screenshot",
     "scenarios": "passing your own user journeys: the ways to pass them, the common steps, secrets",
     "load": "load and stress tests: kinds, the consent rule, start, watch, adjust, read",
     "errors": "the failure replies the tools give, grouped by cause, each with what to call next",

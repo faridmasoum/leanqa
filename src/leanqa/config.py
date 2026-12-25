@@ -13,6 +13,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AiMode = Literal["off", "minimal", "full"]
+CaptureNetwork = Literal["off", "summary", "full"]
 
 logger = logging.getLogger("leanqa.config")
 PRIVATE_DIR_MODE = 0o700  # the data folder holds test-account passwords, model keys and browser sessions
@@ -83,6 +84,13 @@ class Settings(BaseSettings):
     field_wait_ms: int = 5000
     record_video: bool = False
     trace: bool = False  # keep a Playwright trace for failed scenarios
+    # The log of the requests a run's pages made: off, summary (in the run summary, entries in network.jsonl) or
+    # full (adds network.har). It reads sizes and timings only, never a response body.
+    capture_network: CaptureNetwork = "summary"
+    # Keep the page's markup where something went wrong: off, failures (failed steps) or issues (also an issue's page)
+    capture_html: Literal["off", "failures", "issues"] = "issues"
+    # Console record (console.jsonl): errors (error-level messages and uncaught errors) or all (also warnings, info, log)
+    capture_console: Literal["errors", "all"] = "errors"
     # Real input: the mouse moves to what it clicks and pages scroll with the wheel, as a person would. Some
     # front-end frameworks only react to trusted pointer and wheel events. Off: instant clicks and script scrolling.
     real_input: bool = True

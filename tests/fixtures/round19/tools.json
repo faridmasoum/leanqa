@@ -222,6 +222,20 @@
     "enums": {}
   },
   {
+    "name": "get_artifact",
+    "parameters": [
+      "limit",
+      "name",
+      "offset",
+      "query",
+      "run_id"
+    ],
+    "required": [
+      "run_id"
+    ],
+    "enums": {}
+  },
+  {
     "name": "get_capabilities",
     "parameters": [],
     "required": [],
@@ -327,6 +341,26 @@
       "run_id"
     ],
     "enums": {}
+  },
+  {
+    "name": "inspect_page",
+    "parameters": [
+      "parts",
+      "secrets",
+      "signin",
+      "url",
+      "wait_seconds"
+    ],
+    "required": [
+      "url"
+    ],
+    "enums": {
+      "signin": [
+        "",
+        "skip",
+        "ask"
+      ]
+    }
   },
   {
     "name": "list_issues",

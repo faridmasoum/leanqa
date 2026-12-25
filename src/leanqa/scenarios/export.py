@@ -123,6 +123,8 @@ def _code(step: Step) -> str:
             return f"page.set_viewport_size({size!r})"
         case "screenshot":
             return f"page.screenshot(path={str(value or 'screenshot') + '.png'!r})"
+        case "inspect":
+            return "# inspect: LeanQA saves the page's markup, text, outline, speed numbers and storage here"
         case "expect_text" if step.target is not None:
             return f"expect({_scope_locator(step.target)}).to_contain_text({str(value)!r})"
         case "expect_no_text" if step.target is not None:

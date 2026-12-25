@@ -27,7 +27,7 @@ VIEWPORTS: dict[str, dict[str, int]] = {
     "mobile": {"width": 390, "height": 844},
 }
 
-AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
+AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network")
 
 # action -> (takes a target, takes a value)
 ACTIONS: dict[str, tuple[bool, bool]] = {
@@ -50,6 +50,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "reload_keeps": (False, True),  # reload, then the named regions show what they showed before
     "viewport": (False, True),
     "screenshot": (False, True),
+    "inspect": (False, True),  # save what the page is made of: markup, text, outline, speed, storage, picture
     "expect_text": (False, True),
     "expect_request": (False, True),
     "expect_response": (False, True),

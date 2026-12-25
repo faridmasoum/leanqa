@@ -10,6 +10,21 @@ change below only adds to it.
 ## [Unreleased]
 
 ### Added
+- `inspect_page(url)` (MCP) looks at one page the way a browser's developer tools do, read-only: title and
+  structure, speed numbers, every request, console messages, the names and flags of cookies and storage keys
+  (never their values), and files with the markup, the visible text, the accessibility outline and a screenshot.
+  The scenario step `inspect: name` does the same at any point of a journey.
+- `get_artifact(run_id, name)` (MCP) reads a run's files through the server: the list, a screenshot as an image,
+  a text file in parts with a search. It works when LeanQA runs in a container.
+- Every run keeps a log of its requests (`network.jsonl`; `capture_network: off | summary | full`, `full` also
+  writes `network.har`). The run summary carries `network`: totals, request types, slowest and largest requests,
+  pages, and API endpoints with p50 / p95 timings and error counts. No body and no header value is kept.
+- The `network` audit (on by default) finds text sent uncompressed, static files without caching, slow first
+  bytes, redirect chains, the same request three times, images heavy on the wire, a page made mostly of
+  third-party bytes, and many requests over HTTP/1.1.
+- A failed step and an issue about the page keep the page's markup (password and token fields emptied, long
+  inline scripts left out); `get_issue` shows the file. `capture_html: off | failures | issues`.
+- `capture_console: all` keeps every console message in `console.jsonl`; the default keeps the errors there.
 - The MCP server teaches its own use. `get_guide(topic)` and the resources `leanqa://guide/<topic>` serve nine
   short topics with real replies (`quickstart`, `flow`, `requests`, `checks`, `scenarios`, `load`, `errors`,
   `report-fields`, `recipes`); the prompts `test_my_site`, `verify_fix`, `speed_review` and `triage_failures` name

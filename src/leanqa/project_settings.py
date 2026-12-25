@@ -31,9 +31,15 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
                    None),
     "click_links": (bool, None, "open pages by clicking their link like a person (off: open every page by its "
                     "address)", None),
+    "capture_network": (str, None, "log the requests a run's pages made: off, summary (totals in the run summary, "
+                        "network.jsonl in the run folder) or full (adds network.har)", ("off", "summary", "full")),
+    "capture_html": (str, None, "keep the page's markup as a file when a step fails (failures) and also where an "
+                     "issue is found (issues); off: never", ("off", "failures", "issues")),
+    "capture_console": (str, None, "console.jsonl in the run folder: errors (error messages and uncaught errors) "
+                        "or all (also warnings, info and log messages)", ("errors", "all")),
     # --- project-only settings
     "audits": (list, None, "page checks to run by default: a11y, perf, layout, images, links, seo, security, i18n, "
-               "visual (empty list: none; unset: all)", None),
+               "visual, network (empty list: none; unset: all)", None),
     "auto_audit": (bool, True, "check every page a scenario opens", None),
     "explore_clicks": (bool, True, "click buttons, tabs, menus and dialogs of every page", None),
     "max_clicks": (int, 200, "most controls clicked per run", None),
@@ -60,9 +66,10 @@ PROJECT_KEYS: dict[str, tuple[type, Any, str, tuple[Any, ...] | None]] = {
 }
 # Overrides of a global setting: applied to the run's Settings (see LeanQA._run_task).
 GLOBAL_OVERRIDES = ("ai_mode", "ai_budget_usd", "agent_max_questions", "headless", "show_bar", "step_timeout_ms",
-                    "nav_timeout_ms", "real_input", "click_links", "lock_input", "field_wait_ms")
+                    "nav_timeout_ms", "real_input", "click_links", "lock_input", "field_wait_ms", "capture_network",
+                    "capture_html", "capture_console")
 NEEDS_CONSENT = {"allow_destructive"}
-AUDIT_NAMES = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
+AUDIT_NAMES = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network")
 
 
 class SettingError(ValueError):

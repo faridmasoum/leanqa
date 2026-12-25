@@ -170,7 +170,9 @@ installed only in a project's virtual environment, run it through that environme
 | `answer_run_setup(run_id, start_app?, submit_forms?, signin?)` | Answer every decision of a run in one call, before the browser opens. |
 | `accept_baseline(run_id, issue_ids?)` | Accept a run's issues as known: later reports show only new ones. |
 | `list_untested(run_id, reason?)` | Routes that were not tested, each with its reason. |
-| `get_guide(topic?)` | How to use LeanQA, by topic, with real replies: `quickstart`, `flow`, `requests`, `checks`, `scenarios`, `load`, `errors`, `report-fields`, `recipes`. Without a topic it lists them. The same texts are the resources `leanqa://guide/<topic>` and `GET /llms/<topic>.md`; the prompts `test_my_site`, `verify_fix`, `speed_review` and `triage_failures` name the calls for common jobs. |
+| `get_guide(topic?)` | How to use LeanQA, by topic, with real replies: `quickstart`, `flow`, `requests`, `checks`, `scenarios`, `load`, `errors`, `report-fields`, `recipes`, `inspect`. Without a topic it lists them. The same texts are the resources `leanqa://guide/<topic>` and `GET /llms/<topic>.md`; the prompts `test_my_site`, `verify_fix`, `speed_review` and `triage_failures` name the calls for common jobs. |
+| `inspect_page(url, parts?, wait_seconds?, signin?, secrets?)` | One read-only look at one address with what a browser's developer tools show: title and structure, speed numbers, every request (`network.har`), console messages, cookie and storage names (never values), and files with the markup, the visible text, the accessibility outline and a screenshot. It clicks and submits nothing. A page whose script throws is inspected all the same. |
+| `get_artifact(run_id, name?, query?, offset?, limit?)` | A file a run saved, read through the server (so it also works when LeanQA runs in a container). Without `name`: the list. A screenshot comes back as an image; a text file in parts, by lines (`.jsonl`, `.txt`, `.yml`) or characters (`.html`, `.json`, `.har`), with `query` to search it. Only files in the run's own folder can be named. |
 | `get_capabilities()` | Every kind of check, how to test one part, the settings, and what LeanQA does not test. |
 | `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. For WordPress: REST routes left out as public (by code, or called by the visitor page) and `register_rest_route` calls LeanQA could not read. |
 | `get_user_actions(run_id)` | Everything a person did during the run, with where the run was and the effect. |
@@ -418,7 +420,7 @@ test_website(url, paths=["/checkout", "/cart"], checks=["forms", "a11y", "api"],
 
 - `paths`: pages to test; `/admin` also covers what is under it, `/orders/:id` one level. Nothing else is
   opened, and routes outside the paths are not reported as untested.
-- `checks`: any of `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`,
+- `checks`: any of `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`, `network`,
   `clicks`, `forms`, `keyboard`, `slow_network`, `nav_resilience`, `not_found`, `api`, `mobile`, `tablet`.
   Default: every page check plus `clicks`, `forms`, `keyboard` and `api`; without `approve_side_effects`,
   `forms` is left out unless named. `checks=["scenarios"]` (also

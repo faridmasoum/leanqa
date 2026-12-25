@@ -12,7 +12,7 @@ from typing import Any
 
 from .model import Scenario, statuses
 
-PAGE_AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
+PAGE_AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network")
 # check name -> what it covers. Console errors and failed requests are always watched on every opened page.
 CHECKS: dict[str, str] = {
     "a11y": "accessibility (axe-core): contrast, labels, roles, headings, landmarks",
@@ -24,6 +24,8 @@ CHECKS: dict[str, str] = {
     "security": "security headers, cookies, mixed content, password over http",
     "i18n": "right-to-left text, garbled encoding, unrendered placeholders",
     "visual": "pixel difference from the accepted baseline",
+    "network": "what makes a page slow or heavy on the wire: uncompressed text, files without caching, slow answers, "
+               "redirect chains, repeated requests, heavy images, third-party weight, HTTP/1.1",
     "clicks": "every button, tab, menu and dialog is clicked and its effect checked (dialog accessibility too)",
     "forms": "empty, invalid, hostile (XSS) and double submissions; field rules; a valid submission. Needs consent",
     "keyboard": "Tab order, focus traps, visible focus",
@@ -42,8 +44,9 @@ CHECKS: dict[str, str] = {
 }
 # Names people use for a check, and the check they mean.
 CHECK_HINTS = {
-    "errors": "console", "js": "console", "javascript": "console", "console_errors": "console", "network": "console",
-    "js_errors": "console", "accessibility": "a11y", "axe": "a11y", "contrast": "a11y", "responsive": "layout",
+    "errors": "console", "js": "console", "javascript": "console", "console_errors": "console",
+    "network_errors": "console", "js_errors": "console", "caching": "network", "compression": "network",
+    "requests": "network", "accessibility": "a11y", "axe": "a11y", "contrast": "a11y", "responsive": "layout",
     "performance": "perf", "speed": "perf", "lighthouse": "perf", "tab": "keyboard", "focus": "keyboard",
     "headers": "security", "security_headers": "security", "broken_links": "links", "404": "not_found",
 }

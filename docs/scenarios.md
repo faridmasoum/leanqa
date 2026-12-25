@@ -111,6 +111,7 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_no_failures: [/public/v1, /api/shop/*/live]` | Fails when a request to one of these addresses answered 400 or more, or got no answer at all, since the scenario started, and lists them. A path also matches everything under it; `*` matches one part. `{paths: [...], since: step}` looks only since the step before. |
 | `wait_for: TARGET` | Wait until the element is visible. `wait_for: {url: /dashboard}` waits for the address instead (the same as `wait_until: {url: /dashboard}`). |
 | `screenshot: name` | Save a screenshot as an artifact of the run. |
+| `inspect: name` | Save what the page is made of as files of the run: cleaned markup, visible text, the accessibility outline, speed numbers, the names and sizes (never the values) of cookies and storage keys, and a screenshot. `{name, parts: [html, text, outline, perf, storage, screenshot]}` saves only the parts named. It only reads the page. The MCP tool `inspect_page` runs this step on one address; `get_artifact` reads the files. |
 
 ### Assertions
 
@@ -266,7 +267,7 @@ badge); anything else is refused before a digit is typed. A decline is reported 
 | Step | What it does |
 |---|---|
 | `crawl: {max_pages: 25, depth: 3}` | Visit every reachable page of the same origin (breadth first, starting from the current page and the project's known routes) and audit each one. Optional: `audits: [...]` to limit the audits, `start: [/a, /b]` extra start pages, `use_routes: false`. Logout, delete and download links are not followed; at most 3 pages per URL pattern (`/product/1`, `/product/2`, ...). |
-| `audit: [a11y, perf, layout, images, links, seo, security, i18n, visual]` | Audit the current page now (all audits if no list is given). |
+| `audit: [a11y, perf, layout, images, links, seo, security, i18n, visual, network]` | Audit the current page now (all audits if no list is given). |
 | `fuzz_forms: {max_forms: 8}` | Submit every form empty, with invalid values, with hostile and international text, and with a double click. Asks permission first. |
 | `keyboard_nav` | Press Tab through the page like a keyboard-only user. |
 | `not_found` | Open an address that cannot exist and check the answer. |

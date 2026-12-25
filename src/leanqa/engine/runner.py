@@ -25,9 +25,18 @@ from .checks import flows
 from .checks.forms import forms_allowed, fuzz_forms
 from .checks.monitor import PageMonitor
 from .checks.page import audit_page
-from .context import GATEWAY_STATUSES, RunCancelled, RunContext, issue_origin, route_key, url_key
+from .context import (
+    GATEWAY_STATUSES,
+    ISSUE_HTML_KEY,
+    RunCancelled,
+    RunContext,
+    issue_origin,
+    route_key,
+    url_key,
+)
 from .crawler import BrowserGone, _body_excerpt, crawl, is_closed_error, settle
 from .locator import KINDS, StepNotShown, TargetNotFound, build_locators, resolve, testid_attribute
+from .netlog import NetLog
 from .network import NetworkGuard
 
 NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
@@ -89,6 +98,7 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
     ctx.session = session
     roles = declared_roles(ctx)
     await _install_guards(ctx, session)
+    _attach_netlog(ctx, session)
     _load_held(ctx)
     try:
         await preflight(ctx, session)
@@ -176,6 +186,7 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
         for guard in (ctx.guard, ctx.write_guard):
             if guard is not None:
                 await guard.remove()
+        await _close_netlog(ctx)  # every ending: passed, failed, cancelled or stopped by an error
         if not roles and ctx.signed_in and not cancelled:
             ctx.session = session
             await _keep_cookies(ctx, "signed in")
@@ -224,6 +235,64 @@ async def _install_guards(ctx: RunContext, session: BrowserSession) -> None:
             guard.watch(ctx)
             await guard.install(session.context)
     ctx.log("write filter installed: LeanQA's own clicks send no write while side effects are not approved")
+
+
+def _attach_netlog(ctx: RunContext, session: BrowserSession) -> None:
+    """Start (or, in a window opened again, go on with) the run's request log, unless ``capture_network`` is off.
+    It only listens: it makes no request and reads no body."""
+    from ..projectfile import LOCAL_HOSTS, host_allowed
+
+    mode = str(ctx.option("capture_network", "summary"))
+    if mode not in ("off", "summary", "full"):
+        ctx.log(f"capture_network {mode!r} is not off, summary or full; using summary", "warning")
+        mode = "summary"
+    log = getattr(ctx, "netlog", None)
+    if mode == "off":
+        if log is None:
+            ctx.netlog = None
+            ctx.log("request log off (capture_network: off)")
+        return
+    if log is None:
+        own = [h for h in (urlsplit(ctx.base_url).hostname, *LOCAL_HOSTS) if h]
+
+        def blocked(request: Any, failure: str) -> bool:
+            if f"{request.method} {request.url}" in ctx.held_requests:
+                return True
+            return any(g is not None and g.is_blocked_failure(request.url, failure) for g in (ctx.guard, ctx.write_guard))
+
+        log = ctx.netlog = NetLog(is_own=lambda host: host_allowed(host, own), redact=ctx.redact, is_blocked=blocked)
+        ctx.netlog_mode = mode
+        ctx.log(f"request log on (capture_network: {mode}): sizes and timings only, no body is read")
+    log.detach()  # a window opened again is a new context; the old one is gone
+    log.attach(session.context)
+
+
+async def _close_netlog(ctx: RunContext) -> None:
+    """Stop listening and write the run's request log (network.jsonl; network.har too when capture_network is full)."""
+    log = getattr(ctx, "netlog", None)
+    if log is None:
+        return
+    try:
+        log.detach()
+        await log.settle()
+        unfinished = log.finish()
+        folder = ctx.run_dir
+        size = log.write_jsonl(folder / "network.jsonl")
+        files = ["network.jsonl"]
+        if getattr(ctx, "netlog_mode", "summary") == "full":
+            size += log.write_har(folder / "network.har")
+            files.append("network.har")
+        ctx.log(f"request log written: {len(log.entries)} requests, {size} bytes in {', '.join(files)} ({folder})"
+                + (f"; {unfinished} had not finished when the run ended" if unfinished else ""))
+        if log.dropped:
+            ctx.log(f"request log is full ({log.max_entries} entries): {sum(log.dropped.values())} later requests "
+                    "were counted but not kept: " + ", ".join(f"{k} {v}" for k, v in log.dropped.most_common(5)),
+                    "warning")
+        if log.handler_errors:
+            ctx.log(f"request log: {log.handler_errors} request event(s) could not be read and were skipped",
+                    "warning")
+    except Exception as exc:
+        ctx.log(f"the request log could not be written: {str(exc).splitlines()[0][:160]}", "warning")
 
 
 async def _open_browser(ctx: RunContext, browser: BrowserManager, project_settings: dict[str, Any]) -> BrowserSession:
@@ -1161,6 +1230,7 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         **({"api": ctx.api_checks.summary()} if ctx.api_checks is not None else {}),
         **({"api_access": ctx.api_access} if ctx.api_access else {}),
         "blocked": ctx.guard.summary() if ctx.guard is not None else [],
+        **({"network": ctx.netlog.summary()} if getattr(ctx, "netlog", None) is not None else {}),
         "duration_ms": int((time.time() - started) * 1000),  # wall time, waiting included
         # The same time told apart: what the run spent testing and what it spent waiting for a person or the agent.
         "active_ms": max(int((time.time() - started - ctx.progress.waited()) * 1000), 0),
@@ -1408,6 +1478,17 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 ctx.forget_shot(page)
                 shot = await ctx.screenshot(page, "failure")
                 record["screenshot"] = shot
+                markup = await ctx.failure_html(page)  # the page's markup as it is now, beside the picture
+                if markup:
+                    record["html"] = markup
+                # An inspect step the scenario never reached still looks at the page: a broken page is the one
+                # somebody most wants to see inside.
+                later = next((s for s in sequence[number:] if s.action == "inspect"), None)
+                if later is not None:
+                    from .inspector import inspect_page
+
+                    ctx.log(f"step {number} failed before the inspect step: inspecting the page as it is now")
+                    record["inspect"] = (await inspect_page(page, ctx, later.value))["file"]
                 # A journey written by a model can contain a wrong guess, so it never fails a run by itself; nor
                 # does a scenario that cannot run as written (its target is not on the page, it signs in twice).
                 by_model = source == "ai"
@@ -1430,6 +1511,7 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                         if by_model else "")),
                     page=page, screenshot=shot,
                     details={"step": number, "steps": [scenario.step_label(n) for n in range(1, len(sequence) + 1)],
+                             **({ISSUE_HTML_KEY: markup} if markup else {}),
                              "source": source, "cause": cause, **({"unverified": True} if unverified else {}),
                              **({"element": record["element"]} if record.get("element") else {}),
                              **({"call_log": record["call_log"]} if record.get("call_log") else {})},
@@ -2241,6 +2323,15 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             ctx.event({"type": "artifact", "kind": "screenshot", "path": shot, "name": str(value or "screenshot")})
             if record is not None and shot:  # listed with its step in get_run_summary and the reports
                 record["screenshot"] = shot
+        case "inspect":
+            from .inspector import inspect_page
+
+            found = await inspect_page(page, ctx, value)
+            ctx.event({"type": "artifact", "kind": "inspect", "path": found["file"], "name": found.get("name") or ""})
+            if record is not None:  # where the tools find what this step saved
+                record["inspect"] = found["file"]
+                if found["files"].get("screenshot"):
+                    record["screenshot"] = found["files"]["screenshot"]
         case "expect_text":
             text = str(value)
             echoed = {"seen": False}
@@ -3288,6 +3379,7 @@ async def _reopen(ctx: RunContext, browser: BrowserManager, session: BrowserSess
     )
     ctx.session = session
     await _install_guards(ctx, session)
+    _attach_netlog(ctx, session)  # the new window is a new context: the run's log goes on in it
     if saved:
         await session.restore_state(saved)
     return session

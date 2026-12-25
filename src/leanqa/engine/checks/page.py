@@ -21,6 +21,7 @@ from ...ai.router import parse_json
 from .. import hostload, js
 from ..context import RunContext, route_key, url_key
 from ..safety import unsafe_url
+from . import network_rules as net
 
 AXE_PATH = Path(__file__).resolve().parent.parent.parent / "vendor" / "axe.min.js"
 AXE_SEVERITY = {"critical": "high", "serious": "medium", "moderate": "low", "minor": "info"}
@@ -899,6 +900,76 @@ async def audit_security(page: Page, ctx: RunContext) -> None:
             fingerprint=f"security|debug-controls|{origin}|{first['text'][:40]}",
         )
 
+# --- network ---------------------------------------------------------------
+NETWORK_OFF = "capture_network is off"  # the request log the audit reads is not kept
+
+
+def _network_log(ctx: RunContext, url: str) -> Any:
+    """The run's request log, or None (with a line in the run log) when capture_network is off."""
+    log = getattr(ctx, "netlog", None)
+    if log is None:
+        ctx.log(f"network: {url} could not be audited: {NETWORK_OFF}, so there is no request log to read")
+    return log
+
+
+def page_requests(entries: list[dict[str, Any]], path: str) -> list[dict[str, Any]]:
+    """The log entries of the page at ``path`` (its document and what it loaded). When the log holds a navigation to
+    this path, only what started with the last one counts: an earlier visit of the same path is not this page's load.
+    The log does not tell visits of one path apart by query, so a path opened with two queries counts the later one
+    onward."""
+    mine = [e for e in entries if e["page_path"] == path]
+    documents = [e for e in mine if e["resource_type"] == "document" and (urlsplit(e["url"]).path or "/") == path]
+    if documents:
+        began = documents[-1]["started_ms"]
+        mine = [e for e in mine if e["started_ms"] >= began]
+    return mine
+
+
+async def audit_network(page: Page, ctx: RunContext) -> None:
+    """What makes the page slow or heavy on the wire, read from the request log (no request of its own)."""
+    log = _network_log(ctx, page.url)
+    if log is None:
+        ctx.cover(page.url, "network", "skipped", NETWORK_OFF)
+        return
+    await log.settle()  # sizes of requests that finished a moment ago are read in the background
+    path = urlsplit(page.url).path or "/"
+    mine = page_requests(log.entries, path)
+    dev = dev_server(ctx, page.url)
+    host = hostload.note(ctx)
+    busy = bool(host is not None and host["busy"])
+    # A local address or a development server speaks whatever protocol it speaks: only a public https page is judged.
+    https = urlsplit(page.url).scheme == "https" and not _local(page.url) and not dev
+    found = [f for f in (
+        net.uncompressed_text(mine), net.uncached_static(mine), net.slow_requests(mine),
+        net.redirect_chains(mine, log.entries), net.repeated_requests(mine), net.heavy_images(mine),
+        net.third_party_weight(mine), net.old_protocol(mine, https=https)) if f is not None]
+    ctx.log(f"network: {page.url}: {len(mine)} request(s) looked at, {len(found)} finding(s)"
+            + (f" ({', '.join(f.rule for f in found)})" if found else ""))
+    for finding in found:
+        severity, detail, extra = finding.severity, finding.detail, {}
+        if dev and finding.dev_sensitive:
+            # A development server does not compress, cache or multiplex on purpose: information only.
+            severity, extra["dev_server"] = "info", dev
+            detail += (f"\n\nMeasured on a development server ({dev}), which leaves this to the production setup; "
+                       "check it on the server that will run the app.")
+        if busy and finding.timing:
+            severity, extra["busy_host"] = "info", True
+            detail += hostload.busy_sentence(host)  # type: ignore[arg-type]
+            ctx.log(f"network: {page.url} {finding.rule} filed as info: this machine was busy "
+                    f"(load {host['load1']:g} on {host['cpus']} CPUs)")  # type: ignore[index]
+            hostload.busy_notice(ctx)
+        if host is not None and finding.timing:
+            extra["host_load"] = host
+        if finding.site_wide and ctx.scoped:
+            extra["origin"] = "site"  # the server's or the site's setup, as perf and the security headers are
+        await ctx.add_issue(
+            "network", severity, finding.title, detail, page=page,
+            details={"rule": finding.rule, "total": finding.total, "requests": finding.requests,
+                     "more": max(finding.total - len(finding.requests), 0), "page_requests": len(mine),
+                     **finding.numbers, **extra},
+            fingerprint=f"network|{finding.rule}|{url_key(page.url)}")
+
+
 # --- language / text quality -------------------------------------------------
 async def audit_i18n(page: Page, ctx: RunContext) -> None:
     data: dict[str, Any] = await page.evaluate(js.I18N)
@@ -1055,6 +1126,8 @@ def _not_measurable(ctx: RunContext, url: str, name: str) -> str:
     if name == "perf" and ctx.nav_kind.get(url_key(url)) == "click (client-side)":
         return ("load timings need a full page load; this page was opened by a client-side route change, so its "
                 "timings would be the first page's (they are measured where the app loads)")
+    if name == "network" and _network_log(ctx, url) is None:
+        return NETWORK_OFF
     return ""
 
 
@@ -1075,7 +1148,7 @@ Audit = Callable[[Page, RunContext], Awaitable[None]]
 AUDIT_FUNCS: dict[str, Audit] = {
     "a11y": audit_a11y, "perf": audit_perf, "layout": audit_layout, "images": audit_images,
     "links": audit_links, "seo": audit_seo, "security": audit_security, "i18n": audit_i18n,
-    "visual": audit_visual,
+    "visual": audit_visual, "network": audit_network,
 }
 # Audits whose result depends on the viewport are repeated per viewport; the rest run once per URL.
 PER_VIEWPORT = {"a11y", "layout", "visual", "images"}

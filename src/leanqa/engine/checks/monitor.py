@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import ConsoleMessage, Page, Request, Response
 
-from ..context import GATEWAY_STATUSES, RunContext, url_key
+from ..context import CONSOLE_SKIPPED, GATEWAY_STATUSES, RunContext, url_key
 from ..netwatch import NetWatch
 
 # A post to a sign-in or sign-out address starts or ends a session: listed with the writes, not a data change.
@@ -102,6 +102,7 @@ class PageMonitor:
 
     def detach(self) -> None:
         """Stop listening: the tab is reused by the next scenario, which brings its own monitor."""
+        self.ctx.console_flush()
         for event, handler in self._handlers.items():
             try:
                 self.page.remove_listener(event, handler)
@@ -168,8 +169,22 @@ class PageMonitor:
             self.ctx.writes.append(entry)
             self._writes[request] = entry
 
+    def _record_console(self, level: str, text: str, location: dict[str, Any]) -> None:
+        """Keep the message in the run's console.jsonl (before any filter below: what is not an issue is kept too)."""
+        line = location.get("lineNumber")  # the browser counts lines from 0
+        where = f"{location['url']}:{line + 1 if isinstance(line, int) else ''}" if location.get("url") else ""
+        self.ctx.console_record(level, text, self.page.url, where)
+
     def _on_console(self, message: ConsoleMessage) -> None:
-        if self.muted or message.type != "error":
+        if self.muted:
+            return
+        try:
+            kind = message.type
+            if kind == "error" or (kind not in CONSOLE_SKIPPED and self.ctx.console_mode() == "all"):
+                self._record_console(kind, message.text, message.location or {})
+        except Exception:  # keeping the record never changes what the monitor does
+            pass
+        if message.type != "error":
             return
         text = message.text.strip()
         if not text or text.startswith("Failed to load resource"):  # reported through the network check
@@ -197,6 +212,10 @@ class PageMonitor:
             return
         text = str(error)
         stack = str(getattr(error, "stack", "") or "")
+        try:
+            self.ctx.console_record("pageerror", stack or text, self.page.url, script_of(stack))
+        except Exception:
+            pass
         first = text.splitlines()[0] if text else "Unknown error"
         source = script_of(stack)
         urls = scripts_of(stack)

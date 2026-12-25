@@ -16,19 +16,19 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import WithJsonSchema
 
 from .. import __version__, projectfile
 from ..analyzer.ai_resolve import SAFE_COMMAND
 from ..core import ACTIVE, LeanQA, NotFound
-from ..engine.context import issue_origin
+from ..engine.context import ISSUE_HTML_KEY, issue_origin
 from ..load.model import Kind as LoadKind
 from ..scenarios import generator
 from ..scenarios.model import Scenario, ScenarioError
 from ..scenarios.reference import DSL_REFERENCE
-from . import guide, protocol
+from . import guide, inspecting, protocol
 
 log = logging.getLogger("leanqa.mcp")
 
@@ -37,7 +37,9 @@ LeanQA tests web applications in a real Chromium browser and reports defects wit
 Hand it your browser testing instead of driving a browser yourself: it costs you a few hundred tokens.
 LeanQA does the work in plain Python; you are only asked for what it cannot find by itself.
 New here: get_guide() lists short how-to topics with real replies (quickstart, flow, requests, checks,
-recipes, errors); a failed call ends with CODE: and NEXT: lines that say what to call instead.
+recipes, errors, inspect); a failed call ends with CODE: and NEXT: lines that say what to call instead.
+To look inside one page without testing it (markup, requests, console, storage, screenshot): inspect_page(url);
+get_artifact(run_id) reads any run's saved files, screenshots as images.
 Over HTTP (POST /mcp, JSON-RPC) the server is stateless: it issues no Mcp-Session-Id and needs none; each call
 stands alone, and runs are followed by their run_id.
 
@@ -1099,6 +1101,7 @@ Origin = Literal["own", "third_party", "site", "all"]
 IssueFormat = Literal["text", "json"]
 ReportFormat = Literal["json", "xml", "junit", "junit.xml", "html"]
 FailureCause = Literal["app", "scenario", "tool", "environment", "unclear"]
+InspectPart = Literal["html", "text", "outline", "perf", "storage", "screenshot"]
 SigninSetup = Literal["", "skip", "ask"]  # "" = not answered
 # test_website's signin is read without regard to case or spaces, so the enum is shown but nothing is rejected.
 SigninArg = Annotated[str, WithJsonSchema({"type": "string", "enum": ["", "skip", "ask"], "default": ""})]
@@ -1478,6 +1481,8 @@ def issue_text(core: LeanQA, issue: dict[str, Any], panel_url: str) -> str:
                 else "of the page when the issue was found")
         lines += ["", f"Screenshot ({when}): {panel_url}/artifacts/{issue['screenshot']}",
                   f"Screenshot file: {core.settings.artifacts_dir / issue['screenshot']}"]
+    if raw.get(ISSUE_HTML_KEY):  # the page's markup when the issue was found, a file an agent can read
+        lines.append(f"HTML file: {core.settings.artifacts_dir / raw[ISSUE_HTML_KEY]}")
     history = core.issue_history(issue)
     older = [h for h in history if (h.get("created_at") or 0) < (issue.get("created_at") or 0)]
     before = (older[0].get("details") or {}).get("all_elements") if older else None
@@ -1877,6 +1882,36 @@ def _answer(core: LeanQA, request_id: str, answer: str, decline: bool) -> str:
     eta = core.progress(row["run_id"], run)["eta_s"]
     return (f"#{request_id} {done}. Run {row['run_id']} continues. "
             f"NEXT: wait_run('{row['run_id']}', wait_seconds={protocol.suggest_wait(eta, _wait_limit(core))}).")
+
+
+async def inspect_one(core: LeanQA, *, url: str, parts: Any = None, wait_seconds: int = 45, signin: str = "",
+                      secrets: dict[str, str] | None = None, panel_url: str = "") -> str:
+    """One read-only look at a page (the inspect_page tool): a run of two steps, open and inspect, with the request
+    log and the console kept in full and no audit. The reply is what was found, or the run report when the page
+    could not be inspected or the run is still going."""
+    path = urlsplit(url).path or "/"
+    query = urlsplit(url).query
+    scenario = {"name": f"Inspect {path}"[:80], "steps": [
+        {"goto": path + (f"?{query}" if query else "")},
+        {"inspect": {"name": "inspect", "parts": [str(p) for p in parts or []]}}]}
+    report = await delegate_test(
+        core, url=url, scenarios=[scenario], checks=[], wait_seconds=wait_seconds, signin=signin, secrets=secrets,
+        panel_url=panel_url, settings={"capture_network": "full", "capture_console": "all", "auto_audit": False})
+    found = re.search(r"^Run (\w+):", report, re.M)
+    if not found or any(line.startswith("CODE:") for line in report.splitlines()):
+        return report
+    run_id = found.group(1)
+    if core.run(run_id)["status"] in ACTIVE:
+        return report + f"\nTHEN: get_artifact(run_id='{run_id}') lists what the inspection saved."
+    seen = inspecting.inspection_text(core, run_id)
+    if not seen:
+        log.info("inspect_page: run %s saved no inspection; the run report is returned", run_id)
+        return report
+    log.info("inspect_page: run %s inspected %s", run_id, path)
+    issues = len(core.run_detail(run_id)["issues"])
+    # An inspection is a look, not a verdict: the run's pass or fail is not the headline, what it met is one line.
+    met = (f" While opening it the run met {issues} issue(s): list_issues(run_id='{run_id}')." if issues else "")
+    return f"Run {run_id}: page inspected.{met}\n{seen}"
 
 
 def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServer:
@@ -2935,6 +2970,44 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                           f"add_scenario(project_id='{project_id}', scenario_yaml=...) with a journey you write "
                           "yourself (get_scenario_format() shows the format).")
         return "\n".join(f"Saved {r['id']}: {r['name']}" for r in rows)
+
+    @mcp.tool(
+        title="Inspect a Page",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True),
+    )
+    async def inspect_page(url: str, parts: list[InspectPart] | None = None, wait_seconds: int = 45,
+                           signin: SigninArg = "", secrets: dict[str, str] | None = None) -> str:
+        """Open one page and report what a browser's developer tools show: title and structure, speed numbers,
+        every request (network.har), console messages, cookie and storage names (never values), and files with
+        its markup, visible text, accessibility outline and a screenshot. Read-only: no click, no form.
+        parts: any of html, text, outline, perf, storage, screenshot (default all). Read the files with
+        get_artifact. To find defects use test_website; this is for looking."""
+        return await inspect_one(core, url=url, parts=parts, wait_seconds=wait_seconds, signin=signin,
+                                 secrets=secrets, panel_url=panel_url)
+
+    @mcp.tool(
+        title="Read a Run's File",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+        structured_output=False,
+    )
+    def get_artifact(run_id: str, name: str = "", query: str = "", offset: int = 0, limit: int = 0) -> Any:
+        """A file a run saved. Without name: the list (screenshots, page markup, network.jsonl, console.jsonl,
+        inspect files). A screenshot comes back as an image. A text file comes back in parts: offset and limit
+        count lines (.jsonl, .txt, .yml) or characters (.html, .json, .har); query keeps only the lines, or shows
+        the places, that contain it."""
+        try:
+            if not name.strip():
+                return inspecting.artifact_list(core, run_id)
+            target = inspecting.find_file(core, run_id, name)
+            if target.suffix.lower() in inspecting.IMAGE_TYPES:
+                log.info("get_artifact: run %s, image %s (%d bytes)", run_id, target.name, target.stat().st_size)
+                return Image(path=target)
+            log.info("get_artifact: run %s, %s, query %r, offset %s", run_id, target.name, query[:40], offset)
+            return inspecting.read_text_file(target, run_id, query, offset, limit)
+        except NotFound as exc:
+            return _no_such(exc, run_id)
+        except inspecting.ArtifactError as exc:
+            return failed(str(exc), exc.code, f"get_artifact(run_id='{run_id}') lists the run's files.")
 
     guide.register(mcp)
     return mcp

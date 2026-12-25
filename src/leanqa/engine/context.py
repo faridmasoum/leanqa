@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import time
 import weakref
@@ -35,6 +36,19 @@ CredentialsAsker = Callable[[str, list[dict[str, Any]], str], Awaitable[dict[str
 # See leanqa.mcp.protocol for the kinds; core.LeanQA.request_agent decides whether the agent is asked at all.
 AgentRequester = Callable[..., Awaitable[str | None]]
 PROGRESS_EVERY_S = 1.0
+SNAPSHOT_MAX_BYTES = 400_000  # one saved page; beyond it the file is cut (a page that size is rarely what a fix needs)
+SNAPSHOT_MAX_FILES = 40  # saved pages per run
+SNAPSHOT_BULK = 2000  # an inline script or data: address longer than this is left out of a snapshot
+# Issue kinds for which the page's markup helps whoever fixes them; the others are about the server, the network or
+# the run itself, and a copy of the page says nothing about them.
+HTML_KINDS = frozenset({"a11y", "layout", "form", "interaction", "seo", "i18n", "link", "image", "assertion", "state",
+                        "overlay", "locator", "html"})
+# Where an issue keeps the path of its page snapshot. Not "html": a11y and layout issues already keep the markup of
+# the elements they are about there (a list of snippets) and the reports and get_run read it as such.
+ISSUE_HTML_KEY = "html_file"
+CONSOLE_MAX_LINES = 5000  # records in a run's console.jsonl, then one line saying how many were dropped
+CONSOLE_TEXT_MAX = 2000
+CONSOLE_SKIPPED = frozenset({"clear", "startGroup", "startGroupCollapsed", "endGroup", "profile", "profileEnd"})
 
 
 class RunCancelled(Exception):
@@ -246,6 +260,13 @@ class RunContext:
     step_times: dict[str, list[float]] = field(default_factory=dict)  # step kind -> seconds each one took
     phase_times: dict[str, float] = field(default_factory=dict)  # where the time went: clicks, settle, audits...
     _shots: dict[tuple[str, str], str] = field(default_factory=dict)
+    _pages_html: dict[tuple[str, str], str] = field(default_factory=dict)  # like _shots, for saved page markup
+    _snapshots: int = 0  # page snapshots saved in this run (SNAPSHOT_MAX_FILES)
+    _made: float = field(default_factory=time.monotonic)  # console records say how long after this they came
+    _console_lines: int = 0  # records written to console.jsonl
+    _console_dropped: int = 0  # records over CONSOLE_MAX_LINES
+    _console_tail: int | None = None  # where the "dropped" line starts in the file, once there is one
+    _console_said: tuple[int, int] = (0, 0)  # (lines, dropped) the log last told
     _progress_sent: float = 0.0
 
     # --- basics -----------------------------------------------------------
@@ -685,6 +706,108 @@ class RunContext:
             self._shots[key] = await self.screenshot(page, "page")
         return self._shots[key]
 
+    # --- page markup and console --------------------------------------------
+    def html_mode(self) -> str:
+        """capture_html as this run sees it (the project's own value first); an unknown value reads as the default."""
+        value = self.option("capture_html", "issues")
+        return value if value in ("off", "failures", "issues") else "issues"
+
+    async def snapshot_html(self, page: Page, name: str = "") -> str:
+        """Save the page's markup as it is now and return its path relative to the artifacts directory ("" when
+        nothing was saved). Secrets, password and token fields, long inline scripts and long data: addresses are
+        left out first; the file is cut at SNAPSHOT_MAX_BYTES. Like a screenshot, it never fails a test."""
+        if self._snapshots >= SNAPSHOT_MAX_FILES:
+            self.say_once("html-cap", f"page snapshots: the limit of {SNAPSHOT_MAX_FILES} per run is reached, "
+                          "no more are saved")
+            return ""
+        try:
+            raw = await asyncio.wait_for(page.content(), 10)
+            cleaned, removed = clean_html(raw)
+            text = self.redact(cleaned)
+            data = text.encode("utf-8", "replace")
+            cut = len(data) > SNAPSHOT_MAX_BYTES
+            if cut:
+                size = len(raw.encode("utf-8", "replace"))
+                data = (data[:SNAPSHOT_MAX_BYTES].decode("utf-8", "ignore")
+                        + f"<!-- LeanQA cut this snapshot at {SNAPSHOT_MAX_BYTES} bytes; the page was {size} bytes "
+                        "-->").encode("utf-8")
+            filename = f"{_slug(name) or 'page'}-{new_id()}.html"
+            (self.run_dir / filename).write_bytes(data)
+        except Exception:  # a snapshot must never fail a test
+            return ""
+        self._snapshots += 1
+        notes = [f"{count} {what}" for what, count in removed.items() if count]
+        self.log(f"page snapshot saved: {self.run_id}/{filename} ({len(data)} bytes"
+                 + (f"; left out: {', '.join(notes)}" if notes else "") + ("; cut at the size limit" if cut else "")
+                 + ")")
+        return f"{self.run_id}/{filename}"
+
+    async def page_html(self, page: Page) -> str:
+        """One shared snapshot per page and viewport, reused by issues the way page_shot reuses a screenshot."""
+        key = (url_key(page.url), self.viewport)
+        if key not in self._pages_html:
+            self._pages_html[key] = await self.snapshot_html(page, "page")
+        return self._pages_html[key]
+
+    async def failure_html(self, page: Page) -> str:
+        """The snapshot taken when a step fails ("" when capture_html is off)."""
+        if self.html_mode() == "off":
+            self.say_once("html-off", "page snapshots are off (capture_html: off); none is saved")
+            return ""
+        return await self.snapshot_html(page, "failure")
+
+    def console_mode(self) -> str:
+        value = self.option("capture_console", "errors")
+        return value if value in ("errors", "all") else "errors"
+
+    def console_record(self, level: str, text: str, url: str = "", location: str = "") -> None:
+        """Append one console message (or uncaught error) to console.jsonl. The caller says whether the level is
+        wanted; this never raises, makes no request and touches no page."""
+        try:
+            line = {"t_ms": int((time.monotonic() - self._made) * 1000), "level": level,
+                    "text": self.redact(str(text))[:CONSOLE_TEXT_MAX], "url": self.redact(str(url)),
+                    "location": self.redact(str(location))}
+            target = self.run_dir / "console.jsonl"
+            if self._console_lines >= CONSOLE_MAX_LINES:
+                self._console_dropped += 1
+                if self._console_dropped == 1 or self._console_dropped % 100 == 0:
+                    self._console_write_tail(target)
+                return
+            if self._console_lines == 0:
+                self.log(f"console record: writing {self.run_id}/console.jsonl (capture_console: "
+                         f"{self.console_mode()})")
+            with target.open("ab") as handle:
+                handle.write((json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8"))
+            self._console_lines += 1
+        except Exception:  # a console record must never fail a run
+            pass
+
+    def _console_write_tail(self, target: Path) -> None:
+        """The last line of the file: how many records were left out. Written once, then rewritten in place."""
+        note = {"t_ms": int((time.monotonic() - self._made) * 1000), "level": "note", "url": "", "location": "",
+                "text": f"{self._console_dropped} more messages were dropped; the file holds the first "
+                        f"{CONSOLE_MAX_LINES}", "dropped": self._console_dropped}
+        data = (json.dumps(note, ensure_ascii=False) + "\n").encode("utf-8")
+        if self._console_tail is None:
+            self._console_tail = target.stat().st_size
+        with target.open("r+b") as handle:
+            handle.seek(self._console_tail)
+            handle.truncate()
+            handle.write(data)
+
+    def console_flush(self) -> None:
+        """Bring the file's last line up to date and say what the file holds (once per change)."""
+        try:
+            if self._console_dropped:
+                self._console_write_tail(self.run_dir / "console.jsonl")
+            seen = (self._console_lines, self._console_dropped)
+            if self._console_lines and seen != self._console_said:
+                self._console_said = seen
+                self.log(f"console record: {self._console_lines} line(s) in {self.run_id}/console.jsonl, "
+                         f"{self._console_dropped} dropped")
+        except Exception:
+            pass
+
     async def _origin(self, kind: str, page: Page | None, details: dict[str, Any], elements: list[str] | None,
                       highlight: str | None) -> str:
         """Whose problem it is: ``own`` (counts), ``third_party`` (another plugin, the theme, a tracker) or ``site``
@@ -710,6 +833,7 @@ class RunContext:
 
     def forget_shot(self, page: Page) -> None:
         self._shots.pop((url_key(page.url), self.viewport), None)
+        self._pages_html.pop((url_key(page.url), self.viewport), None)
 
     # --- issues -----------------------------------------------------------
     def _step_label(self) -> str:
@@ -787,6 +911,13 @@ class RunContext:
             screenshot = (
                 await self.screenshot(page, kind, highlight) if highlight else await self.page_shot(page)
             )
+        if page is not None and kind in HTML_KINDS and not details.get(ISSUE_HTML_KEY):
+            if self.html_mode() == "issues":
+                if saved := await self.page_html(page):
+                    details[ISSUE_HTML_KEY] = saved
+            else:
+                self.say_once("html-issues-off", f"page snapshots for issues are off (capture_html: "
+                              f"{self.html_mode()})")
         details.setdefault("viewport", self.viewport)
         if self._step_label():
             details.setdefault("after_step", self._step_label())
@@ -932,6 +1063,74 @@ def stable_key(raw: str) -> str:
     """An issue's identity across runs (for the baseline): its fingerprint with counts, sizes and ids taken out,
     so "3 images" and "4 images", or a console message with a timestamp, stay the same issue."""
     return hashlib.sha1(VOLATILE.sub("#", raw.lower()).encode()).hexdigest()[:16]
+
+
+# --- cleaning a page's markup before it is kept ----------------------------------------------------------------
+_ATTRS = r"""(?:[^>"']|"[^"]*"|'[^']*')*"""  # the inside of a start tag: a ">" in a quoted value does not end it
+_HTML_PART = re.compile(
+    r"<!--.*?-->"  # a comment: left as it is
+    r"|<(?P<raw>textarea|style|title)\b" + _ATTRS + r">.*?</(?P=raw)\s*>"  # text that only looks like markup
+    r"|(?P<script><script\b(?P<sattrs>" + _ATTRS + r")>)(?P<body>.*?)(?P<sclose></script\s*>)"
+    r"|(?P<input><input\b" + _ATTRS + r">)"
+    r"|(?P<meta><meta\b" + _ATTRS + r">)",
+    re.I | re.S,
+)
+_ATTR = re.compile(r"""([^\s"'<>/=]+)(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'>]+)?""")
+_SECRET_NAME = re.compile(r"password|passwd|token|secret|otp|cvv|card|csrf", re.I)
+_DATA_URI = re.compile(r"data:[^\s\"'()<>]{" + str(SNAPSHOT_BULK - 4) + r",}", re.I)  # "data:" and more: > BULK
+
+
+def _unquote(raw: str) -> str:
+    return raw[1:-1] if raw[:1] in ("'", '"') and raw[-1:] == raw[:1] and len(raw) > 1 else raw
+
+
+def _blank_attribute(tag: str, wanted: str) -> str:
+    """``tag`` with the value of its ``wanted`` attribute emptied (``value="x"`` becomes ``value=""``); the rest of
+    the tag is kept as it was."""
+    for found in _ATTR.finditer(tag):
+        if found.group(1).lower() == wanted and found.group(3):
+            return tag[:found.start(3)] + '""' + tag[found.end(3):]
+    return tag
+
+
+def _attributes(tag: str) -> dict[str, str]:
+    return {m.group(1).lower(): _unquote(m.group(3) or "") for m in _ATTR.finditer(tag[1:])}
+
+
+def clean_html(html: str) -> tuple[str, dict[str, int]]:
+    """A page's markup without what should not be kept: the value of password and secret-looking inputs, the content
+    of csrf and token meta tags, the body of inline scripts and the ``data:`` addresses longer than SNAPSHOT_BULK
+    characters (replaced by a marker that says how many were left out). Also the counts of what was changed."""
+    removed = {"secret fields": 0, "long scripts": 0, "long data addresses": 0}
+
+    def part(match: re.Match[str]) -> str:
+        if match.group("script"):
+            body = match.group("body")
+            if len(body) <= SNAPSHOT_BULK:
+                return match.group(0)
+            removed["long scripts"] += 1
+            return f"{match.group('script')}/* {len(body)} characters removed */{match.group('sclose')}"
+        if match.group("input"):
+            tag = match.group("input")
+            found = _attributes(tag)
+            secret = found.get("type", "").strip().lower() == "password" or any(
+                _SECRET_NAME.search(found.get(key, "")) for key in ("name", "id"))
+            blanked = _blank_attribute(tag, "value") if secret else tag
+            removed["secret fields"] += blanked != tag
+            return blanked
+        if match.group("meta"):
+            tag = match.group("meta")
+            blanked = _blank_attribute(tag, "content") if re.search(
+                r"csrf|token", _attributes(tag).get("name", ""), re.I) else tag
+            removed["secret fields"] += blanked != tag
+            return blanked
+        return match.group(0)
+
+    def data(match: re.Match[str]) -> str:
+        removed["long data addresses"] += 1
+        return f"data:,{len(match.group(0))}-characters-removed"
+
+    return _DATA_URI.sub(data, _HTML_PART.sub(part, html)), removed
 
 
 def _slug(text: str) -> str:

@@ -96,6 +96,9 @@ GOAL_KEYWORDS: list[tuple[str, list[str], list[str]]] = [
     (r"security|header|cookie|https|csp", [], ["security"]),
     (r"visual|regression|screenshot|pixel|looks? (different|the same)", [], ["visual"]),
     (r"i18n|rtl|translat|locali[sz]|language|encoding|unicode", [], ["i18n"]),
+    # "failed network request(s)" and "network errors" are the console check's words, not this audit's.
+    (r"(?<!failed )\bnetwork\b(?! errors?\b)(?! request\b)|(?<!failed )(?<!network )\brequests\b"
+     r"|caching|compress|gzip|brotli", [], ["network"]),
     (r"console|javascript error|js error|exception|network (error|request)|failed requests?|5\d\d", [], []),
     (r"keyboard|focus|tab order", ["keyboard"], []),
     (r"back button|reload|refresh|history", ["resilience"], []),

@@ -44,6 +44,9 @@ Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - che
              one, and a missing one fails with the fields that are there.
              - upload: {target: TARGET, value: path/to/file}                - press: Enter
              - wait: 500 (ms, 0 to 120000)  - wait_for: TARGET   - screenshot: name
+             - inspect: name (saves the page's markup, visible text, accessibility outline, speed numbers, cookie and
+               storage names and a screenshot as files of the run; or {name, parts: [html, text, outline, perf,
+               storage, screenshot]})
              - wait_until: {text: "Chat ended", timeout_ms: 90000}   polls until it is true (also no_text, url,
                target, or settled: true for an SPA route that stopped changing); timeout_ms up to 300000, default
                the step timeout. For what happens later (a timeout in the app, a cron job). There is no time limit
@@ -106,7 +109,7 @@ Smart steps  - crawl: {max_pages: 25, depth: 3}   visit every reachable page and
                A crawl starts at the page the scenario is on (with its query) and keeps the session. max_pages: 1
                clicks only that page's controls; stay_under: "/admin/settings" (a path or query prefix such as
                "/wp-admin/admin.php?page=my-plugin", or "here") keeps links and clicks inside one area.
-(no AI)      - audit: [a11y, perf, layout, images, links, seo, security, i18n, visual]   audit the current page
+(no AI)      - audit: [a11y, perf, layout, images, links, seo, security, i18n, visual, network]   audit the current page
                as it is now, without reloading it (open dialogs, typed values and errors included); each finding
                names the step it was taken after
              - fuzz_forms           empty / invalid / hostile / double submissions on every form
