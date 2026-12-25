@@ -1,5 +1,7 @@
 """JavaScript that runs inside the tested page. Kept in one place so it is easy to review."""
 
+from . import sidefx
+
 # Installed with add_init_script, so it exists in every document before page code runs.
 HELPERS = r"""
 (() => {
@@ -838,6 +840,8 @@ ACTIONS = r"""
     return false;
   };
   const danger = /delete|remove|destroy|erase|\bpay\b|payment|purchase|\bbuy\b|checkout|place order|order now|unsubscribe|subscribe|install|log ?out|sign ?out|deactivate|cancel (account|subscription|order)|send (code|sms|otp)|resend|get code|supprimer|eliminar|löschen/i;
+  // Labels that say "this changes data" (Mark done, Dismiss, Send...): the same list as engine.sidefx.WRITE_LABEL.
+  const writeWord = /__WRITE_LABEL__/i;
   const SEL = 'button, input[type=button], [role=button], [role=tab], [role=menuitem], [role=menuitemradio], ' +
     '[role=menuitemcheckbox], [role=switch], [role=option], [role=treeitem], [role=link], summary, a:not([href]), ' +
     'a[href^="#"], a[href^="javascript:" i], [onclick], [aria-haspopup]:not([aria-haspopup=false]), [aria-expanded], ' +
@@ -919,6 +923,7 @@ ACTIONS = r"""
     const r = el.getBoundingClientRect();
     out.push({ id, frame, how, tag, role, label, region, group: groupOf(el), href,
       sig: `${role}|${label.toLowerCase().replace(/\d+/g, '#')}|${region}`,
+      writes: writeWord.test(label) || writeWord.test(el.getAttribute('aria-label') || '') || writeWord.test(el.getAttribute('title') || ''),
       danger: danger.test(label) || danger.test(el.getAttribute('aria-label') || '') || danger.test(href) || devtool(el, label),
       popup: el.getAttribute('aria-haspopup') || (el.getAttribute('data-bs-toggle') || el.getAttribute('data-toggle') || ''),
       expanded: el.getAttribute('aria-expanded'), covered: covered(el), submit,
@@ -952,6 +957,8 @@ ACTIONS = r"""
   return out;
 }
 """
+
+ACTIONS = ACTIONS.replace("__WRITE_LABEL__", sidefx.WRITE_LABEL_JS)  # one list for the browser and for Python
 
 # Status messages showing now (role=status, a polite live region: "Saved", "No results", "Signing you in"): not
 # errors, but what the app last told the person. Short ones only, newest last. A promotional banner that happens to

@@ -17,7 +17,7 @@ from ..ai.router import parse_json
 from ..db import new_id
 from ..scenarios import scope as scoping
 from ..scenarios.model import SCOPED_TEXT, SECRET_FIELD, VIEWPORTS, Scenario, Step, Target, statuses
-from . import auth, fields, human, js, overlays, steps
+from . import auth, fields, human, js, overlays, sidefx, steps
 from .auth import session_ended
 from .browser import BrowserManager, BrowserSession
 from .checks import flows
@@ -27,6 +27,7 @@ from .checks.page import audit_page
 from .context import GATEWAY_STATUSES, RunCancelled, RunContext, issue_origin, route_key, url_key
 from .crawler import BrowserGone, _body_excerpt, crawl, is_closed_error, settle
 from .locator import KINDS, StepNotShown, TargetNotFound, build_locators, resolve, testid_attribute
+from .network import NetworkGuard
 
 NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
 NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision"}
@@ -77,8 +78,7 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
     cancelled = False
     ctx.session = session
     roles = declared_roles(ctx)
-    if ctx.guard is not None:
-        await ctx.guard.install(session.context)
+    await _install_guards(ctx, session)
     try:
         await preflight(ctx, session)
         ctx.progress.set_phase("signing in")
@@ -162,8 +162,9 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
         if session.popups:
             ctx.log(f"the app opened {len(session.popups)} new tabs; LeanQA closed them and kept testing in its own "
                     "tab: " + ", ".join(session.popups[:5]))
-        if ctx.guard is not None:
-            await ctx.guard.remove()
+        for guard in (ctx.guard, ctx.write_guard):
+            if guard is not None:
+                await guard.remove()
         if not roles and ctx.signed_in and not cancelled:
             ctx.session = session
             await _keep_cookies(ctx, "signed in")
@@ -197,6 +198,19 @@ async def execute_run(ctx: RunContext, scenarios: list[tuple[str, str, Scenario]
                 ctx.log(f"the REST access check stopped: {str(exc).splitlines()[0][:160]}", "warning")
     _final_coverage(ctx)
     return summarize(ctx, [*(earlier or []), *results], started, cancelled)
+
+
+async def _install_guards(ctx: RunContext, session: BrowserSession) -> None:
+    """The route that stops what must not leave the machine (outside hosts, when the project blocks them) and,
+    on every run, the writes LeanQA's own exploring clicks start while side effects are not approved (round 18).
+    A run without the host filter gets the same guard with ``hosts=False`` so the write filter is always there."""
+    if ctx.guard is None and ctx.write_guard is None:
+        ctx.write_guard = NetworkGuard(ctx.base_url, hosts=False)
+    for guard in (ctx.guard, ctx.write_guard):
+        if guard is not None:
+            guard.watch(ctx)
+            await guard.install(session.context)
+    ctx.log("write filter installed: LeanQA's own clicks send no write while side effects are not approved")
 
 
 async def _open_browser(ctx: RunContext, browser: BrowserManager, project_settings: dict[str, Any]) -> BrowserSession:
@@ -409,6 +423,17 @@ async def _log_out(ctx: RunContext, session: BrowserSession) -> None:
         await session.release_page(page)
 
 
+async def _label_text(locator: Any) -> str:
+    """What a person reads on the element a step is about to click (text, value, aria-label, title); "" when it
+    cannot be read quickly: that counts as "does not say it changes data"."""
+    try:
+        return str(await locator.evaluate(
+            "el => [el.innerText, el.value, el.getAttribute('aria-label'), el.getAttribute('title')]"
+            ".filter((t) => typeof t === 'string' && t.trim()).join(' ')", timeout=800) or "").strip()
+    except Exception:
+        return ""
+
+
 def _role_failed(ctx: RunContext, role: str, problem: str) -> None:
     ctx.notice(f"role-failed|{role}", f"Could not sign in as “{role}”",
                f"{problem}. Pages only this role can open were not tested.")
@@ -433,9 +458,14 @@ def _writes_summary(ctx: RunContext) -> dict[str, Any]:
     beacons = sum(1 for w in ctx.writes if w.get("beacon") and not w.get("signin"))
     if beacons:
         ctx.log(f"{beacons} of the writes were analytics beacons: counted apart from data changes")
+    if ctx.blocked_writes or ctx.left_alone_writes:
+        ctx.log(f"side effects were not approved: {ctx.left_alone_writes} control(s) not clicked, "
+                f"{len(ctx.blocked_writes)} write request(s) held back")
     return {"total": len(ctx.writes), "signin": sum(1 for w in ctx.writes if w.get("signin")), "beacons": beacons,
             "public": sum(1 for w in ctx.writes if w.get("public")), "grouped": sorted(grouped.values(), key=lambda g: -g["count"])[:100],
-            "items": [{k: v for k, v in w.items() if k != "url"} for w in ctx.writes[:200]]}
+            "items": [{k: v for k, v in w.items() if k != "url"} for w in ctx.writes[:200]],
+            # What an unapproved run held back (round 18): buttons not clicked, and writes stopped in the browser.
+            "blocked": list(ctx.blocked_writes[:100]), "left_alone": ctx.left_alone_writes}
 
 
 # Steps that make the app do something: a scenario must check what the last of them led to.
@@ -1956,6 +1986,15 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             except steps.StepError as exc:
                 raise StepFailed(str(exc)) from None
         case "click":
+            if ctx.scenario_source == "ai" and not sidefx.approved(ctx):
+                # A model's guess at a step is not the caller's intent: a button whose label says it changes data
+                # is not pressed without approval. A scenario the caller wrote is never held back.
+                shown = await _label_text(locator)
+                if sidefx.writes_label(shown):
+                    ctx.log(f"click «{shown[:60]}» skipped: its label says it changes data, and "
+                            f"{sidefx.NOT_APPROVED} (scenario written by a model)")
+                    raise StepSkipped("not clicked: its label says it changes data and side effects were not "
+                                      "approved (approve_side_effects=true)")
             watch = await _watch_click(page, locator, monitor)
             flicker = await _flicker_start(page, ctx)
             nav = _NavWatch(page)
@@ -2318,7 +2357,11 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             if not urls:
                 raise StepSkipped("no form was found on the requested pages")
             if not await forms_allowed(ctx, asked_for=True):
-                raise StepSkipped("permission to submit forms was denied")
+                # The refusal is said once per run (round 18): the first skipped step names it, later ones point back.
+                if ctx.say_once("fuzz-forms-declined", "permission to submit forms was denied: the form tests are "
+                                "skipped for the rest of this run"):
+                    raise StepSkipped("permission to submit forms was denied")
+                raise StepSkipped("skipped: submitting forms was declined earlier in this run")
             tested = await fuzz_forms(page, ctx, monitor, urls, max_forms=int(options.get("max_forms", 8)))
             note = f"tested {tested} forms"
         case "keyboard_nav":
@@ -3098,8 +3141,7 @@ async def _reopen(ctx: RunContext, browser: BrowserManager, session: BrowserSess
         project_id=ctx.project.get("id", ""), project_name=ctx.project.get("name", ""),
     )
     ctx.session = session
-    if ctx.guard is not None:
-        await ctx.guard.install(session.context)
+    await _install_guards(ctx, session)
     if saved:
         await session.restore_state(saved)
     return session

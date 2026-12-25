@@ -418,3 +418,181 @@ def test_given_scenarios_are_the_selection_and_may_open_other_pages():
     assert _requested_not_opened(ctx) is None
     ctx.options = {"start": "/shop/cart"}
     assert _requested_not_opened(ctx) == {"path": "/shop/cart", "why": "no scenario opened it"}
+
+
+# --- 3. an unapproved run changes nothing with its own clicks -------------------------------------------------------
+BOARD_CRAWL = ("name: Board\nsteps:\n  - crawl: {start: ['/admin/board'], max_pages: 1, depth: 0, interact: true, "
+               "audits: []}\n")
+
+
+@pytest.mark.parametrize("label", ["Mark done", "Dismiss", "Review", "Approve", "Send", "Save changes",
+                                   "mark as read", "Archive", "Publish", "Assign to me"])
+def test_a_label_that_says_it_changes_data_is_recognised(label):
+    from leanqa.engine import sidefx
+
+    assert sidefx.writes_label(label), label
+
+
+@pytest.mark.parametrize("label", ["Refresh", "Toggle view", "View details", "Address book", "Newsletter", "Next",
+                                   "Close", "Search", "Reload", "Show more", "Filter", "Menu", "Today", "Back", "Sort order", "",
+                                   # these open a dialog or a form first; a write they send at once is stopped
+                                   # at the network instead (R14-5 needs "Add to cart" clicked)
+                                   "Add to cart", "New task", "Book a table", "Order", "Edit", "Cancel",
+                                   "Clear filters"])
+def test_a_label_that_only_shows_things_is_not(label):
+    from leanqa.engine import sidefx
+
+    assert not sidefx.writes_label(label), label
+
+
+def test_the_browser_and_python_read_one_list_of_write_labels():
+    from leanqa.engine import js, sidefx
+
+    assert sidefx.WRITE_LABEL_JS in js.ACTIONS and "__WRITE_LABEL__" not in js.ACTIONS
+
+
+def test_approval_is_read_never_asked():
+    from types import SimpleNamespace
+
+    from leanqa.engine import sidefx
+
+    def ctx(**kw):
+        base = {"options": {}, "forms_allowed": None, "spec": None, "decisions": {}, "base_url": "http://x"}
+        return SimpleNamespace(**{**base, **kw})
+
+    assert not sidefx.approved(ctx())
+    assert not sidefx.approved(ctx(forms_allowed=False))
+    assert sidefx.approved(ctx(options={"auto_approve": True}))
+    assert sidefx.approved(ctx(forms_allowed=True))
+    assert sidefx.approved(ctx(decisions={"submit_forms": True}))
+    assert not sidefx.approved(ctx(decisions={"submit_forms": False}))
+
+
+async def test_an_unapproved_run_clicks_no_write_and_lets_none_through(core, site):
+    module, base = site
+    detail = await run(core, base, BOARD_CRAWL)
+    summary = detail["summary"]
+    # only the page's own call (it is sent again each time LeanQA reopens the page)
+    assert {(w["method"], w["path"]) for w in module.writes()} == {("POST", "/api/query")}, module.writes()
+    assert any(e["method"] == "GET" and e["path"] == "/api/tasks" for e in module.STATE["log"]), "Refresh not clicked"
+    writes = summary["writes"]
+    assert writes["left_alone"] >= 3, writes
+    assert [(b["method"], b["path"], b["control"]) for b in writes["blocked"]] == [
+        ("POST", "/api/prefs", "«Toggle view» (button)")], writes["blocked"]
+    assert [i for i in detail["issues"] if "prefs" in json.dumps(i)] == [], detail["issues"]
+    assert not any(w["path"] == "/api/prefs" for w in writes["grouped"]), writes["grouped"]
+    notice = next(n for n in summary["notices"] if n["code"] == "writes-not-approved")
+    assert notice["level"] == "info" and "Mark done" in notice["detail"] and "approve_side_effects=true" in notice["detail"]
+
+
+async def test_the_report_says_what_an_unapproved_run_held_back(core, site):
+    from leanqa.mcp.server import run_report
+
+    _, base = site
+    detail = await run(core, base, BOARD_CRAWL)
+    report = run_report(core, detail["id"], "http://panel")
+    assert "WRITES HELD BACK:" in report and "1 request(s) blocked" in report, report
+
+
+async def test_an_approved_run_clicks_everything_as_before(core, site):
+    module, base = site
+    detail = await run(core, base, BOARD_CRAWL, options={"auto_approve": True})
+    seen = {(w["method"], w["path"]) for w in module.writes()}
+    assert {("PATCH", "/api/tasks/1"), ("POST", "/api/nudges/1/dismiss"), ("POST", "/api/notices/1/review"),
+            ("POST", "/api/prefs")} <= seen, seen
+    writes = detail["summary"]["writes"]
+    assert writes["blocked"] == [] and writes["left_alone"] == 0, writes
+    assert "writes-not-approved" not in [n["code"] for n in detail["summary"]["notices"]]
+
+
+MARK_DONE = "name: Done\n{tags}steps:\n  - goto: /admin/board\n  - click: Mark done\n"
+
+
+async def test_a_step_a_model_wrote_does_not_press_a_button_that_changes_data(core, site):
+    module, base = site
+    detail = await run(core, base, MARK_DONE.format(tags="tags: [ai]\n"))
+    steps = detail["results"][0]["steps"]
+    assert steps[1]["status"] == "skipped" and "its label says it changes data" in steps[1]["note"], steps
+    assert [w["method"] for w in module.writes() if w["path"].startswith("/api/tasks")] == []
+
+
+async def test_a_step_the_caller_wrote_is_never_held_back(core, site):
+    module, base = site
+    await run(core, base, MARK_DONE.format(tags=""))
+    assert ("PATCH", "/api/tasks/1") in {(w["method"], w["path"]) for w in module.writes()}
+    detail = await run(core, base, MARK_DONE.format(tags="tags: [ai]\n"), options={"auto_approve": True})
+    assert detail["results"][0]["steps"][1]["status"] == "passed"
+
+
+# --- 6. a declined permission is asked once and said once ---------------------------------------------------------
+async def test_a_question_answered_in_a_run_is_not_asked_again(core, settings, db):
+    from leanqa.engine.context import RunContext
+
+    project = await core.create_project(base_url="http://127.0.0.1:9")
+    started = await core.start_run(project["id"], scenarios=[Scenario.from_yaml("name: X\nsteps:\n  - wait: 1\n")])
+    await core.wait_run(started["id"], timeout=60)
+    run_id = started["id"]
+    ctx = RunContext(run_id=run_id, project=project, settings=settings, db=db, emit=lambda _e: None,
+                     ask_permission=None)  # type: ignore[arg-type]
+    core.contexts[run_id] = ctx
+    events = core.hub.subscribe()
+    asking = asyncio.ensure_future(core.ask_permission(project["id"], run_id, "run_command", "start the app"))
+    while True:
+        event = await asyncio.wait_for(events.get(), 5)
+        if event["type"] == "permission.request":
+            break
+    core.answer_permission(event["permission"]["id"], False)
+    assert await asking is False
+    status = core.run(run_id)["status"]
+    assert await asyncio.wait_for(core.ask_permission(project["id"], run_id, "run_command", "start the app"), 2) is False
+    assert await asyncio.wait_for(core.ask_permission(project["id"], run_id, "run_command", "start the app"), 2) is False
+    assert core.run(run_id)["status"] == status
+    assert len(db.query("SELECT id FROM permissions WHERE run_id = ?", [run_id])) == 1
+    assert events.empty() or all(e["type"] != "permission.request" for e in _drain(events))
+    again = [e for e in _events(db, run_id) if "already answered in this run" in e.get("message", "")]
+    assert len(again) == 1 and "start the app" in again[0]["message"], again
+    other = asyncio.ensure_future(core.ask_permission(project["id"], run_id, "run_command", "another command"))
+    await asyncio.sleep(0.3)
+    assert not other.done()  # a different question is still asked
+    request = db.one("SELECT id FROM permissions WHERE run_id = ? AND detail = ?", [run_id, "another command"])
+    core.answer_permission(request["id"], True)
+    assert await other is True
+
+
+def _drain(queue: asyncio.Queue) -> list[dict]:
+    items = []
+    while not queue.empty():
+        items.append(queue.get_nowait())
+    return items
+
+
+def _events(db, run_id: str) -> list[dict]:
+    return db.run_events(run_id)
+
+
+async def test_a_declined_forms_permission_is_one_row_and_one_refusal_line(core, site):
+    module, base = site
+    scenario = ("name: Forms twice\nsteps:\n  - fuzz_forms: {max_forms: 1}\n  - goto: /\n"
+                "  - fuzz_forms: {max_forms: 1}\n")
+    project = await core.create_project(base_url=base, with_outline=False)
+    core.update_project(project["id"], {"settings": QUIET})
+    events = core.hub.subscribe()
+    started = await core.start_run(project["id"], scenarios=[Scenario.from_yaml(scenario)])
+    asked = 0
+    for _ in range(900):
+        while not events.empty():
+            event = events.get_nowait()
+            if event["type"] == "permission.request":
+                asked += 1
+                core.answer_permission(event["permission"]["id"], False)
+        if core.run(started["id"])["status"] in ("passed", "failed", "incomplete"):
+            break
+        await asyncio.sleep(0.1)
+    detail = core.run_detail(started["id"])
+    run_id = started["id"]
+    assert asked == 1 and len(core.db.query("SELECT id FROM permissions WHERE run_id = ?", [run_id])) == 1
+    notes = [s["note"] for s in detail["results"][0]["steps"] if s["status"] == "skipped"]
+    assert notes == ["permission to submit forms was denied",
+                     "skipped: submitting forms was declined earlier in this run"], detail["results"][0]["steps"]
+    refusals = [e for e in _events(core.db, run_id) if "permission to submit forms was denied" in e.get("message", "")]
+    assert len(refusals) == 1, refusals

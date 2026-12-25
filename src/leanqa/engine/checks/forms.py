@@ -403,7 +403,8 @@ async def test_dialog_forms(page: Page, ctx: RunContext, monitor: PageMonitor, u
         return 0
     if not await forms_allowed(ctx):
         by = " → ".join(interact.describe(c) for c in opener)
-        ctx.log(f"the form in the dialog opened by {by} on {url} was left alone: submitting was not allowed")
+        ctx.say_once("forms-declined", f"the form in the dialog opened by {by} on {url} was left alone: submitting "
+                     "was not allowed (said once; the coverage lists each page)")
         ctx.cover(url, "forms", "skipped", f"a form in the dialog opened by {by} was left alone: permission to "
                   "submit test data into forms was not given")
         return 0

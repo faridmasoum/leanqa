@@ -126,6 +126,7 @@ class RunContext:
     testing_form: bool = False  # submitting test values into a form: 400 and 422 answers are expected  # a page's main button waits for all its items: boxes are finished, not just opened
     spec: Any = None  # projectfile.ProjectFile: what the project declared (None: nothing, interactive as before)
     guard: Any = None  # engine.network.NetworkGuard when requests outside the machine are blocked
+    write_guard: Any = None  # the same class without the host filter, only to hold back writes (see sidefx)
     role: str = ""  # the declared role this part of the run is signed in as ("" = signed out / the only account)
     secrets: set[str] = field(default_factory=set)
     secret_store: Any = None  # leanqa.secrets.Secrets: the values ${NAME} and the *_env keys name (never stored)
@@ -175,6 +176,17 @@ class RunContext:
     responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
     failed_requests: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))  # no answer at all
     writing_controls: set[str] = field(default_factory=set)  # sigs of controls whose click sent data
+    # Side effects were not approved (round 18): the label of LeanQA's own exploring click while it is in flight
+    # (a write request it starts is held back), what was held back, and the writes the page sends by itself.
+    exploring_click: str = ""
+    blocked_writes: list[dict[str, Any]] = field(default_factory=list)
+    held_requests: set[str] = field(default_factory=set)  # "METHOD url" of writes held back (not a failed request)
+    left_alone_writes: int = 0  # controls not clicked because their label says they change data
+    left_alone_labels: list[str] = field(default_factory=list)  # their labels (first ones), for the notice
+    own_writes: set[tuple[str, str]] = field(default_factory=set)  # (METHOD, path) the page sent with no click
+    # One answer per (kind, detail) of a permission asked in this run, and the log lines already said once.
+    permission_answers: dict[tuple[str, str], bool] = field(default_factory=dict)
+    said: set[str] = field(default_factory=set)
     start_public: bool = False  # the start page opened without signing in (round 14)
     scenario_began: float = 0.0  # when the running scenario started (expect_no_failures since: scenario)
     step_began: float = 0.0  # when the step before the running one started (since: step)
@@ -526,6 +538,15 @@ class RunContext:
 
     def log(self, message: str, level: str = "info") -> None:
         self.event({"type": "log", "level": level, "message": message})
+
+    def say_once(self, code: str, message: str, level: str = "info") -> bool:
+        """Log ``message`` the first time ``code`` is seen in this run (a refusal repeated on every page is one
+        line, not one per page). True when it was logged now."""
+        if code in self.said:
+            return False
+        self.said.add(code)
+        self.log(message, level)
+        return True
 
     def event(self, data: dict[str, Any]) -> None:
         data = self.redact({"run_id": self.run_id, "ts": time.time(), **data})

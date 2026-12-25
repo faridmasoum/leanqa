@@ -28,6 +28,14 @@ SIGNIN_WRITE = re.compile(r"(^|/)(wp-login|log[-_]?in|log[-_]?out|sign[-_]?in|si
 APP_SESSION = re.compile(r"(/wp-json/|[?&]rest_route=|/v\d+/).*(^|/)session(/|$)", re.I)
 
 
+def write_kind(ctx: RunContext, url: str, resource_type: str = "") -> tuple[bool, bool]:
+    """(signing in, analytics beacon) for a write to ``url``: the one place that tells them from data changes, used
+    by the writes list and by the write filter of an unapproved run."""
+    path = urlsplit(url).path
+    return (bool(ctx.signing_in or signin_write(path)),
+            resource_type == "ping" or bool(BEACON_PATH.search(path)))
+
+
 def signin_write(path: str) -> bool:
     """Does a write to this path start or end the account's session?"""
     match = SIGNIN_WRITE.search(path)
@@ -141,14 +149,18 @@ class PageMonitor:
             self.requests.append((request.method, request.url))
         if request.method in WRITE_METHODS and self.ctx.same_origin(request.url) and len(self.ctx.writes) < MAX_WRITES:
             # Anything that may have changed the app's data is listed in the report, with what sent it.
+            signin, beacon = write_kind(self.ctx, request.url, request.resource_type)
             entry = {"method": request.method, "url": request.url[:300], "path": urlsplit(request.url).path,
                      "status": None, "scenario": self.ctx.scenario, "role": self.ctx.role or "",
                      "action": self.ctx.action or self.ctx.current_step or "",
-                     "signin": bool(self.ctx.signing_in or signin_write(urlsplit(request.url).path)),
-                     "at": round(time.time(), 3)}
+                     "signin": signin, "at": round(time.time(), 3)}
             # An analytics beacon (sendBeacon, a ping, a keepalive post to /trail or /collect) records a visit,
             # it changes no data: listed apart (round 14: /trail beacons were counted as writes).
-            entry["beacon"] = request.resource_type == "ping" or bool(BEACON_PATH.search(entry["path"]))
+            entry["beacon"] = beacon
+            if not self.ctx.exploring_click and not self.ctx.action:
+                # The page sent it by itself, no click of LeanQA's behind it (a read done with POST): the write
+                # filter of an unapproved run lets this method and path through later (round 18).
+                self.ctx.own_writes.add((request.method, entry["path"]))
             # Sent by a signed-out visitor (a chat started, a cart filled): public, nobody's account was used.
             entry["public"] = (not entry["signin"] and not entry["beacon"] and not self.ctx.signed_in
                                and not self.ctx.role)
@@ -510,6 +522,8 @@ class PageMonitor:
             return
         if self.ctx.guard is not None and self.ctx.guard.is_blocked_failure(request.url, reason):
             return  # stopped on purpose (outside the machine): listed in the report, not a defect
+        if f"{request.method} {request.url}" in self.ctx.held_requests:
+            return  # a write held back on an unapproved run (round 18): listed under writes.blocked, not a defect
         if any(noise in request.url for noise in NOISE) or request.url.startswith(("data:", "blob:", "chrome-extension:")):
             return
         rtype = request.resource_type

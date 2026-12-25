@@ -483,6 +483,10 @@ def _run_facts(summary: dict[str, Any]) -> list[str]:
     elif beacons:
         lines.append(f"Writes: none that change data; {beacons} analytics beacon{'s' if beacons != 1 else ''} "
                      "(summary.writes).")
+    held, left = list(writes.get("blocked") or []), int(writes.get("left_alone") or 0)
+    if held or left:
+        lines.append(f"WRITES HELD BACK: {left} button(s) not clicked because their label says they change data, "
+                     f"{len(held)} request(s) blocked (approve_side_effects=true lets them through).")
     if summary.get("not_started"):
         lines.append(f"Shared site: NOT STARTED, {summary['not_started']}; nothing was tested (not an app defect).")
     site = summary.get("site_state") or {}
@@ -583,13 +587,23 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
             lines += live_load_lines(core, run_id)
         for question in run["questions"]:
             lines += protocol.request_lines(question)
+        asked: dict[tuple[str, str], int] = {}  # the same question is one line, with how often it was asked
+        for permission in run["permissions"]:
+            if permission["kind"] != "run_setup":
+                key = (str(permission["kind"]), str(permission["detail"]))
+                asked[key] = asked.get(key, 0) + 1
+        said: set[tuple[str, str]] = set()
         for permission in run["permissions"]:
             if permission["kind"] == "run_setup":
                 lines.append(_setup_line(run_id, permission))
             else:
+                key = (str(permission["kind"]), str(permission["detail"]))
+                if key in said:
+                    continue
+                said.add(key)
                 call = f"answer_permission(permission_id='{permission['id']}', allow=true|false)"
                 lines.append(f"PERMISSION #{permission['id']} needs the user's consent ({call}): "
-                             f"{permission['detail']}")
+                             f"{permission['detail']}" + (f" (asked {asked[key]} times)" if asked[key] > 1 else ""))
                 lines += _still_unanswered(core, str(permission["id"]), call)
         signins = run.get("signin_requests") or []
         for request in signins:

@@ -2043,7 +2043,24 @@ class LeanQA:
 
         Precedence (the same for every side effect): 1. what leanqa.yml (or ``settings``) declares, also a "no";
         2. ``approve_side_effects`` (``auto``), for what the file leaves open; 3. an answer given before the run
-        (answer_run_setup); 4. unattended: "no"; 5. ask."""
+        (answer_run_setup); 4. unattended: "no"; 5. ask.
+
+        A question is asked and its answer announced once per run: the same kind and detail asked again gets the
+        first answer back, silently (no row, no status change, no call for attention)."""
+        ctx = self.contexts.get(run_id)
+        if ctx is None:
+            return await self._decide_permission(project_id, run_id, kind, detail, auto=auto)
+        known = ctx.permission_answers.get((kind, detail))
+        if known is not None:
+            ctx.say_once(f"permission-again|{kind}|{detail}",
+                         f"already answered in this run: {detail} \u2192 {'yes' if known else 'no'}")
+            return known
+        answer = await self._decide_permission(project_id, run_id, kind, detail, auto=auto)
+        ctx.permission_answers[(kind, detail)] = answer
+        return answer
+
+    async def _decide_permission(self, project_id: str, run_id: str, kind: str, detail: str, *,
+                                 auto: bool = False) -> bool:
         ctx = self.contexts.get(run_id)
         if ctx is None or ctx.spec is None:
             if auto:

@@ -37,8 +37,14 @@ def how_to_allow(hosts: list[str]) -> str:
 
 
 class NetworkGuard:
-    def __init__(self, base_url: str, allow: list[str] | None = None):
+    """Blocks requests to hosts outside the allow list and, while the run's own exploring click is in flight and
+    side effects were not approved, writes that click starts (round 18, see ``sidefx``). ``hosts=False`` is the same
+    guard without the host filter: a run that lets outside hosts through still holds writes back."""
+
+    def __init__(self, base_url: str, allow: list[str] | None = None, *, hosts: bool = True):
         own = (urlsplit(base_url).hostname or "").lower()
+        self.hosts = hosts
+        self.ctx: Any = None  # the run's context, for the write filter (set by ``watch``)
         self.patterns = [h for h in [own, *LOCAL_HOSTS, *(allow or [])] if h]
         self.blocked: dict[str, dict[str, Any]] = {}  # host -> count, resource types, first address
         # Each block with its time and the page that asked for it, so a later error can name what it may lack.
@@ -46,8 +52,13 @@ class NetworkGuard:
         self.related: set[str] = set()  # hosts named as a possible cause of an error or a failed step
         self._installed: list[tuple[Any, Any]] = []
 
+    def watch(self, ctx: Any) -> None:
+        """Give the guard the run's context: the write filter reads what click is in flight and whether side
+        effects were approved."""
+        self.ctx = ctx
+
     def allows(self, url: str) -> bool:
-        if not url or url.startswith(ALWAYS):
+        if not self.hosts or not url or url.startswith(ALWAYS):
             return True
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https", "ws", "wss"):
@@ -84,8 +95,37 @@ class NetworkGuard:
         """A request that failed because this guard stopped it (not a defect of the app)."""
         return "BLOCKED_BY_CLIENT" in (reason or "").upper() and not self.allows(url)
 
+    def holds_back(self, request: Any) -> bool:
+        """Is this a write that one of LeanQA's own exploring clicks started on a run where side effects were not
+        approved? Then it is stopped here and listed in ``ctx.blocked_writes``. Not held: a read, a sign-in or an
+        analytics beacon, and a write the page sends by itself (a read done with POST)."""
+        from . import sidefx
+        from .checks.monitor import WRITE_METHODS, write_kind
+
+        ctx = self.ctx
+        if ctx is None or not ctx.exploring_click or request.method not in WRITE_METHODS:
+            return False
+        if sidefx.approved(ctx) or not ctx.same_origin(request.url):
+            return False
+        path = urlsplit(request.url).path
+        signin, beacon = write_kind(ctx, request.url, request.resource_type)
+        if signin or beacon or (request.method, path) in ctx.own_writes:
+            return False
+        if len(ctx.blocked_writes) < 500:
+            ctx.blocked_writes.append({"method": request.method, "path": path, "control": ctx.exploring_click})
+        ctx.held_requests.add(f"{request.method} {request.url}")
+        ctx.log(f"held back {request.method} {path}: it came from LeanQA's click on {ctx.exploring_click}, and "
+                f"{sidefx.NOT_APPROVED}")
+        return True
+
     async def _handle(self, route: Any) -> None:
         request = route.request
+        if self.holds_back(request):
+            try:
+                await route.abort(BLOCKED_REASON)
+            except Exception:
+                pass
+            return
         if self.allows(request.url):
             await route.fallback()
             return
