@@ -8,7 +8,10 @@ import { ConfirmDialog, IconButton, SeverityBadge, StatusPill, Time } from "./ui
 
 function Elapsed({ run }: { run: Run }) {
   const now = useNow();
-  if (run.summary?.duration_ms) return <>{duration(run.summary.duration_ms)}</>;
+  // The testing time; what the run spent waiting for an answer is only in the tooltip.
+  const waited = run.summary?.waited_ms ?? 0;
+  const title = waited > 0 ? `Plus ${duration(waited)} waiting for an answer` : undefined;
+  if (run.summary?.duration_ms) return <span title={title}>{duration(run.summary.active_ms ?? run.summary.duration_ms)}</span>;
   if (!run.started_at) return <>–</>;
   const end = run.finished_at ?? now / 1000;
   return <>{duration((end - run.started_at) * 1000)}</>;

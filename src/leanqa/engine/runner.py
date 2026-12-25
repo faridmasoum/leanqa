@@ -1023,7 +1023,10 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         **({"api": ctx.api_checks.summary()} if ctx.api_checks is not None else {}),
         **({"api_access": ctx.api_access} if ctx.api_access else {}),
         "blocked": ctx.guard.summary() if ctx.guard is not None else [],
-        "duration_ms": int((time.time() - started) * 1000),
+        "duration_ms": int((time.time() - started) * 1000),  # wall time, waiting included
+        # The same time told apart: what the run spent testing and what it spent waiting for a person or the agent.
+        "active_ms": max(int((time.time() - started - ctx.progress.waited()) * 1000), 0),
+        "waited_ms": int(ctx.progress.waited() * 1000),
         "ai": {
             # calls: every answer used; of those, cached came from earlier runs and agent from the coding agent, so
             # only calls - cached - agent reached a model and spent tokens.

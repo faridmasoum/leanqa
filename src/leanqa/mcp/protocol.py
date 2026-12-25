@@ -135,7 +135,13 @@ def progress_line(progress: dict[str, Any], issues: int) -> str:
     parts.append(f"{issues} issues so far")
     if progress.get("eta_s") is not None:
         parts.append(f"about {_duration(progress['eta_s'])} left")
-    parts.append(f"{_duration(progress.get('elapsed_s') or 0)} elapsed")
+    waited = progress.get("waited_s") or 0
+    if waited > 0 or progress.get("waiting_for"):
+        # Waiting for an answer is not testing: tell the two apart so a long wait does not read as a slow run.
+        parts.append(f"{_duration(progress.get('elapsed_s') or 0)} testing, {_duration(waited)} waiting"
+                     + (f" (waiting for {progress['waiting_for']})" if progress.get("waiting_for") else ""))
+    else:
+        parts.append(f"{_duration(progress.get('elapsed_s') or 0)} elapsed")
     return "PROGRESS: " + ", ".join(parts)
 
 

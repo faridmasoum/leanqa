@@ -57,6 +57,8 @@ PERMISSION_TIMEOUT_S = 900
 # Tags of the scenarios LeanQA writes itself (smart packs and goal crawls, a scope's crawl, changed pages, journeys a
 # model planned): counted apart from the caller's own in "Scenarios: x/y".
 ADDED_TAGS = {"smart", "scope", "changed", "ai"}
+WAIT_REASONS = {"waiting_signin": "sign-in", "waiting_permission": "permission", "waiting_agent": "the coding agent",
+                "paused": "paused"}  # run status -> what the run waits for (not counted as testing time)
 PROGRESS_PHASES = {"starting": "starting"}  # run status -> progress phase (the runner sets the later ones)
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 OUTPUT_LINES = 400  # lines of a started command's output kept in memory (the tail explains a failure)
@@ -903,9 +905,13 @@ class LeanQA:
         total = len((run.get("options") or {}).get("scenarios") or [])
         finished = run["status"] not in ACTIVE
         elapsed = ((run.get("finished_at") or time.time()) - run["started_at"]) if run.get("started_at") else 0.0
+        summary = run.get("summary") or {}
+        if summary.get("active_ms") is not None:  # testing time; older runs only have the wall time
+            elapsed = summary["active_ms"] / 1000
         return {"percent": 100 if finished else 0, "phase": "done" if finished else run["status"], "scenario": "",
                 "scenario_index": total if finished else 0, "scenario_total": total, "step_index": 0,
-                "step_total": 0, "elapsed_s": round(elapsed, 1), "eta_s": 0.0 if finished else None}
+                "step_total": 0, "elapsed_s": round(elapsed, 1), "eta_s": 0.0 if finished else None,
+                "waited_s": round((summary.get("waited_ms") or 0) / 1000, 1), "waiting_for": ""}
 
     async def wait_for_change(self, run_id: str, timeout: float) -> None:
         """Sleep until the run's status changes (a request, a pause, the end) or ``timeout`` passes. No polling:
@@ -1320,10 +1326,12 @@ class LeanQA:
     def _set_status(self, run_id: str, project_id: str, status: str, **values: Any) -> None:
         ctx = self.contexts.get(run_id)
         if ctx is not None:  # time spent waiting for a person or the agent is not counted as work
-            if status.startswith("waiting_") or status == "paused":
-                ctx.progress.pause()
+            if status in WAIT_REASONS:
+                ctx.progress.pause(WAIT_REASONS[status])
             else:
-                ctx.progress.resume()
+                ended = ctx.progress.resume()
+                if ended is not None and ended[0] > 1:
+                    ctx.log(f"waited {ended[0]:.0f}s for {ended[1] or 'an answer'}; not counted as testing time")
                 if status in PROGRESS_PHASES:
                     ctx.progress.set_phase(PROGRESS_PHASES[status])
         self.db.update("runs", run_id, {"status": status, **values})

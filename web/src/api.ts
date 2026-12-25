@@ -122,7 +122,10 @@ export interface RunSummary {
   pages?: number;
   /** What clicking through pages did. */
   actions?: { clicked?: number; dialogs?: number; forms?: number; skipped?: number; inert?: number };
+  /** Wall time of the run; `active_ms` is the part spent testing, `waited_ms` the part spent waiting for an answer. */
   duration_ms?: number;
+  active_ms?: number;
+  waited_ms?: number;
   ai?: { calls: number; cached: number; cost_usd: number; tokens_in: number; tokens_out: number };
 }
 
@@ -297,8 +300,12 @@ export interface RunProgress {
   scenario_total: number;
   step_index: number;
   step_total: number;
+  /** Testing time: what the run spent waiting for an answer (or paused) is not in it. */
   elapsed_s: number;
   eta_s: number | null;
+  /** Seconds spent waiting so far (a wait in progress included), and what it waits for now ("" when it does not). */
+  waited_s?: number;
+  waiting_for?: string;
 }
 
 // --- load tests ---------------------------------------------------------------------------------

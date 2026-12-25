@@ -56,6 +56,7 @@ class Progress:
         self.finished = False
         self._waited = 0.0
         self._wait_since: float | None = None
+        self._wait_reason = ""  # what the run waits for now ("sign-in", "permission", ...), for the people reading it
         self._work_started: float | None = None  # active clock when the scenarios began
         self._best = 0.0
         self._step_started: float | None = None
@@ -101,20 +102,30 @@ class Progress:
         self.resume()
 
     # --- waiting for someone does not count --------------------------------------
-    def pause(self) -> None:
+    def pause(self, reason: str = "") -> None:
         if self._wait_since is None:
             self._wait_since = self.clock()
+        if reason:  # a run can go from one wait to another: the one it waits for now is the one named
+            self._wait_reason = reason
 
-    def resume(self) -> None:
-        if self._wait_since is not None:
-            self._waited += self.clock() - self._wait_since
-            self._wait_since = None
+    def resume(self) -> tuple[float, str] | None:
+        """End a wait in progress; returns how long it lasted and what it was for (None if nothing was waited)."""
+        if self._wait_since is None:
+            return None
+        seconds = self.clock() - self._wait_since
+        reason = self._wait_reason
+        self._waited += seconds
+        self._wait_since = None
+        self._wait_reason = ""
+        return seconds, reason
+
+    def waited(self) -> float:
+        """Seconds spent waiting for a person or the agent so far, a wait still in progress included."""
+        return self._waited + (self.clock() - self._wait_since if self._wait_since is not None else 0.0)
 
     def active(self) -> float:
         """Seconds of work so far, without the time spent waiting for a person or the agent."""
-        now = self.clock()
-        waiting = self._waited + (now - self._wait_since if self._wait_since is not None else 0.0)
-        return max(0.0, now - self.started - waiting)
+        return max(0.0, self.clock() - self.started - self.waited())
 
     # --- reading -----------------------------------------------------------------
     def _current_units(self) -> float:
@@ -183,6 +194,8 @@ class Progress:
             out["before_s"] = round(self._work_started, 1)
         if self._last_ended is not None:
             out["after_s"] = round(max(self.active() - self._last_ended, 0.0), 1)
+        if self.waited() > 0:
+            out["waited_s"] = round(self.waited(), 1)  # shown apart from the testing time; not part of the estimate
         return out
 
     def history_pace(self) -> float | None:
@@ -226,6 +239,8 @@ class Progress:
             "scenario_total": len(self.names),
             "step_index": min(self.step + 1, steps) if steps and not self.finished else 0,
             "step_total": steps if not self.finished else 0,
-            "elapsed_s": round(self.active(), 1),
+            "elapsed_s": round(self.active(), 1),  # testing time: what the run spent waiting is in waited_s
+            "waited_s": round(self.waited(), 1),
+            "waiting_for": self._wait_reason if self._wait_since is not None else "",
             "eta_s": None if eta is None else round(eta, 1),
         }

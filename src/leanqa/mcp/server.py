@@ -523,7 +523,10 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         tokens = int(ai.get("tokens_in") or 0) + int(ai.get("tokens_out") or 0)
         roles = summary.get("roles") or []
         lines[0] += (
-            f" in {summary['duration_ms'] / 1000:.0f}s. Scenarios: {sc['passed']}/{sc['total']} passed"
+            f" in {summary['duration_ms'] / 1000:.0f}s"
+            + (f" (of which {protocol.duration(summary['waited_ms'] / 1000)} waiting for an answer)"
+               if (summary.get("waited_ms") or 0) > 0 else "")
+            + f". Scenarios: {sc['passed']}/{sc['total']} passed"
             + (f" ({sc['skipped']} skipped)" if sc.get("skipped") else "")
             + (f", {sc['incomplete']} incomplete (no check after their last action: "
                f"{', '.join(sc.get('incomplete_names') or [])[:120]})" if sc.get("incomplete") else "")
