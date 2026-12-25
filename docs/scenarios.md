@@ -116,9 +116,9 @@ Paths are relative to the project URL. Every action below comes from the scenari
 
 | Step | Passes when |
 |---|---|
-| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). When the only match is a message the scenario itself typed (a chat that echoes the visitor's line), the step waits for the app to write it too; if it never does, the step passes as **weak evidence**, said in its note and as a run notice. Check for a text only the app writes, or use `within` and `last`. In a journey a model planned (tag `ai`), the same words and numbers in another order or format also pass (`Kebab x40` / `40 × Kebab`), said in the note; with nothing like it the check fails as an *unverified expectation*. |
+| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). When the only match is a message the scenario itself typed (a chat that echoes the visitor's line), the step waits for the app to write it too; if it never does, the step passes as **weak evidence**, said in its note and as a run notice. Check for a text only the app writes, or use `within` and `last`. In a journey a model planned (tag `ai`), the same words and numbers in another order or format also pass (`Kebab x40` / `40 × Kebab`), said in the note; with nothing like it the check fails; unless it has held before (earlier in this run or in an earlier run of the project), it is filed as an *unverified expectation* (see [Scenarios a model wrote](#scenarios-a-model-wrote)). Text inside a collapsed, hidden or not yet opened part of the page is not shown: assert it after the step that opens that part. |
 | `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. `{text: "words", stable_ms: 500}` requires it to stay gone for 500 ms (`expect_hidden` takes `stable_ms` too). |
-| `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. |
+| `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. The check waits for a client-side redirect to finish. If the address it expects is one the app redirects away from, the failure says "the app redirects /a to /b" and counts as a scenario problem, not an app defect, whoever wrote the scenario. Assert the address as it is after redirects. |
 | `expect_title: "words"` | The page title contains the words (`re:` works here too). |
 | `expect_visible: TARGET` | The element is visible. A widget host of no size (`#chat-root` with a fixed launcher inside its shadow root) counts as visible when its content is shown. When an element exists but is not drawn, the failure says so and why. |
 | `expect_hidden: TARGET` | The element is hidden or absent. |
@@ -235,6 +235,15 @@ come back. What it cannot measure (an image or a colour that changes) needs `ask
 A scenario whose last click, fill, select or press is not followed by a check (`expect_*`, `wait_until`,
 `wait_for`) ends as **incomplete**: it ran, but nothing confirmed what that action should lead to. It does not fail
 the run; the report counts it apart ("1 incomplete"). Each result lists the checks that ran (`checks`).
+
+### Scenarios a model wrote
+
+A check that a model wrote, in a journey LeanQA planned from a goal, is judged differently from one you wrote.
+When it fails, it is an app defect only if the same check has held before, earlier in the run or in an earlier run
+of the project. Otherwise it is an **unverified expectation**: the issue is titled `Unverified expectation in
+scenario "…" (step N)`, has `details.unverified = true` and cause `scenario`, and counts in the run's summary
+(`unverified_expectations`) and report (a line starting `UNVERIFIED:`). A check that held before and fails now says
+`(this expectation held before: …)` and is the app's. Scenarios you write yourself are not affected.
 
 ### Fields inside iframes and Stripe test payments
 

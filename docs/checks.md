@@ -132,6 +132,13 @@ Measured in the browser on the real page.
 
 False positives: the numbers depend on the machine and the network the test runs on.
 
+A timing is filed only after it was measured again: the page's timings are measured twice more, each on a fresh
+page, and the median decides. The issue lists its samples (`details.samples`). Page weight is not a timing and is
+filed from one measurement. Every run records the machine's load (`summary.host`: `load_start`, `load_max`,
+`load_end`, `cpus`, `busy`). When the load per CPU is above 1.5, timing issues are filed as `info`, a notice
+`busy-host` says so, and the report has a line starting `HOST:`. On systems without a load average (Windows)
+`summary.host` is absent.
+
 ### `visual`: visual regression (per viewport)
 
 The first time a page is seen at a viewport (signed in and signed out count as different pages), its screenshot
@@ -171,8 +178,8 @@ A page that cannot be opened during a crawl is reported as **high** (network).
 
 ### Clicking controls (`crawl` with `interact`)
 
-Each button, tab and menu item is clicked once (destructive ones, and controls of developer tools such as a QA
-panel, never). What it did is noted: opened a page, a dialog, a new tab, changed the page, scrolled, handed
+Each button, tab and menu item is clicked once (destructive ones, controls of developer tools such as a QA
+panel, and without `approve_side_effects` the write buttons below, never). What it did is noted: opened a page, a dialog, a new tab, changed the page, scrolled, handed
 something to the browser (share sheet, clipboard, a new window), or nothing.
 
 | Finding | Kind | Severity | Not reported when |
@@ -181,12 +188,24 @@ something to the browser (share sheet, clipboard, a new window), or nothing.
 | «…» cannot be clicked: something covers it | interaction | low | |
 | A dialog cannot be closed (neither Escape, nor a close button, nor a click outside) | interaction | medium | The dialog was finished through its own main button. A close button is a labelled one or an icon-only X; a "later" inside a sentence (a card's text) is never taken for one. |
 
+Without `approve_side_effects` (and without a yes to the forms permission, in the run, before it, or in
+`leanqa.yml`), a button whose label says it changes data in one click (Mark done, Dismiss, Approve, Reject, Send,
+Review, Save, Publish, Archive, Assign, Move, Confirm, Apply, Submit and similar) is not clicked. A POST, PUT,
+PATCH or DELETE that one of these clicks starts is held back in the browser; sign-ins, analytics beacons and
+writes the page sends by themselves while loading pass. Steps of a scenario the caller wrote run as written; in a
+scenario a model wrote, a click on such a button is skipped. The summary lists them (`summary.writes.left_alone`:
+the buttons set aside; `summary.writes.blocked`: method, path and control), the report has a line starting
+`WRITES HELD BACK:`, and a notice `writes-not-approved` names the labels. The rule for destructive controls is
+separate and unchanged.
+
 ### Forms (`fuzz_forms`)
 
 Submits data into your app, so LeanQA **asks for permission first** (unless pre-approved). Forms whose
 button or action looks destructive (delete, remove, destroy, pay, purchase, checkout, place order,
 unsubscribe, deactivate, cancel account, and a few translations) are **skipped** unless the project
-setting `allow_destructive` is on. The same form repeated on several pages is tested once.
+setting `allow_destructive` is on. The same form repeated on several pages is tested once. Without `approve_side_effects`, this check is not planned
+unless the caller names it (`checks` with `forms`, or "forms" in the goal, which makes LeanQA ask first as
+before); the plan note says so. A `forms.submit` declaration in `leanqa.yml` counts as approval.
 
 | Attempt | Finding | Kind | Severity | False positives? |
 |---|---|---|---|---|
@@ -319,7 +338,7 @@ Project setting `check_api: false` turns it off.
 | Secret fields in a JSON answer (`password`, `password_hash`, `salt`, `private_key`, `client_secret`, `card_number`, `cvv`, `ssn`, ...) | security | high | Only non-empty string values. |
 | An answer that says it is JSON but cannot be parsed | network | medium | |
 | An error reported with HTTP 2xx (`{"success": false}`, `{"error": ...}`) | network | low | |
-| A call slower than 3 s (8 s) | perf | low (medium) | Not while the app is rate-limiting the test. |
+| A call slower than 3 s (8 s) | perf | low (medium) | Not while the app is rate-limiting the test. Measured again before it is filed: a GET is replayed twice and the median decides, with the samples in `details.samples`; a POST, PUT, PATCH or DELETE is never sent again and is marked "measured once". |
 | The signed-in account's data served without a session | security | high | A GET made while signed in is repeated with no cookie and no `Authorization` header; reported only when the anonymous answer still contains the account's identifier, so public data is never reported. At most 15 per run. |
 | A write endpoint crashes on a malformed body | network | high | Only with consent to submit test data: a syntactically broken JSON body (which cannot create anything) is sent to each POST / PUT / PATCH endpoint the pages used; a 5xx instead of 400 is reported. At most 10 per run. |
 
@@ -344,3 +363,6 @@ only when no name is known does nothing start.
 | A scenario could not run (for example its setup steps failed) | assertion | high |
 | A target was found only by healing ("Test target changed") | locator | low |
 | An `ask_vision` question was answered "no" | the step fails | (assertion, high) |
+
+A failed check that a model wrote, in a journey LeanQA planned from a goal, is filed as an unverified expectation,
+not an app defect, unless the same check has held before (see [scenarios.md](scenarios.md)).

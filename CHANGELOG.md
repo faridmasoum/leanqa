@@ -10,6 +10,13 @@ change below only adds to it.
 ## [Unreleased]
 
 ### Added
+- `test_website` (also `POST /api/agent/test` and `leanqa run --signin`, `--skip-check`) takes `signin`
+  (`skip`: never sign in and never ask for an account; `ask`: ask whatever the goal says) and `skip_checks` (check
+  names to leave out, after `checks`, the defaults and the goal's additions are worked out).
+- The run summary carries `host` (`load_start`, `load_max`, `load_end`, `cpus`, `busy`): how loaded the machine
+  was while the run measured timings. The report says `HOST:` when it was busy.
+- The run summary carries `active_ms` and `waited_ms` beside `duration_ms`, `writes.blocked` and
+  `writes.left_alone`, `unverified_expectations`, and `requested_not_opened`.
 - `leanqa install-mcp` registers LeanQA's MCP server with a coding agent in one line: a command-line agent
   (`.mcp.json` in the folder, or `--scope user` through the client's own `mcp add`), Cursor, Windsurf, VS Code,
   Codex and Gemini; `--list` shows the client ids, `--stdio` and `--print`. Other servers in the file are kept, and the file is backed up once.
@@ -79,6 +86,22 @@ change below only adds to it.
   `GET /api/load/defaults`.
 
 ### Changed
+- What a goal rules out is honoured: "skip sign-in" and "public pages only" skip sign-in, "do not submit or fuzz
+  forms" and "read-only" plan no forms check. A negated phrase no longer plans what it names.
+- Without `approve_side_effects`, no forms check is planned unless the caller names it (`checks=[..., "forms"]` or
+  the goal); the plan note says how to get it. A `forms.submit` declaration in `leanqa.yml` counts as approval.
+- Without approval, LeanQA's exploring clicks change no data: a button whose label says it changes data in one click
+  (Mark done, Dismiss, Approve, Send, Review, Save and the like) is not clicked, and a POST, PUT, PATCH or DELETE
+  started by an exploring click is held back in the browser. Sign-ins, beacons and writes the page sends by itself
+  pass; steps of a scenario the caller wrote run as written. The report says `WRITES HELD BACK:`.
+- A failed check that a model wrote is an app defect only if the same check held before (in the run or in an
+  earlier run of the project). Otherwise it is filed as an "unverified expectation" (cause `scenario`,
+  `details.unverified`) and counted apart (`UNVERIFIED:` in the report).
+- A timing issue (LCP, CLS, server response time, a slow GET API call) is filed only after two more measurements;
+  the median decides and the samples are attached. A write is never sent again ("measured once"). On a busy machine
+  (load per CPU above 1.5) timing issues are filed as info.
+- Waiting for a sign-in, a permission or the coding agent is shown apart from testing time: in the progress line,
+  the final report and the panel ("Testing … · Waiting …").
 - A run whose only failures are harness problems (the scenario as written, LeanQA, the environment) is
   `incomplete`, not `failed` (`summary.harness_only`); `leanqa run` exits 2 for it, and JUnit marks those
   scenarios skipped with the reason.
@@ -169,6 +192,17 @@ change below only adds to it.
 - Security: scenario names and step labels with line breaks can no longer become code in the exported pytest file.
 
 ### Fixed
+- A run whose `url` had a path could end `passed` without opening that page (a goal that named forms only to rule
+  them out planned the forms pack, which mapped the site from `/`). The requested page is now the page the run
+  opens first, pre-flight and sign-in discovery look at it instead of the front page, the run returns to it after a
+  skipped or declined sign-in, and a run that never opened it ends `incomplete` (`NOT OPENED:` in the report).
+- A public page of an app whose front page redirects to its sign-in page was treated as private, so a public-only
+  run was asked for an account.
+- Goal phrases written with a hyphen ("sign-in", "log-in") were not recognised.
+- `expect_url` judged the address while a client-side redirect was still in flight, and blamed the app for an
+  address it redirects by design; the failure now names the redirect and counts as a scenario problem.
+- A declined permission was announced again on later steps of the same run, and the same question could be asked
+  twice; the first answer now holds for the run.
 - The keyboard, slow-network and navigation checks LeanQA adds beside given scenarios opened their pages without
   the status those scenarios expect, so a page declared `goto: {path: /old, expect_status: 410}` failed on its
   410. The added visit now expects the same status.
