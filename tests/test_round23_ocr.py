@@ -218,3 +218,17 @@ async def test_a_free_check_stops_after_local_ocr_and_get_artifact_never_asks_th
     asked_by_agent = await ocr.read_text(picture(["Hello"]), looker, run_id="r1", agent=False)
     assert not asked_by_agent.read and "agent is not asked" in asked_by_agent.note and looker.asked == []
     assert (await ocr.read_text(picture(["Hello"]), router, run_id="r1", agent=False)).engine == "vision-model"
+
+
+def test_two_pieces_of_one_printed_line_are_read_left_to_right_whatever_their_tops():
+    # Some fonts make the engine cut one line in two pieces whose tops differ by a pixel: the right half must not
+    # come first (a fixed grid of rows put "40% off" before "Summer Sale").
+    right = {"text": "40% off", "score": 1.0, "box": [330, 59, 520, 100]}
+    left = {"text": "Summer Sale", "score": 1.0, "box": [24, 60, 310, 101]}
+    below = {"text": "Ends Friday", "score": 1.0, "box": [24, 120, 300, 160]}
+    assert [line["text"] for line in ocr._reading_order([below, right, left])] == [
+        "Summer Sale", "40% off", "Ends Friday"]
+    # look-alike: two lines one under the other stay two rows, top first, even when the lower one starts further left
+    upper = {"text": "Total", "score": 1.0, "box": [200, 10, 300, 40]}
+    lower = {"text": "Card declined", "score": 1.0, "box": [20, 44, 300, 74]}
+    assert [line["text"] for line in ocr._reading_order([lower, upper])] == ["Total", "Card declined"]

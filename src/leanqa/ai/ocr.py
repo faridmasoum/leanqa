@@ -172,6 +172,28 @@ def _same_line(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return overlap_w * overlap_h / smaller > 0.5 and (a["text"] in b["text"] or b["text"] in a["text"])
 
 
+def _reading_order(found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Top to bottom, and left to right within a row. A row is every piece whose height overlaps the row's first
+    piece by half or more: the engine may cut one printed line in two pieces whose tops differ by a pixel or two, so
+    a fixed grid of rows can put the right half first."""
+    placed = sorted((line for line in found if line["box"]), key=lambda line: (line["box"][1], line["box"][0]))
+    rows: list[list[dict[str, Any]]] = []
+    for line in placed:
+        _, top, _, bottom = line["box"]
+        row = rows[-1] if rows else None
+        if row is not None:
+            _, row_top, _, row_bottom = row[0]["box"]
+            shared = min(bottom, row_bottom) - max(top, row_top)
+            if shared * 2 >= min(bottom - top, row_bottom - row_top):
+                row.append(line)
+                continue
+        rows.append([line])
+    ordered = [line for row in rows for line in sorted(row, key=lambda line: line["box"][0])]
+    if any(len(row) > 1 for row in rows):
+        log.debug("ocr: %d piece(s) in %d row(s), pieces of a row put left to right", len(ordered), len(rows))
+    return [line for line in found if not line["box"]] + ordered
+
+
 def _read_local(image: bytes, min_score: float) -> list[dict[str, Any]] | None:
     engine = _build_engine()
     if engine is None:
@@ -189,8 +211,7 @@ def _read_local(image: bytes, min_score: float) -> list[dict[str, Any]] | None:
                     found.append(line)
                 elif len(line["text"]) > len(twin["text"]):  # a line cut by a tile edge: keep the whole one
                     twin.update(line)
-    found.sort(key=lambda line: (line["box"][1] // 12, line["box"][0]) if line["box"] else (0, 0))
-    return found
+    return _reading_order(found)
 
 
 def _cache_key(image: bytes, engine: str, min_score: float) -> str:
