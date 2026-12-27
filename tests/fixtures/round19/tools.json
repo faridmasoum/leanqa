@@ -226,6 +226,7 @@
     "parameters": [
       "limit",
       "name",
+      "ocr",
       "offset",
       "query",
       "run_id"

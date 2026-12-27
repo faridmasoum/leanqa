@@ -189,6 +189,11 @@ def _code(step: Step) -> str:
         case "expect_no_console_errors":
             return ("# expect_no_console_errors: register page.on('console', ...) and page.on('pageerror', ...) "
                     "before the first goto, and assert that no error was logged")
+        case "expect_image_text":
+            return (f"# expect_image_text: read “{_comment(str(value['text']))}” in a screenshot of the "
+                    f"{'target' if value.get('target') else 'page'} yourself (Playwright has no OCR; use "
+                    "pytesseract or an OCR service on page.screenshot())"
+                    + (" and check it is absent" if value.get("absent") else ""))
         case "mailbox":
             return (f"# mailbox: read the {_comment(value['pick'])} from the test mailbox yourself (Mailpit: "
                     f"GET /api/v1/messages); LeanQA kept it as ${{{_comment(value['save_as'])}}}")

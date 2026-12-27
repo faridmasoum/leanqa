@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import json
 import re
@@ -41,7 +42,8 @@ from .network import NetworkGuard
 
 NAVIGATING = {"goto", "click", "dblclick", "press", "select", "back", "forward", "reload", "check", "uncheck"}
 NEEDS_PAGE = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "slow_network", "nav_resilience", "ask_vision",
-              "offline", "unused_code", "memory", "inspect", "expect_storage", "expect_no_console_errors"}
+              "offline", "unused_code", "memory", "inspect", "expect_storage", "expect_no_console_errors",
+              "expect_image_text"}
 
 
 class StepFailed(Exception):
@@ -958,7 +960,7 @@ RESPONSE_CHECKS = ("expect_request", "expect_response")  # one step, two names
 ASSERTIONS = {"wait_for", "reload_keeps", "expect_no_failures", "expect_text", "expect_no_text", "expect_url", "expect_title", "expect_visible",
               "expect_hidden", "expect_value", "expect_count", "expect_status", "expect_request", "expect_response",
               "expect_cookie", "expect_storage", "expect_no_console_errors", "expect_download",
-              "mailbox"}  # checks that can show a refused form was the expected answer
+              "mailbox", "expect_image_text"}  # checks that can show a refused form was the expected answer
 APP_MOUNT_S = 10.0  # how long a blank start page may take to fill in (a client-side app mounting late)
 BLANK_JS = ("() => !document.body || ((document.body.innerText || '').trim().length === 0 "
             "&& document.querySelectorAll('img,svg,canvas,video,iframe,input,button').length === 0 "
@@ -1494,6 +1496,15 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
                 markup = await ctx.failure_html(page)  # the page's markup as it is now, beside the picture
                 if markup:
                     record["html"] = markup
+                seen_only = await _screen_only_text(page, ctx, shot)  # text drawn in pixels, not in the markup
+                if seen_only:
+                    record["screen_text"] = seen_only
+                    said = " Text on screen that is not in the page's markup: " + "; ".join(
+                        f"“{line[:120]}”" for line in seen_only[:SCREEN_TEXT_SAID]) \
+                        + (f" and {len(seen_only) - SCREEN_TEXT_SAID} more" if len(seen_only) > SCREEN_TEXT_SAID
+                           else "") + "."
+                    record["error"] += "\n" + said.strip()
+                    error += "\n" + said.strip()
                 # An inspect step the scenario never reached still looks at the page: a broken page is the one
                 # somebody most wants to see inside.
                 later = next((s for s in sequence[number:] if s.action == "inspect"), None)
@@ -2441,6 +2452,8 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             note = await _expect_download(page, ctx, value, timeout, record)
         case "mailbox":
             note = await _mailbox_step(ctx, value)
+        case "expect_image_text":
+            note = await _expect_image_text(page, ctx, value, timeout)
         case "expect_no_failures":
             from .checks.monitor import request_matches
 
@@ -3362,6 +3375,148 @@ async def _mailbox_step(ctx: RunContext, spec: dict[str, Any]) -> str:
                                  f"within {limit / 1000:g}s, but {last}")
             await ctx.checkpoint()
             await asyncio.sleep(MAILBOX_POLL_S)
+
+
+# --- text read from pixels (round 23) -------------------------------------------------------------------------------
+IMAGE_TEXT_POLL_S = 0.4  # a canvas or a banner may be drawn a moment after the page loads: read again until it is
+IMAGE_TEXT_SHOWN = 300  # characters of what was read that a failure quotes
+SCREEN_TEXT_MAX = 20  # lines kept in a failed step's record
+SCREEN_TEXT_SAID = 5  # lines named in the failure message itself
+# A failure picture is read for free and unasked, so only what the reader is sure of counts: a wrong "text on screen"
+# sentence sends a developer after something that is not there, while a missed one costs nothing.
+SCREEN_TEXT_MIN_SCORE = 0.7
+SCREEN_TEXT_MIN_CHARS = 4  # letters and digits in a line: shorter ones are icons and edges read as letters
+SCREEN_TEXT_SIMILAR = 0.85  # a line this close to a line of the markup is that line, slightly misread
+SCREEN_TEXT_WAIT_S = 25  # the first read starts the engine (seconds); a failure report never waits longer
+SCREEN_TEXT_DOM_JS = """() => {
+  const out = [document.body ? document.body.innerText : '', document.title];
+  for (const el of document.querySelectorAll('input,textarea,select,img,[aria-label],[title]')) {
+    out.push(el.value || '', el.placeholder || '', el.alt || '', el.getAttribute('aria-label') || '',
+             el.title || '');
+    if (el.tagName === 'SELECT') for (const o of el.options) out.push(o.text);
+  }
+  return out.join('\\n');
+}"""
+
+
+def _squash(text: str) -> str:
+    """The way image text is compared everywhere: lower case, whitespace collapsed."""
+    return " ".join(str(text).lower().split())
+
+
+def _alnum(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text.lower())
+
+
+async def _markup_text(page: Page) -> str:
+    """Everything the page's markup says in words, in every frame: its visible text, field values and placeholders,
+    image descriptions, labels and titles."""
+    parts: list[str] = []
+    for frame in page.frames:
+        try:
+            parts.append(await frame.evaluate(SCREEN_TEXT_DOM_JS))
+        except Exception:  # a frame that went away or is cross-origin and closed: its words are simply not known
+            continue
+    return "\n".join(parts)
+
+
+def _not_in_markup(lines: list[str], markup: str) -> list[str]:
+    """The lines that the markup does not say: not inside its text, and not a near copy of one of its lines."""
+    flat = _alnum(markup)
+    known = [_squash(line) for line in markup.splitlines() if _alnum(line)]
+    found: list[str] = []
+    for line in lines:
+        key = _alnum(line)
+        if len(key) < SCREEN_TEXT_MIN_CHARS or key in flat:
+            continue
+        squashed = _squash(line)
+        similar = False
+        for other in known:
+            if abs(len(other) - len(squashed)) > max(len(squashed), len(other)) * (1 - SCREEN_TEXT_SIMILAR):
+                continue  # too different in length to be a near copy
+            matcher = difflib.SequenceMatcher(None, squashed, other, autojunk=False)
+            if matcher.real_quick_ratio() >= SCREEN_TEXT_SIMILAR and matcher.ratio() >= SCREEN_TEXT_SIMILAR:
+                similar = True
+                break
+        if not similar and line not in found:
+            found.append(line.strip())
+    return found[:SCREEN_TEXT_MAX]
+
+
+async def _screen_only_text(page: Page, ctx: RunContext, shot: str) -> list[str]:
+    """Text a failure picture shows that the page's markup does not (a message drawn in a canvas, a banner image, a
+    video frame). Only local OCR is used, so a run without the extra, or an unreadable picture, adds nothing: it
+    never costs a model call and never changes what failed."""
+    from ..ai import ocr
+
+    if not shot or not ocr.local_available():
+        if shot:
+            ctx.log("failure picture: not read for text drawn in pixels (no local OCR; pip install 'leanqa[ocr]')")
+        return []
+    try:
+        picture = (ctx.run_dir / Path(shot).name).read_bytes()
+        result = await asyncio.wait_for(
+            ocr.read_text(picture, ctx.ai, run_id=ctx.run_id, project_id=ctx.project["id"], purpose="failure_text",
+                          min_score=SCREEN_TEXT_MIN_SCORE, models=False, agent=False), SCREEN_TEXT_WAIT_S)
+        if not result.read:
+            ctx.log(f"failure picture: not read ({result.note[:120]})")
+            return []
+        lines = _not_in_markup([line["text"] for line in result.lines], await _markup_text(page))
+    except Exception as exc:  # reading a picture must never change a failure
+        ctx.log(f"failure picture: text drawn in pixels not read ({type(exc).__name__})", "warning")
+        return []
+    ctx.log(f"failure picture: {len(result.lines)} line(s) read, {len(lines)} not in the page's markup"
+            + (f": {'; '.join(lines)[:200]}" if lines else ""))
+    return lines
+
+
+async def _expect_image_text(page: Page, ctx: RunContext, spec: dict[str, Any], timeout: int) -> str:
+    """Read the text in a picture of the target (or of the visible page) and compare it with the words asked for:
+    local OCR first, then a vision model, then the agent that views images (the scenario asked for this, so models
+    may be used). Nobody being able to read is not an app defect: it is an environment problem with the reason."""
+    from ..ai import ocr
+
+    wanted = str(spec["text"])
+    absent = bool(spec.get("absent"))
+    contains = bool(spec.get("contains", True))
+    options = {"min_score": float(spec["min_score"])} if "min_score" in spec else {}
+    where = "the page"
+    deadline = time.monotonic() + max(timeout, 1000) / 1000
+    last = ""
+    engine = ""
+    while True:
+        if spec.get("target"):
+            described = Target.parse(spec["target"])
+            where = described.describe()
+            found = await resolve(page, described, ctx, want_visible=True, heal=False)
+            picture = await found.locator.screenshot(type="png", animations="disabled", timeout=timeout,
+                                                     style=js.HIDE_OVERLAY)
+        else:
+            picture = await page.screenshot(type="png", animations="disabled", caret="hide", timeout=timeout,
+                                            style=js.HIDE_OVERLAY)
+        result = await ocr.read_text(picture, ctx.ai, run_id=ctx.run_id, project_id=ctx.project["id"],
+                                     purpose="expect_image_text", **options)
+        if not result.read:
+            ctx.log(f"expect_image_text: nobody could read the picture of {where}: {result.note[:200]}", "warning")
+            raise EnvironmentProblem(f"could not read the text in the picture of {where}: {result.note}")
+        engine = result.engine
+        last = result.text
+        seen = _squash(last)
+        asked = _squash(wanted)
+        found_it = asked in seen if contains else seen == asked
+        if found_it != absent:
+            ctx.log(f"expect_image_text: {where} read by {engine} ({len(result.lines) or len(seen.split())} "
+                    f"line(s)): “{wanted[:60]}” {'absent' if absent else 'found'}, as expected")
+            return (f"read by {engine}: “{wanted[:80]}” is {'not ' if absent else ''}in the picture of {where}"
+                    + (" (from the cache)" if result.cached else ""))
+        if time.monotonic() >= deadline:
+            break
+        await ctx.checkpoint()
+        await asyncio.sleep(IMAGE_TEXT_POLL_S)
+    shown = " / ".join(last.split("\n"))[:IMAGE_TEXT_SHOWN] or "no text"
+    ctx.log(f"expect_image_text: {where} read by {engine}: {shown[:120]}: not as expected")
+    how = "to be free of" if absent else ("to read" if not contains else "to contain")
+    raise StepFailed(f"expected the picture of {where} {how} “{wanted}” but it reads “{shown}” (read by {engine})")
 
 
 async def _signed_in_by_scenario(page: Page, ctx: RunContext) -> None:

@@ -65,6 +65,17 @@ the text around each; offset=<at> then reads from one.
 ```call
 get_artifact(run_id='RUN_ID', name='inspect-ID.html', query='<form')
 ```
+Text drawn in an image (a banner, a canvas, a chart) is not in the page's markup. ocr=true returns the text read in
+an image, one line per text line, instead of the image (local OCR first, then a vision model; you are not asked to look):
+```call
+get_artifact(run_id='RUN_ID', name='failure-ID.jpg', ocr=True)
+```
+```text
+Text read from failure-ID.jpg by rapidocr-local (2 lines):
+Payment failed
+Card declined
+```
+With no OCR available the reply says why and NEXT: names the call without ocr, which returns the image to look at.
 A reply ends with NEXT: and the call for the next part when there is more. A name is a plain file name from the
 list; nothing outside the run's folder can be read.
 

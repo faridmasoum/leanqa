@@ -2806,6 +2806,9 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         lines = [f"AI mode: {core.settings.ai_mode}. Budget per run: ${core.settings.ai_budget_usd}."]
         lines.append("Text models: " + (", ".join(m["name"] for m in text) or "none"))
         lines.append("Vision models: " + (", ".join(m["name"] for m in vision) or "none"))
+        from ..ai import ocr
+
+        lines.append("Text in images (OCR): " + ocr.status(router)[1] + ".")
         if not text:
             lines.append(NO_MODEL_TIP)
         return "\n".join(lines)
@@ -2990,18 +2993,26 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
         structured_output=False,
     )
-    def get_artifact(run_id: str, name: str = "", query: str = "", offset: int = 0, limit: int = 0) -> Any:
+    async def get_artifact(run_id: str, name: str = "", query: str = "", offset: int = 0, limit: int = 0,
+                           ocr: bool = False) -> Any:
         """A file a run saved. Without name: the list (screenshots, page markup, network.jsonl, console.jsonl,
         inspect files). A screenshot comes back as an image. A text file comes back in parts: offset and limit
         count lines (.jsonl, .txt, .yml) or characters (.html, .json, .har); query keeps only the lines, or shows
-        the places, that contain it."""
+        the places, that contain it. ocr=true on an image returns the text read in it."""
         try:
             if not name.strip():
                 return inspecting.artifact_list(core, run_id)
             target = inspecting.find_file(core, run_id, name)
             if target.suffix.lower() in inspecting.IMAGE_TYPES:
+                if ocr:
+                    return await _read_image_text(core, run_id, target)
                 log.info("get_artifact: run %s, image %s (%d bytes)", run_id, target.name, target.stat().st_size)
                 return Image(path=target)
+            if ocr:
+                log.info("get_artifact: ocr asked for %s, which is not an image", target.name)
+                return failed(f"ocr=true reads the text in an image, and {target.name} is not one (images: "
+                              f"{', '.join(sorted(inspecting.IMAGE_TYPES))}).", "invalid_argument",
+                              f"get_artifact(run_id='{run_id}', name='{target.name}') without ocr reads the file.")
             log.info("get_artifact: run %s, %s, query %r, offset %s", run_id, target.name, query[:40], offset)
             return inspecting.read_text_file(target, run_id, query, offset, limit)
         except NotFound as exc:
@@ -3011,6 +3022,28 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
 
     guide.register(mcp)
     return mcp
+
+
+async def _read_image_text(core: LeanQA, run_id: str, target: Path) -> str:
+    """The text in a run's image, one line per text line: local OCR, then a vision model. Never the agent, which is
+    the caller and can open the image itself."""
+    from ..ai import ocr
+
+    try:
+        project_id = str(core.run(run_id).get("project_id") or "")
+    except Exception:
+        project_id = ""
+    result = await ocr.read_text(target.read_bytes(), core.router(), run_id=run_id, project_id=project_id,
+                                 purpose="get_artifact", agent=False)
+    if not result.read:
+        log.info("get_artifact: ocr of %s not read: %s", target.name, result.note[:160])
+        return (f"The text in {target.name} could not be read: {result.note}.\n"
+                f"NEXT: get_artifact(run_id='{run_id}', name='{target.name}') without ocr returns the image itself, "
+                "for you to look at.")
+    lines = result.text.splitlines()
+    log.info("get_artifact: ocr of %s read by %s: %d line(s)", target.name, result.engine, len(lines))
+    head = f"Text read from {target.name} by {result.engine} ({len(lines)} line{'s' if len(lines) != 1 else ''}):"
+    return "\n".join([head, *lines]) if lines else head + "\n(no text found in the image)"
 
 
 def capabilities_text() -> str:

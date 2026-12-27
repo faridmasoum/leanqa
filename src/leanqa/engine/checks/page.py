@@ -19,6 +19,7 @@ from xml.etree import ElementTree
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 from playwright.async_api import Page
 
+from ...ai import ocr
 from ...ai.router import parse_json
 from .. import hostload, js
 from ..context import RunContext, route_key, url_key
@@ -387,6 +388,7 @@ async def audit_perf(page: Page, ctx: RunContext) -> None:
     entry = ctx.sitemap.get(url_key(page.url))
     if entry is not None:
         entry["perf"] = m
+    ctx.perf_measures[url_key(page.url)] = m  # the image audit names the measured layout shift
     # One load is one sample: a busy machine or a stall shifts a timing that is fine on the next load. A timing that
     # looks bad is measured again, and what is judged is the median (page weight is no timing: one sample is enough).
     suspect = [p[2] for p in _perf_problems(m, limits) if p[2] in REMEASURABLE]
@@ -600,6 +602,262 @@ async def audit_images(page: Page, ctx: RunContext) -> None:
             page=page, highlight=img["selector"], details={**img, "sharpness": round(score, 1), "confirmed_by_ai": bool(verdict)},
             fingerprint=f"image|blurry|{img['src']}",
         )
+    shown = [img for img in images if not img.get("hidden") and img["visible"] and img["complete"] and img["nw"]]
+    await _image_weight(page, ctx, shown)
+    await _image_text(page, ctx)
+
+
+# --- image weight, loading and text inside images ----------------------------------------------------------------
+# Each rule files one issue per page that lists the images (the same file used twice is one entry). The network audit
+# already files a file of IMAGE_LOW_BYTES or more on the wire, whatever it is shown at, so the rule on weight for the
+# shown size leaves those out and only judges the files below that line.
+HEAVY_MIN_BYTES = 50 * 1024  # a smaller file costs little whatever it is shown at
+HEAVY_BYTES_PER_PIXEL = 2.0  # a photo is well under 1 byte per shown pixel; 2 or more is a file made for a larger box
+OLD_FORMAT_MIN_BYTES = 100 * 1024  # WebP/AVIF save a quarter to a half: under this that is a few KB, not worth a note
+GIF_VIDEO_MIN_BYTES = 200 * 1024  # an animated GIF is many times the size of the same clip as MP4 or WebM
+MAX_GIF_PROBES = 4  # GIFs fetched per page to tell a still from an animation
+SHIFT_MIN_PX = 48  # smaller pictures (icons, avatars) move the page too little to matter
+LAZY_MIN_BYTES = 30 * 1024  # a picture lighter than this loads at once without costing the first screen anything
+FAR_BELOW_VIEWPORTS = 2.0  # more than one viewport height under the fold: its top is past two screen heights
+MAX_IMAGES_LISTED = 8
+TEXT_MIN_SIZE = (120, 40)  # a smaller picture is an icon or a logo mark: its text is not a sentence to read
+TEXT_MIN_WORDS = 3  # words of 2 letters or more ...
+TEXT_MIN_LETTERS = 12  # ... or this many letters: below both, the reading is a logo name or noise
+TEXT_MIN_SCORE = 0.8  # mean confidence of the lines read; textures and photos read as letters score lower
+TEXT_PER_PAGE = 6  # pictures read per page and per run: one is about half a second of work on a modest machine
+TEXT_PER_RUN = 40
+TEXT_SHOWN = 80  # characters of what was read that an issue quotes per picture
+RASTER_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/gif": "GIF"}
+RASTER_EXTENSIONS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".gif": "GIF"}
+
+
+def _image_format(src: str, content_type: str) -> str:
+    """PNG, JPEG, GIF for the old raster formats, else the empty string (WebP, AVIF, SVG and unknown are fine)."""
+    kind = RASTER_FORMATS.get((content_type or "").split(";")[0].strip().lower())
+    if kind:
+        return kind
+    path = urlsplit(src).path.lower()
+    return next((name for ext, name in RASTER_EXTENSIONS.items() if path.endswith(ext)), "")
+
+
+def _image_name(src: str) -> str:
+    return src.split("?")[0].rsplit("/", 1)[-1][:60] or "image"
+
+
+def _listing(items: list[dict[str, Any]], render: Callable[[dict[str, Any]], str]) -> str:
+    lines = [f"- {render(item)}" for item in items[:MAX_IMAGES_LISTED]]
+    if len(items) > MAX_IMAGES_LISTED:
+        lines.append(f"- and {len(items) - MAX_IMAGES_LISTED} more")
+    return "\n".join(lines)
+
+
+async def _file_images(page: Page, ctx: RunContext, rule: str, severity: str, title: str, description: str,
+                       items: list[dict[str, Any]], **extra: Any) -> None:
+    await ctx.add_issue(
+        "image", severity, title, description, page=page, highlight=items[0].get("selector") or None,
+        elements=[i["selector"] for i in items[:MAX_IMAGES_LISTED] if i.get("selector")],
+        details={"rule": rule, "total": len(items), "images": items[:MAX_IMAGES_LISTED], **extra},
+        fingerprint=f"image|{rule}|{url_key(page.url)}")
+    ctx.log(f"images: {page.url} {rule}: {len(items)} image(s) filed at {severity}")
+
+
+def _unique(images: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One entry per file: a logo used six times is one finding, not six."""
+    seen: dict[str, dict[str, Any]] = {}
+    for img in images:
+        seen.setdefault(img["src"], img)
+    return list(seen.values())
+
+
+async def _animated(page: Page, ctx: RunContext, img: dict[str, Any]) -> bool | None:
+    """Is this GIF an animation? One GET of the file on the project's own hosts; None when it cannot be told."""
+    key = f"gif|{img['src']}"
+    if key not in ctx.checked_links:
+        ctx.checked_links[key] = 0
+        if not (img["src"].startswith("http") and ctx.allowed(img["src"])):
+            return None
+        try:
+            response = await page.context.request.get(img["src"], timeout=8000)
+            body = await response.body() if response.ok else b""
+            frames = getattr(Image.open(io.BytesIO(body)), "n_frames", 1) if body else 0
+        except Exception:
+            return None
+        ctx.checked_links[key] = 2 if frames > 1 else 1
+    return {0: None, 1: False, 2: True}[ctx.checked_links[key]]
+
+
+async def _image_weight(page: Page, ctx: RunContext, images: list[dict[str, Any]]) -> None:
+    """Weight, format, reserved space and loading of the pictures the page shows."""
+    log = getattr(ctx, "netlog", None)
+    kinds = {e["url"]: e.get("content_type") or "" for e in (log.entries if log is not None else [])}
+    files = _unique([i for i in images if not i["svg"] and not i["src"].startswith("data:")])
+    for img in files:
+        img["format"] = _image_format(img["src"], kinds.get(img["src"], ""))
+    old = [i for i in files if i["format"] in ("PNG", "JPEG", "GIF") and (i.get("bytes") or 0) >= OLD_FORMAT_MIN_BYTES
+           and not i["in_picture"]]
+    animated: list[dict[str, Any]] = []
+    for img in [i for i in old if i["format"] == "GIF"][:MAX_GIF_PROBES]:
+        if img["bytes"] >= GIF_VIDEO_MIN_BYTES and await _animated(page, ctx, img):
+            animated.append(img)
+    heavy = []
+    for img in files:
+        size, area = img.get("bytes"), img["w"] * img["h"] * img["dpr"] ** 2
+        if img in animated:
+            ctx.log(f"images: {_image_name(img['src'])} is an animation: its weight is its frames, left to the "
+                    "animated-gif rule")
+            continue
+        if not size or area <= 0 or not HEAVY_MIN_BYTES <= size < net.IMAGE_LOW_BYTES:
+            continue  # unknown is never judged; a file from IMAGE_LOW_BYTES up is the network audit's finding
+        if img["nw"] > 1600 and img["nw"] * img["nh"] > 6 * img["w"] * img["h"]:
+            continue  # "Oversized image" already says this file is far larger than its box
+        density = size / area
+        if density > HEAVY_BYTES_PER_PIXEL:
+            heavy.append({**img, "bytes_per_pixel": round(density, 1)})
+    if heavy:
+        heavy.sort(key=lambda i: -i["bytes_per_pixel"])
+        await _file_images(
+            page, ctx, "heavy-for-size", "low", "Images weigh more than their size on the page needs",
+            f"{len(heavy)} image(s) cost more than {HEAVY_BYTES_PER_PIXEL:g} bytes for every pixel they are shown "
+            "at (a photo is usually well under 1), so the file holds detail the page never shows. Serve a file made "
+            "for the displayed size (and a larger one for high-density screens through srcset).\n\n"
+            + _listing(heavy, lambda i: f"{net.kb(i['bytes'])} shown at {i['w']}x{i['h']}px "
+                       f"({i['bytes_per_pixel']:g} bytes per pixel): {_image_name(i['src'])}"), heavy)
+    else:
+        ctx.log(f"images: {page.url} weight for the shown size: nothing over {HEAVY_BYTES_PER_PIXEL:g} bytes per "
+                f"pixel ({len([i for i in files if i.get('bytes')])} file(s) of known weight)")
+
+    if animated:
+        old = [i for i in old if i not in animated]
+        await _file_images(
+            page, ctx, "animated-gif", "low", "Animated GIFs where a video would be far smaller",
+            f"{len(animated)} animated GIF(s) of {net.kb(GIF_VIDEO_MIN_BYTES)} or more. The same clip as an MP4 or WebM "
+            "video is a fraction of the size and can be paused by the visitor.\n\n"
+            + _listing(animated, lambda i: f"{net.kb(i['bytes'])}: {_image_name(i['src'])}"), animated)
+    if old:
+        old.sort(key=lambda i: -i["bytes"])
+        total = sum(i["bytes"] for i in old)
+        await _file_images(
+            page, ctx, "old-format", "info", "Images in an old format where WebP or AVIF would be smaller",
+            f"{len(old)} PNG, JPEG or GIF file(s) of {net.kb(OLD_FORMAT_MIN_BYTES)} or more ({net.kb(total)} in all). "
+            "Every current browser reads WebP and AVIF, which are typically a quarter to a half smaller for the same "
+            "picture.\n\n" + _listing(old, lambda i: f"{net.kb(i['bytes'])} {i['format']}: {_image_name(i['src'])}"),
+            old, total_bytes=total)
+
+    unreserved = [i for i in files if not i["reserved"] and i["w"] >= SHIFT_MIN_PX and i["h"] >= SHIFT_MIN_PX]
+    if unreserved:
+        perf = ctx.perf_measures.get(url_key(page.url)) or (ctx.sitemap.get(url_key(page.url)) or {}).get("perf") or {}
+        cls = perf.get("cls")
+        ctx.log(f"images: {page.url} no-dimensions: " + (f"the speed audit measured a layout shift of {cls:g}"
+                if cls is not None else "no layout shift measured (the speed audit did not run on this page)"))
+        measured = f" The speed audit measured a layout shift of {cls:g} on this page." if cls is not None else ""
+        await _file_images(
+            page, ctx, "no-dimensions", "low", "Images without a width and height shift the page as they load",
+            f"{len(unreserved)} image(s) have no width and height attributes, no aspect-ratio and no box of a fixed "
+            "size, so the page does not know how much room to keep until each file arrives and the text below jumps."
+            f"{measured}\n\n" + _listing(unreserved, lambda i: f"{_image_name(i['src'])} ({i['w']}x{i['h']}px)"),
+            unreserved, cls=cls)
+
+    first_lazy = await _first_screen_lazy(page, files)
+    if first_lazy:
+        await _file_images(
+            page, ctx, "lazy-first-screen", "low", "Images in the first screen are loaded lazily",
+            f"{len(first_lazy)} image(s) in the first screen carry loading=\"lazy\". The browser then waits to "
+            "start them, which delays the largest paint; leave the first screen's pictures eager (the largest one "
+            "can also use fetchpriority=\"high\").\n\n"
+            + _listing(first_lazy, lambda i: f"{_image_name(i['src'])}" + (" (the largest paint)" if i["lcp"] else "")),
+            first_lazy)
+    far = [i for i in files if i["loading"] != "lazy" and (i.get("bytes") or 0) >= LAZY_MIN_BYTES
+           and i["top"] > i["vh"] * FAR_BELOW_VIEWPORTS]
+    if far:
+        total = sum(i["bytes"] for i in far)
+        await _file_images(
+            page, ctx, "eager-below-fold", "info", "Images far below the first screen load at once",
+            f"{len(far)} image(s) start more than one screen height below the fold without loading=\"lazy\" "
+            f"({net.kb(total)} in all), so they compete with what the visitor sees first.\n\n"
+            + _listing(far, lambda i: f"{net.kb(i['bytes'])} at {i['top']}px from the top: {_image_name(i['src'])}"),
+            far, total_bytes=total)
+
+
+async def _first_screen_lazy(page: Page, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Lazy pictures that start in the first screen, or that the browser chose as the largest paint."""
+    try:
+        lcp = await page.evaluate(js.IMAGE_LCP)
+    except Exception:
+        lcp = ""
+    return [{**i, "lcp": bool(lcp) and i["selector"] == lcp} for i in files
+            if i["loading"] == "lazy" and (i["top"] < i["vh"] or (lcp and i["selector"] == lcp))]
+
+
+def text_in_image(lines: list[dict[str, Any]]) -> tuple[str, int, int, float] | None:
+    """(text, words, letters, mean score) when the lines read are real text, else None. Words are runs of two or
+    more letters, so a lone letter or digit read out of a texture is not one."""
+    text = " ".join(str(line["text"]).strip() for line in lines if str(line.get("text", "")).strip())
+    words = len(re.findall(r"[^\W\d_]{2,}", text))
+    letters = sum(char.isalpha() for char in text)
+    scores = [float(line.get("score") or 0) for line in lines]
+    mean = sum(scores) / len(scores) if scores else 0.0
+    if (words >= TEXT_MIN_WORDS or letters >= TEXT_MIN_LETTERS) and mean >= TEXT_MIN_SCORE:
+        return text, words, letters, mean
+    return None
+
+
+async def _image_text(page: Page, ctx: RunContext) -> None:
+    """Pictures that hold text and give a screen reader nothing: read with the local OCR (free, no model asked)."""
+    candidates = _unique(await page.evaluate(js.IMAGE_TEXT))
+    if not candidates:
+        ctx.cover(page.url, "image-text", "done", "no picture with text and no alternative to read")
+        return
+    if not ocr.local_available():
+        why = "the local OCR is not installed (pip install 'leanqa[ocr]')"
+        ctx.cover(page.url, "image-text", "skipped", why)
+        if not getattr(ctx, "image_text_noted", False):
+            ctx.image_text_noted = True  # type: ignore[attr-defined]
+            ctx.log(f"images: text inside {len(candidates)} picture(s) without a text alternative was not read: "
+                    f"{why}; a model is never asked for this check")
+        return
+    seen: dict[str, Any] = getattr(ctx, "image_text_seen", None) or {}
+    ctx.image_text_seen = seen  # type: ignore[attr-defined]
+    candidates.sort(key=lambda c: (not c["control"], -(c["w"] * c["h"])))
+    scroll = await page.evaluate("() => [window.scrollX, window.scrollY]")
+    read, found, skipped = 0, [], 0
+    for item in candidates:
+        key = f"{item['kind']}|{item['src']}"
+        if key not in seen:
+            used = getattr(ctx, "image_text_used", 0)
+            if read >= TEXT_PER_PAGE or used >= TEXT_PER_RUN:
+                skipped += 1
+                continue
+            read += 1
+            ctx.image_text_used = used + 1  # type: ignore[attr-defined]
+            try:
+                shot = await page.locator(item["selector"]).first.screenshot(timeout=3000)
+            except Exception as exc:
+                seen[key] = None
+                ctx.log(f"images: {item['selector']} could not be captured for reading ({type(exc).__name__})")
+                continue
+            result = await ocr.read_text(shot, ctx.ai, run_id=ctx.run_id, project_id=ctx.project["id"],
+                                         purpose="image_text", models=False)
+            seen[key] = text_in_image(result.lines) if result.read else None
+            ctx.log(f"images: {item['selector']} read: "
+                    + (f"{len(result.lines)} line(s)" if result.read else result.note or "not read"))
+        if seen[key] is not None:
+            found.append({**item, "text": seen[key][0][:TEXT_SHOWN], "score": round(seen[key][3], 2)})
+    await page.evaluate("([x, y]) => window.scrollTo(x, y)", scroll)
+    ctx.cover(page.url, "image-text", "done")
+    if skipped:
+        ctx.log(f"images: {page.url} {skipped} picture(s) not read: the limit is {TEXT_PER_PAGE} a page and "
+                f"{TEXT_PER_RUN} a run")
+    if not found:
+        return
+    severity = "medium" if any(i["control"] for i in found) else "low"
+    await _file_images(
+        page, ctx, "text-in-image", severity, "Text inside an image has no text alternative",
+        f"{len(found)} image(s) hold text that a screen reader cannot read: they have no alt text, aria-label or "
+        "caption. The accessibility audit says an alternative is missing; this says what the image reads, so it "
+        "can be written. Images that are the only content of a link or button leave that control without a name."
+        "\n\n" + _listing(found, lambda i: f"{_image_name(i['src'])}"
+                          + (f" (inside a {i['control']})" if i["control"] else "") + f": \"{i['text']}\""),
+        found)
 
 
 async def _vision_image_verdict(ctx: RunContext, body: bytes, img: dict[str, Any]) -> bool | None:
@@ -1699,6 +1957,61 @@ def accept_looks(folder: Path, files: list[Path] | None = None) -> int:
     return count
 
 
+VISUAL_TEXT_SAID = 6  # changed lines a description names per side; details keep more
+VISUAL_TEXT_KEPT = 20
+# Both pictures are read for free and unasked, so a line counts only when the reader is sure of it: a line that
+# flips between 0.5 and 0.7 from one reading to the next would be reported as a text change that never happened.
+VISUAL_TEXT_MIN_SCORE = 0.7
+VISUAL_TEXT_MIN_CHARS = 3
+
+
+async def _text_changes(ctx: RunContext, before: bytes, after: bytes) -> dict[str, list[str]] | None:
+    """The lines of text that left or came into a page between two screenshots, read with local OCR only (free; a
+    run without the extra, or a picture it cannot read, explains nothing and files the issue as before)."""
+    from ...ai import ocr
+
+    if not ocr.local_available():
+        ctx.log("visual: what text changed is not read (no local OCR; pip install 'leanqa[ocr]')")
+        return None
+    try:
+        read = [await ocr.read_text(png, ctx.ai, run_id=ctx.run_id, project_id=ctx.project["id"],
+                                    purpose="visual_text", min_score=VISUAL_TEXT_MIN_SCORE, models=False,
+                                    agent=False) for png in (before, after)]
+    except Exception as exc:  # explaining a difference must never change whether it is filed
+        ctx.log(f"visual: the text of the two pictures was not read ({type(exc).__name__})", "warning")
+        return None
+    if not all(result.read for result in read):
+        ctx.log("visual: the text of the two pictures was not read: " + "; ".join(r.note[:80] for r in read if r.note))
+        return None
+
+    def lines(result: Any) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for line in result.lines:
+            key = " ".join(str(line["text"]).lower().split())
+            if sum(ch.isalnum() for ch in key) >= VISUAL_TEXT_MIN_CHARS:
+                found.setdefault(key, str(line["text"]).strip())
+        return found
+
+    old, new = lines(read[0]), lines(read[1])
+    removed = [text for key, text in old.items() if key not in new][:VISUAL_TEXT_KEPT]
+    added = [text for key, text in new.items() if key not in old][:VISUAL_TEXT_KEPT]
+    ctx.log(f"visual: text read from both pictures ({len(old)} and {len(new)} lines): {len(removed)} removed, "
+            f"{len(added)} added")
+    return {"removed": removed, "added": added} if removed or added else None
+
+
+def _text_changed_sentence(changes: dict[str, list[str]]) -> str:
+    """"Text that changed: removed “a”, “b”; added “c”." (each side cut after a few lines)."""
+    parts = []
+    for side in ("removed", "added"):
+        lines = changes[side]
+        if lines:
+            shown = ", ".join(f"“{line[:100]}”" for line in lines[:VISUAL_TEXT_SAID])
+            more = f" and {len(lines) - VISUAL_TEXT_SAID} more" if len(lines) > VISUAL_TEXT_SAID else ""
+            parts.append(f"{side} {shown}{more}")
+    return "\n\nText that changed: " + "; ".join(parts) + "."
+
+
 async def audit_visual(page: Page, ctx: RunContext) -> None:
     threshold = float(ctx.project_settings.get("visual_threshold", 0.03))
     from .. import overlays
@@ -1737,26 +2050,30 @@ async def audit_visual(page: Page, ctx: RunContext) -> None:
         else:
             source.save(target)
         names[label] = f"{ctx.run_id}/{target.name}"
+    # What the words did, read from the copies in the run's folder (the baseline file is replaced just below).
+    changes = await _text_changes(ctx, (ctx.run_dir / Path(names["baseline"]).name).read_bytes(), current)
+    said = _text_changed_sentence(changes) if changes else ""
+    found = {"text_changed": changes} if changes else {}
     if not accepted:
         baseline.write_bytes(current)  # the next run compares with this one
         await ctx.add_issue(
             "visual", "info", f"Page differs from the previous run ({ratio:.0%} changed)",
             "No look of this page has been accepted yet, so its screenshot is compared with the previous run's. "
             "Accept this run (accept_baseline, or “Accept new look” in the panel) to make it the reference; later "
-            "changes are then reported as regressions.",
+            "changes are then reported as regressions." + said,
             page=page, screenshot=names["diff"],
             details={"ratio": round(ratio, 4), "baseline": names["baseline"], "current": names["current"],
-                     "diff": names["diff"], "baseline_file": str(baseline)},
+                     "diff": names["diff"], "baseline_file": str(baseline), **found},
             fingerprint=f"visual|{digest}",
         )
         return
     await ctx.add_issue(
         "visual", "medium" if ratio > 0.25 else "low", f"Page looks different from the last accepted version ({ratio:.0%} changed)",
         "The screenshot differs from the accepted reference. If the change is intended, accept the new look "
-        "in the panel to make it the reference.",
+        "in the panel to make it the reference." + said,
         page=page, screenshot=names["diff"],
         details={"ratio": round(ratio, 4), "baseline": names["baseline"], "current": names["current"],
-                 "diff": names["diff"], "baseline_file": str(baseline)},
+                 "diff": names["diff"], "baseline_file": str(baseline), **found},
         fingerprint=f"visual|{digest}",
     )
 

@@ -13,7 +13,7 @@ help:  ## List the available targets
 
 install:  ## Create the virtualenv, install LeanQA in editable mode with dev tools, download Chromium
 	@test -x $(BIN)/python || uv venv --python $(PYTHON) $(VENV)
-	VIRTUAL_ENV=$(VENV) uv pip install -e ".[dev]"
+	VIRTUAL_ENV=$(VENV) uv pip install -e ".[dev,ocr]"
 	$(BIN)/leanqa install-browser
 
 TEST_WORKERS ?= auto

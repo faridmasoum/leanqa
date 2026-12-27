@@ -108,6 +108,8 @@ class RunContext:
     issues: dict[str, dict[str, Any]] = field(default_factory=dict)
     audited: set[tuple[str, str, str]] = field(default_factory=set)
     checked_links: dict[str, int] = field(default_factory=dict)
+    # What the speed audit measured per page, also for a page a scenario opened itself (not in the sitemap).
+    perf_measures: dict[str, dict[str, Any]] = field(default_factory=dict)
     sitemap: dict[str, dict[str, Any]] = field(default_factory=dict)
     main_headers: dict[str, dict[str, str]] = field(default_factory=dict)
     vision_calls: int = 0

@@ -67,6 +67,13 @@ catch only part of accessibility problems).
 | Distorted image (`object-fit: fill` and the shown aspect ratio differs from the file's by more than 12%) | medium | Rare. |
 | Oversized image (file wider than 1600 px and more than 6× the shown area) | low | No, but it may be deliberate. |
 | Blurry image: measured locally from edge sharpness (variance of an edge filter below 14) for up to 8 large images (at least 200×120 px shown) per page | low | **Yes.** Photos with soft backgrounds, gradients and illustrations can score low. |
+| Heavy for its size: a file of 50 KB to 500 KB that costs more than 2 bytes per shown pixel (one issue per page listing the files; an animated GIF is left to its own rule) | low | Rare: a picture shown small that opens larger on a click. |
+| Old format: a PNG, JPEG or GIF of 100 KB or more outside a `<picture>` | info | No; it is a note, not a defect. |
+| Animated GIF of 200 KB or more (the file is fetched once to count its frames) | low | No. |
+| No reserved space: no `width` and `height`, no `aspect-ratio`, no box of a fixed size, shown at 48 px or more; names the layout shift when the `perf` audit ran on the page | low | Possible when the layout reserves the room another way. |
+| Lazy picture in the first screen, or chosen by the browser as the largest paint | low | No. |
+| Eager picture of 30 KB or more that starts more than two screen heights down (a file the first screen also shows is not counted) | info | No; it is a note. |
+| Text inside a picture with no text alternative (`alt`, `aria-label`, caption, a named link); needs the `leanqa[ocr]` extra, never asks a model; at most 6 pictures a page and 40 a run | low; medium when the picture is a link or button | Possible on photos of signs or products. |
 
 If a vision model is configured (and the per-run limit of vision questions is not used up: 3 in
 `minimal` mode, 15 in `full`), a locally suspected blurry image is shown to it: if the model says it

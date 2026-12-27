@@ -662,6 +662,13 @@ def doctor(
                   f"Vision model: {vision[0]['model'] if vision else 'none (set LEANQA_VISION_API_KEY)'}. "
                   "AI is optional; every check works without it.[/]")
     _check_text_model(settings, line)
+    from .ai import ocr
+
+    if ocr.local_available():
+        line(True, "Text in images: local OCR (leanqa[ocr]), free and on this machine")
+    else:
+        line(None, "Text in images: no local OCR; " + ("the vision model reads them (costs tokens)" if vision else
+                   "only an agent that views images can read them"), "pip install 'leanqa[ocr]'")
     for tool in ("node", "docker", "git"):
         line(bool(shutil.which(tool)) or None, f"{tool} {'found' if shutil.which(tool) else 'not found (only needed for projects that use it)'}")
     from .doctor import agent_checks

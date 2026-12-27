@@ -68,6 +68,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "expect_no_console_errors": (False, True),  # no console error or uncaught exception since the page opened
     "expect_download": (False, True),  # click something, the browser downloads a file: name, size, type
     "mailbox": (False, True),  # read a code or link from a local test mailbox into a ${variable}
+    "expect_image_text": (False, True),  # text drawn in pixels (a banner, a canvas, a chart) is read and compared
     # HTTP and payments
     "request": (False, True),
     "stripe_test_pay": (False, True),
@@ -537,6 +538,7 @@ STORAGE_KINDS = ("local", "session")
 DOWNLOAD_KEYS = ("click", "name", "min_bytes", "max_bytes", "type")
 MAILBOX_KEYS = ("url", "to", "subject", "pick", "pattern", "save_as", "timeout_ms")
 MAILBOX_PICKS = ("code", "link")
+IMAGE_TEXT_KEYS = ("text", "target", "contains", "absent", "min_score")
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -687,7 +689,36 @@ def _mailbox_value(value: Any) -> dict[str, Any]:
     return out
 
 
+def _image_text_value(value: Any) -> dict[str, Any]:
+    """expect_image_text: "words", or {text, target?, contains?, absent?, min_score?}."""
+    if isinstance(value, str | int | float) and not isinstance(value, bool):
+        value = {"text": value}
+    if not isinstance(value, dict) or value.get("text") in (None, ""):
+        raise ValueError("expect_image_text needs the words that are drawn in the picture: expect_image_text: "
+                         "\"Sale 40%\" (or {text: \"Sale 40%\", target: {css: .banner}, absent: true}); LeanQA "
+                         "takes a screenshot of the target (default: the visible page) and reads its text")
+    _only_keys("expect_image_text", value, IMAGE_TEXT_KEYS)
+    out: dict[str, Any] = {"text": _text_param("expect_image_text", "text", value["text"])}
+    if value.get("target") not in (None, "", {}):
+        out["target"] = Target.parse(value["target"]).model_dump(exclude_none=True, exclude_defaults=True)
+    for key in ("contains", "absent"):
+        if value.get(key) is not None:
+            out[key] = _flag_param("expect_image_text", key, value[key])
+    if out.get("absent") and out.get("contains") is False:
+        raise ValueError("expect_image_text: absent: true says the words are not read, so it cannot also say "
+                         "contains: false")
+    if value.get("min_score") is not None:
+        score = _number("expect_image_text", "min_score", value["min_score"], minimum=0)
+        if score > 1:
+            raise ValueError(f"expect_image_text min_score is how sure the reader must be, 0 to 1 (default 0.5), "
+                             f"got {score:g}")
+        out["min_score"] = score
+    return out
+
+
 def _check_value(action: str, value: Any) -> Any:
+    if action == "expect_image_text":
+        return _image_text_value(value)
     if action == "expect_cookie":
         return _cookie_value(value)
     if action == "expect_storage":

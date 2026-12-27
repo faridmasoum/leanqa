@@ -102,6 +102,14 @@ Assertions   Each waits up to the step timeout for the page to match, then fails
                                         text/csv or image/*); the file is kept in the run's folder. It is a click:
                                         a model-written scenario does not press a control whose label says it
                                         changes data unless side effects are approved
+             - expect_image_text: "Sale 40%"   (or {text, target?: TARGET, contains?: true, absent?: true,
+                                        min_score?: 0.5}) text that is only drawn in pixels (a banner image, a
+                                        canvas, a chart): LeanQA takes a picture of the target (default: the
+                                        visible page) and reads it, local OCR first (pip install 'leanqa[ocr]'),
+                                        then a vision model, then the agent that views images. Compared ignoring
+                                        case and extra spaces; contains: false needs the whole text to equal it;
+                                        absent: true needs it not read. A failure quotes what was read; when
+                                        nobody can read it fails as an environment problem, not an app defect
              There is no assert_* step: the checks are the expect_* steps and wait_for.
 HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: {title: "QA"}, as: session,
                          expect_status: 201, expect_json: {status: open}, save: {item_id: "$.id"}}

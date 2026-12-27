@@ -206,6 +206,29 @@ in the project setting `mailbox_url`: a public mail service is never contacted. 
 report. A failure says which messages were there (subject and recipient of the newest few). With no mailbox
 answering, the step fails as an environment problem.
 
+### Text that is only drawn in pixels
+
+A banner image, a chart or a canvas has words that are not in the page's markup, so `expect_text` cannot see them.
+`expect_image_text` takes a picture of a target (or of the visible page) and reads it:
+
+```yaml
+- expect_image_text: "Summer sale 40%"
+- expect_image_text: {text: "Order failed", target: {css: "#status-canvas"}}
+- expect_image_text: {text: "Sold out", target: {css: .banner}, absent: true}
+```
+
+The comparison ignores case and extra spaces. `contains` is true by default; `contains: false` needs everything read
+to equal `text`; `absent: true` needs the words not to be read. `min_score` (0 to 1, default 0.5) is how sure the
+reader must be of a line. The picture is read by local OCR first (`pip install 'leanqa[ocr]'`: free, on this
+machine), then by a vision model, then by the connected agent if it can view images; the scenario asked for the
+reading, so a model may be used when there is no local OCR. A failure quotes the first 300 characters that were read
+and says which reader read them. When nobody can read the picture (no extra, no model, no agent) the step fails as
+an environment problem with the reason, not as an app defect.
+
+A failed step also reads its own failure screenshot with local OCR only (never a model, so it stays free) and lists
+the lines that are on the screen but not in the page's markup as `screen_text` in the step's record, and in the
+failure message ("Text on screen that is not in the page's markup: ..."). Without the extra nothing is added.
+
 ### Shell commands
 
 A `command` step runs a shell command on this machine, in the project folder, to change what the app serves
@@ -487,7 +510,7 @@ and limits: [`src/leanqa/extension/README.md`](../src/leanqa/extension/README.md
 No lock-in: `GET /api/projects/{id}/export.py` returns every scenario of a project as a pytest file
 that uses only Playwright. Smart steps have no Playwright equivalent and become comments.
 `expect_cookie`, `expect_storage` and `expect_download` are exported as Playwright code; `expect_no_console_errors`,
-`expect_request`, `expect_response` and `mailbox` have none and become comments.
+`expect_request`, `expect_response`, `expect_image_text` and `mailbox` have none and become comments.
 
 ```python
 """Exported from LeanQA. Run with: pip install pytest-playwright && pytest"""

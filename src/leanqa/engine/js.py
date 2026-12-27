@@ -418,6 +418,49 @@ IMAGES = r"""
 () => {
   const q = window.__leanqa;
   const out = [];
+  // What each file weighed on the wire, by address (the browser's own resource timing: no request of ours). An
+  // answer from another site without Timing-Allow-Origin reports 0, which means "not known", never "empty".
+  const weight = new Map();
+  for (const e of performance.getEntriesByType('resource')) {
+    const size = e.encodedBodySize || e.transferSize || 0;
+    if (size > 0) weight.set(e.name, Math.max(size, weight.get(e.name) || 0));
+  }
+  // Authored (not computed) sizes: a box that is fixed in the stylesheet or inline holds its place before the
+  // picture arrives; computed styles cannot tell that from a box the picture itself made.
+  const SIZED = /^[\d.]+(px|rem|em|vh|vw|vmin|vmax|ch|pt)$/;
+  const rules = [];
+  const collect = (list, depth) => {
+    for (const rule of list) {
+      if (rule.cssRules && depth < 3) collect(rule.cssRules, depth + 1);
+      if (!rule.style || !rule.selectorText) continue;
+      const s = rule.style;
+      const h = s.getPropertyValue('height') || s.getPropertyValue('min-height');
+      const ratio = s.getPropertyValue('aspect-ratio');
+      const pad = s.getPropertyValue('padding-bottom') || s.getPropertyValue('padding-top');
+      if (SIZED.test(h) || (ratio && ratio !== 'auto') || /%$/.test(pad)) rules.push(rule.selectorText);
+      if (rules.length > 2000) return;
+    }
+  };
+  for (const sheet of document.styleSheets) {
+    try { collect(sheet.cssRules, 0); } catch (e) { /* a sheet from another site cannot be read */ }
+  }
+  const fixed = (el) => {
+    const s = el.style;
+    if (!s) return false;
+    const h = s.getPropertyValue('height') || s.getPropertyValue('min-height');
+    const ratio = s.getPropertyValue('aspect-ratio');
+    const pad = s.getPropertyValue('padding-bottom') || s.getPropertyValue('padding-top');
+    if (SIZED.test(h) || (ratio && ratio !== 'auto') || /%$/.test(pad)) return true;
+    return rules.some((sel) => { try { return el.matches(sel); } catch (e) { return false; } });
+  };
+  const reserved = (img) => {
+    if (img.getAttribute('width') && img.getAttribute('height')) return true;
+    let node = img;
+    for (let up = 0; node && node.nodeType === 1 && up < 4; up++, node = node.parentElement) {
+      if (fixed(node)) return true;
+    }
+    return false;
+  };
   for (const img of document.images) {
     // An empty src attribute resolves to the page's own address: nothing was asked for, so nothing is broken.
     const attr = (img.getAttribute('src') || '').trim();
@@ -430,9 +473,84 @@ IMAGES = r"""
     const item = { src, selector: q.path(img), alt: img.getAttribute('alt'), w: Math.round(r.width), h: Math.round(r.height),
       nw: img.naturalWidth, nh: img.naturalHeight, complete: img.complete, visible: shown,
       hidden: q.hiddenTree(img) || (getComputedStyle(img).display === 'none') || q.clipped(img),
-      fit: getComputedStyle(img).objectFit, svg: /\.svg(\?|$)/i.test(src) || src.startsWith('data:image/svg') };
+      fit: getComputedStyle(img).objectFit, svg: /\.svg(\?|$)/i.test(src) || src.startsWith('data:image/svg'),
+      bytes: weight.get(src) || null, dpr: window.devicePixelRatio || 1,
+      top: Math.round(r.top + window.scrollY), vh: window.innerHeight,
+      loading: (img.getAttribute('loading') || '').toLowerCase(), reserved: reserved(img),
+      in_picture: !!img.closest('picture') };
     out.push(item);
     if (out.length >= 150) break;
+  }
+  return out;
+}
+"""
+
+IMAGE_LCP = r"""
+() => new Promise((resolve) => {
+  // The element the browser chose as the largest paint, when it is a picture: the buffered entry arrives at once.
+  let last = null;
+  const done = () => {
+    const el = last && last.element;
+    resolve(el && el.tagName === 'IMG' ? (window.__leanqa ? window.__leanqa.path(el) : '') : '');
+  };
+  try {
+    const watch = new PerformanceObserver((list) => { for (const e of list.getEntries()) last = e; });
+    watch.observe({ type: 'largest-contentful-paint', buffered: true });
+    setTimeout(() => { watch.disconnect(); done(); }, 120);
+  } catch (e) { resolve(''); }
+})
+"""
+
+IMAGE_TEXT = r"""
+() => {
+  const q = window.__leanqa;
+  const out = [];
+  const MIN_W = 120, MIN_H = 40;
+  const quiet = (el) => {
+    // Hidden from a screen reader on purpose: not this check's business.
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      if (node.getAttribute('aria-hidden') === 'true') return true;
+    }
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    return role === 'presentation' || role === 'none';
+  };
+  const named = (el) => ['aria-label', 'aria-labelledby', 'title'].some((a) => (el.getAttribute(a) || '').trim());
+  const control = (el) => el.closest('a[href],button,[role=button],[role=link],[onclick]');
+  const check = (el, src, kind) => {
+    if (quiet(el) || named(el) || !q.visible(el) || q.hiddenTree(el) || q.clipped(el)) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < MIN_W || r.height < MIN_H) return;
+    if (kind === 'img') {
+      if ((el.getAttribute('alt') || '').trim()) return;
+      const fig = el.closest('figure');
+      if (fig && fig.querySelector('figcaption') && (fig.querySelector('figcaption').textContent || '').trim()) return;
+    }
+    const link = control(el);
+    if (link && (named(link) || (link.innerText || '').trim() || (link !== el && link.querySelector('[aria-label]')))) {
+      return;  // the control has a name of its own: what the picture says is not what a screen reader needs
+    }
+    out.push({ kind, src, selector: q.path(el), w: Math.round(r.width), h: Math.round(r.height),
+      control: link ? (link.tagName === 'A' ? 'link' : 'button') : '', alt: el.getAttribute('alt') });
+  };
+  for (const img of document.images) {
+    const src = img.currentSrc || img.src || '';
+    if (src && !/^data:image\/svg/.test(src)) check(img, src, 'img');
+    if (out.length >= 60) return out;
+  }
+  let seen = 0;
+  for (const el of document.body.querySelectorAll('*')) {
+    if (++seen > 4000 || out.length >= 60) break;
+    if (/^(IMG|SCRIPT|STYLE|SVG|VIDEO|CANVAS|IFRAME|PICTURE|SOURCE)$/i.test(el.tagName)) continue;
+    const bg = getComputedStyle(el).backgroundImage;
+    const m = bg && bg.match(/url\(["']?([^"')]+)["']?\)/);
+    if (!m) continue;
+    if ((el.innerText || el.textContent || '').trim() || el.querySelector('img,svg,canvas,video')) continue;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'img' && named(el)) continue;
+    let src = m[1];
+    try { src = new URL(src, location.href).href; } catch (e) { continue; }
+    if (/^data:image\/svg/.test(src)) continue;
+    check(el, src, 'background');
   }
   return out;
 }

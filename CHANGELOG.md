@@ -132,6 +132,18 @@ change below only adds to it.
 - WebSocket checks on the app's own host: a connection that fails, an abnormal close code and an error frame.
 - Scenario steps `expect_cookie`, `expect_storage`, `expect_no_console_errors`, `expect_download` and `mailbox`
   (a local Mailpit or MailHog, set with the new project setting `mailbox_url`).
+- Text in images is read on this machine with the optional extra `leanqa[ocr]` (RapidOCR on ONNX Runtime, models in
+  the wheel, no download and no model service). Without it a vision model reads the image, then an agent that views
+  images, else the result says nobody could. `leanqa doctor` and `get_ai_status` say who reads images.
+- The scenario step `expect_image_text` checks words that are only drawn in pixels (a banner, a canvas, a chart).
+- A failed step lists the text on its failure screenshot that the page's markup does not hold (`screen_text`), and a
+  visual difference names the words that changed; both use local OCR only, never a model.
+- `get_artifact(run_id, name, ocr=true)` (MCP) returns the text read in a saved image instead of the image.
+- The `images` audit also files, one issue per page and rule: a file that weighs more than 2 bytes per shown pixel,
+  a PNG, JPEG or GIF of 100 KB or more where WebP or AVIF would be smaller (info), an animated GIF of 200 KB or
+  more, pictures with no reserved space (naming the layout shift the speed audit measured), lazy pictures in the
+  first screen, heavy eager pictures far below it (info), and, with local OCR, text inside a picture that has no
+  text alternative.
 
 ### Changed
 - Deployment-only findings (robots.txt, sitemap, canonical, Open Graph, recommended headers) are not filed on a local
