@@ -557,6 +557,13 @@ def _writes_summary(ctx: RunContext) -> dict[str, Any]:
 INTERACTIONS = {"click", "dblclick", "hover", "fill", "select", "check", "uncheck", "upload", "press"}
 
 
+def _request_checks(step: Step) -> bool:
+    """A request that states what its answer must be (expect_status / expect_json) fails the step when it is not;
+    one with neither only sends something, so it confirms nothing."""
+    return step.action == "request" and isinstance(step.value, dict) \
+        and ("expect_status" in step.value or "expect_json" in step.value)
+
+
 def _checks_of(sequence: list[Step], steps: list[dict[str, Any]]) -> tuple[list[str], dict[str, Any] | None]:
     """The checks that ran and passed (their labels), and the last interaction no check followed (None when every
     interaction was followed by a check, or the scenario had none)."""
@@ -568,8 +575,9 @@ def _checks_of(sequence: list[Step], steps: list[dict[str, Any]]) -> tuple[list[
         number = record.get("index") or 0
         if not 0 < number <= len(sequence) or record.get("status") not in ("passed", "healed"):
             continue
-        action = sequence[number - 1].action
-        if action in checking:
+        step = sequence[number - 1]
+        action = step.action
+        if action in checking or _request_checks(step):
             checks.append(record["label"])
             unchecked = None
         elif action in INTERACTIONS:
@@ -1607,6 +1615,10 @@ async def _run_scenario(ctx: RunContext, session: BrowserSession, scenario_id: s
         if check and number > stopped_at:
             ctx.not_reached_checks.setdefault(check, f"“{scenario.name}” stopped at step {stopped_at}")
     checks, unchecked = _checks_of(sequence, steps)
+    counted = [c for c in checks if c.startswith("request")]
+    if counted and status == "passed":
+        ctx.log(f"“{scenario.name}”: {len(counted)} passed request step(s) with expect_status / expect_json counted "
+                f"as checks: {', '.join(counted)[:200]}")
     if status == "passed" and unchecked:
         # It did what it said, but nothing confirmed the result of its last action: not a pass.
         status = "incomplete"
@@ -2548,7 +2560,14 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                 raise StepFailed(f"expected the field to contain “{value}” but it contains “{actual}”")
         case "expect_count":
             from .locator import build_locators, testid_attribute
-            wanted = int(value)
+            try:
+                wanted = int(value)
+                if wanted < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                ctx.log(f"expect_count: the value {value!r} is not a count (a whole number of 0 or more); step failed")
+                raise StepFailed(f"expect_count needs a value: the number of matching elements, a whole number of "
+                                 f"0 or more (got {value!r}). Write expect_count: {{target: ..., value: 3}}") from None
             candidates = build_locators(page, step.target, testid_attribute(ctx))  # type: ignore[arg-type]
             async def count_ok() -> bool:
                 return any([await c.count() == wanted for c in candidates])

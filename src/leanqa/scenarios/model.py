@@ -15,6 +15,7 @@ Example::
 from __future__ import annotations
 
 import difflib
+import math
 import re
 from typing import Any
 
@@ -272,7 +273,10 @@ class Step(BaseModel):
                 hint = (f"; move {loose[0]} into target: {{target: {{{loose[0]}: {body[loose[0]]}}}, value: ...}}"
                         if loose else "")
                 raise ValueError(f"{action} needs {{target: ..., value: ...}}{hint}")
+            _only_keys(action, body, ("target", "value"), hints={"count": "value", "expected": "value"})
             target, value = Target.parse(body["target"]), body.get("value")
+            if action == "expect_count":  # a missing or non-numeric count used to fail only at run time (int(None))
+                value = _count_value(value)
         elif takes_target:
             if action == "wait_for" and isinstance(body, dict) and "url" in body:
                 # wait_for: {url: /part} waits for the address, the same as wait_until: {url: /part}
@@ -542,11 +546,27 @@ IMAGE_TEXT_KEYS = ("text", "target", "contains", "absent", "min_score")
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def _only_keys(action: str, value: dict[str, Any], known: tuple[str, ...]) -> None:
+def _only_keys(action: str, value: dict[str, Any], known: tuple[str, ...], hints: dict[str, str] | None = None) -> None:
+    """Refuse keys a step does not take; ``hints`` maps a likely wrong key to the right one."""
     unknown = [k for k in value if k not in known]
     if unknown:
-        raise ValueError(f"{action} does not know {', '.join(map(str, unknown))}"
-                         f"{did_you_mean(str(unknown[0]), known)}; it takes {', '.join(known)}")
+        first = str(unknown[0])
+        hint = (f" (use {hints[first]}, not {first})" if hints and first in hints
+                else did_you_mean(first, known))
+        raise ValueError(f"{action} does not know {', '.join(map(str, unknown))}{hint}; it takes {', '.join(known)}")
+
+
+def _count_value(value: Any) -> int:
+    """expect_count's value: how many elements match, a whole number of 0 or more (or a ``${name}`` reference)."""
+    if value is None:
+        raise ValueError("expect_count needs a value: the number of matching elements, "
+                         "{target: ..., value: 3} (not count)")
+    if isinstance(value, str) and "${" in value:
+        return value  # type: ignore[return-value]  # a saved value (${name}): filled in and checked when the step runs
+    number = _number("expect_count", "value", value, minimum=0)
+    if not math.isfinite(number) or number != int(number):
+        raise ValueError(f"expect_count value needs a whole number, got {value!r}")
+    return int(number)
 
 
 def _text_param(action: str, key: str, value: Any) -> str:
