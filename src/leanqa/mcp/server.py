@@ -1006,6 +1006,14 @@ def _literal_secret_warning(scenario_yaml: str) -> str:
     return ""
 
 
+def answers_text(statuses: dict[str, int] | None) -> str:
+    """Status codes as `200×1840, 409×35, 503×2`, sorted by code; empty when nothing answered."""
+    def code(item: tuple[str, int]) -> tuple[int, str]:
+        return (int(item[0]), "") if str(item[0]).isdigit() else (10**9, str(item[0]))
+
+    return ", ".join(f"{key}×{count}" for key, count in sorted((statuses or {}).items(), key=code))
+
+
 def live_load_lines(core: LeanQA, run_id: str, full: bool = False) -> list[str]:
     """The LOAD line of a running load test."""
     try:
@@ -1028,6 +1036,10 @@ def live_load_lines(core: LeanQA, run_id: str, full: bool = False) -> list[str]:
         lines.append(f"So far: {total.get('requests', 0)} requests, p50 {total.get('p50_ms')}ms, p95 "
                      f"{total.get('p95_ms')}ms, p99 {total.get('p99_ms')}ms, answers {total.get('statuses')}"
                      + (f", errors {total.get('errors')}" if total.get("errors") else ""))
+        here = live.get("this_stage") or {}
+        if answers_text(here.get("statuses")):
+            lines.append(f"Stage {live['stage']}/{live['stages']} so far: {here.get('requests', 0)} requests, "
+                         f"answers: {answers_text(here.get('statuses'))}")
         if live.get("broke"):
             lines.append(f"Broke at stage {live['broke']['stage']}: {live['broke']['why']}")
         lines.append(f"NEXT: adjust_load('{run_id}', users=..|rps=..|extend_s=..|next_stage=true), "
@@ -1060,7 +1072,8 @@ def load_lines(result: dict[str, Any] | None, run_id: str, full: bool = False) -
     if full:
         for stage in result.get("stages") or []:
             lines.append(f"- stage {stage['index']}: {stage['users']} visitors, {stage['rps']} req/s, p95 "
-                         f"{stage['p95_ms']}ms, {stage['error_rate']:.1%} failed, {stage['limited']} limited")
+                         f"{stage['p95_ms']}ms, {stage['error_rate']:.1%} failed, {stage['limited']} limited"
+                         + (f", answers: {answers_text(stage.get('statuses'))}" if stage.get("statuses") else ""))
         for probe in (result.get("browser") or [])[:10]:
             lines.append(f"- browser at {probe['t']}s with {probe['users']} visitors: "
                          + (f"page loaded in {probe.get('load_ms')}ms (TTFB {probe.get('ttfb_ms')}ms)"
@@ -1591,7 +1604,7 @@ def _reporter(ctx: Context | None) -> Callable[[dict[str, Any]], Awaitable[None]
 
 # --- the handshake ----------------------------------------------------------------------------------------------
 async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", capabilities: Any = None,
-                        context: str = "", agent_name: str = "") -> str:
+                        context: str = "", agent_name: str = "", home: Path | None = None) -> str:
     """Find or register the project, record what the agent can do, and list what LeanQA still lacks."""
     if not project_path and not url:
         return failed("Give project_path (the source folder), url (where the app runs), or both.",
@@ -1658,6 +1671,19 @@ async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", 
                      "get_project_file_format(project_path) suggests a leanqa.yml with signin.preset: wordpress, the "
                      "admin screens, scope.scripts and audits.api_access.")
     lines.append(cli_line(project["id"]))
+    from .. import agents
+    from ..doctor import not_registered_line
+
+    # the CLI agent's user file, read where `home` says (default: this machine's); the project's own folder or none
+    hint = not_registered_line(core.settings.host, core.settings.port, Path(project["path"] or home or Path.home()),
+                               home)
+    if hint:
+        lines.append(hint)
+        from .. import serverlock
+
+        serverlock.log(core.settings.home, f"connect: LeanQA is not registered with "
+                       f"{agents.BY_ID[agents.CLI_AGENT_ID].label} (no entry in its user file): gave the command "
+                       f"to paste for project {project['id']}")
     target = project["base_url"] or "URL"
     lines.append(f"NEXT: test_website(url='{target}', goal='everything') or run_project('{project['id']}'); "
                  "for one part: test_website(url, paths=[...], checks=[...]).")
