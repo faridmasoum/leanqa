@@ -1,8 +1,9 @@
 name: CI
 
+# Started by hand only (Actions tab, or `gh workflow run CI --ref BRANCH`): the checks are run on the developer's
+# machine before every push (`make check`), so a push or a pull request starts no hosted run.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
