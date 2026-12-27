@@ -9,6 +9,8 @@ change below only adds to it.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
 ### Added
 - The speed audit measures first contentful paint, total blocking time, interaction to next paint (after a click
   or a key press), long tasks and the JS heap, each re-measured and judged on the median like LCP.
@@ -401,6 +403,7 @@ change below only adds to it.
 
 First public version.
 
-[Unreleased]: https://github.com/faridmasoum/leanqa/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/faridmasoum/leanqa/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/faridmasoum/leanqa/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/faridmasoum/leanqa/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/faridmasoum/leanqa/releases/tag/v0.1.0
