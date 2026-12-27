@@ -15,6 +15,7 @@ Example::
 from __future__ import annotations
 
 import difflib
+import math
 import re
 from typing import Any
 
@@ -27,7 +28,7 @@ VIEWPORTS: dict[str, dict[str, int]] = {
     "mobile": {"width": 390, "height": 844},
 }
 
-AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
+AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network", "html")
 
 # action -> (takes a target, takes a value)
 ACTIONS: dict[str, tuple[bool, bool]] = {
@@ -50,6 +51,7 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "reload_keeps": (False, True),  # reload, then the named regions show what they showed before
     "viewport": (False, True),
     "screenshot": (False, True),
+    "inspect": (False, True),  # save what the page is made of: markup, text, outline, speed, storage, picture
     "expect_text": (False, True),
     "expect_request": (False, True),
     "expect_response": (False, True),
@@ -62,6 +64,12 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "expect_count": (True, True),
     "expect_status": (False, True),
     "expect_no_failures": (False, True),  # no failed answer (400+, or none) from these addresses so far
+    "expect_cookie": (False, True),  # a cookie is set (or not) with these attributes
+    "expect_storage": (False, True),  # a localStorage / sessionStorage key holds (or does not hold) a value
+    "expect_no_console_errors": (False, True),  # no console error or uncaught exception since the page opened
+    "expect_download": (False, True),  # click something, the browser downloads a file: name, size, type
+    "mailbox": (False, True),  # read a code or link from a local test mailbox into a ${variable}
+    "expect_image_text": (False, True),  # text drawn in pixels (a banner, a canvas, a chart) is read and compared
     # HTTP and payments
     "request": (False, True),
     "stripe_test_pay": (False, True),
@@ -72,6 +80,10 @@ ACTIONS: dict[str, tuple[bool, bool]] = {
     "keyboard_nav": (False, True),
     "not_found": (False, True),
     "slow_network": (False, True),
+    "throttle": (False, True),  # slower network and CPU for the rest of the scenario (or offline)
+    "offline": (False, True),  # the page with the connection cut: reload, then an in-page action
+    "unused_code": (False, True),  # JavaScript and CSS a page loads but never runs (Chromium)
+    "memory": (False, True),  # the JavaScript heap after each visit of a page (Chromium)
     "nav_resilience": (False, True),
     "ask_vision": (False, True),
     # handed to the coding agent behind the run (see leanqa.mcp.protocol)
@@ -261,7 +273,10 @@ class Step(BaseModel):
                 hint = (f"; move {loose[0]} into target: {{target: {{{loose[0]}: {body[loose[0]]}}}, value: ...}}"
                         if loose else "")
                 raise ValueError(f"{action} needs {{target: ..., value: ...}}{hint}")
+            _only_keys(action, body, ("target", "value"), hints={"count": "value", "expected": "value"})
             target, value = Target.parse(body["target"]), body.get("value")
+            if action == "expect_count":  # a missing or non-numeric count used to fail only at run time (int(None))
+                value = _count_value(value)
         elif takes_target:
             if action == "wait_for" and isinstance(body, dict) and "url" in body:
                 # wait_for: {url: /part} waits for the address, the same as wait_until: {url: /part}
@@ -397,7 +412,349 @@ def _text_scope(action: str, body: dict[str, Any]) -> tuple[Target, Any]:
     return target, body.get("text")
 
 
+# The network presets of the throttle step. They follow the values the browsers' developer tools use for the same
+# names (latency in ms, speeds in kbit/s; "offline" has none). Kept in one place: the throttle step, the slow_network
+# check and the docs read this dict, so a preset is never described with numbers other than the ones applied.
+NETWORK_PRESETS: dict[str, dict[str, Any]] = {
+    "slow-3g": {"latency_ms": 400, "down_kbps": 400, "up_kbps": 400},
+    "fast-3g": {"latency_ms": 150, "down_kbps": 1600, "up_kbps": 750},
+    "slow-4g": {"latency_ms": 60, "down_kbps": 4000, "up_kbps": 3000},
+    "offline": {"offline": True},
+    "none": {},
+}
+BYTES_PER_KBIT = 128  # one kbit/s in bytes per second, counted the way the browsers' developer tools count it
+CPU_SLOWDOWN_RANGE = (1, 20)  # throttle cpu: how many times slower than this machine (CDP setCPUThrottlingRate)
+THROTTLE_KEYS = ("network", "cpu", "latency_ms", "down_kbps", "up_kbps")
+CUSTOM_NETWORK_KEYS = ("latency_ms", "down_kbps", "up_kbps")
+MAX_MEMORY_ROUNDS = 10
+MEMORY_MODES = ("navigate", "spa")
+
+
+def _number(action: str, key: str, value: Any, *, minimum: float, strict: bool = False) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{action} {key} needs a number, got {value!r}")
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{action} {key} needs a number, got {value!r}") from None
+    if number < minimum or (strict and number == minimum):
+        raise ValueError(f"{action} {key} must be {'above' if strict else 'at least'} {minimum:g}, got {number:g}")
+    return number
+
+
+def resolve_throttle(value: Any) -> dict[str, Any]:
+    """What a throttle step asks for, as numbers: ``{network, offline, latency_ms, down_kbps, up_kbps, cpu}``.
+    ``network`` names the preset ("custom" for given numbers, "none" for an unthrottled network); ``down_kbps`` and
+    ``up_kbps`` are None for unlimited; ``cpu`` is the slowdown factor (1 = none). Raises ValueError, saying what
+    is wrong and what is accepted."""
+    presets = ", ".join(NETWORK_PRESETS)
+    if isinstance(value, str):
+        value = {"network": value}
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"throttle needs a preset ({presets}) or {{network: PRESET, cpu: 1-{CPU_SLOWDOWN_RANGE[1]}}} "
+                         "or {latency_ms, down_kbps, up_kbps, cpu}")
+    unknown = [k for k in value if k not in THROTTLE_KEYS]
+    if unknown:
+        raise ValueError(f"throttle does not know {', '.join(map(str, unknown))}{did_you_mean(unknown[0], THROTTLE_KEYS)}; "
+                         f"it takes {', '.join(THROTTLE_KEYS)}")
+    custom = [k for k in CUSTOM_NETWORK_KEYS if value.get(k) is not None]
+    if value.get("network") is not None and custom:
+        raise ValueError(f"throttle takes a network preset or custom numbers ({', '.join(CUSTOM_NETWORK_KEYS)}), "
+                         "not both")
+    network = {"offline": False, "latency_ms": 0.0, "down_kbps": None, "up_kbps": None}
+    label = "none"
+    if value.get("network") is not None:
+        label = str(value["network"]).strip().lower().replace("_", "-").replace(" ", "-")
+        if label not in NETWORK_PRESETS:
+            raise ValueError(f"throttle network {str(value['network'])!r} is not a preset"
+                             f"{did_you_mean(label, NETWORK_PRESETS)}; the presets are {presets}")
+        network.update(NETWORK_PRESETS[label])
+    elif custom:
+        label = "custom"
+        network["latency_ms"] = _number("throttle", "latency_ms", value.get("latency_ms", 0), minimum=0)
+        for key in ("down_kbps", "up_kbps"):
+            if value.get(key) is not None:
+                network[key] = _number("throttle", key, value[key], minimum=0, strict=True)
+    cpu = 1.0
+    if value.get("cpu") is not None:
+        low, high = CPU_SLOWDOWN_RANGE
+        cpu = _number("throttle", "cpu", value["cpu"], minimum=low)
+        if cpu > high:
+            raise ValueError(f"throttle cpu is a slowdown factor from {low} to {high} (6 = six times slower than "
+                             f"this machine), got {cpu:g}")
+    return {"network": label, **network, "cpu": cpu}
+
+
+def _throttle_value(value: Any) -> Any:
+    """The throttle value as it is stored (and written back by to_yaml): checked, otherwise as given."""
+    resolve_throttle(value)
+    return value.strip().lower() if isinstance(value, str) else dict(value)
+
+
+def _paths_value(action: str, value: Any) -> list[str]:
+    """offline / unused_code: no value (the page the scenario is on), a path, or a list of paths."""
+    if isinstance(value, dict):
+        unknown = set(value) - {"paths", "path"}
+        if unknown:
+            raise ValueError(f"{action} takes a list of paths: {action}: [/pricing, /about] (or none: the open page)")
+        value = value.get("paths", value.get("path"))
+    if value in (None, ""):
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(p, str) and p.strip().startswith(("/", "http")) for p in value):
+        raise ValueError(f"{action} takes a list of paths: {action}: [/pricing, /about] (or none: the open page)")
+    return [p.strip() for p in value[:20]]
+
+
+def _memory_value(value: Any) -> dict[str, Any]:
+    """memory: {path, rounds, mode}: all optional."""
+    if isinstance(value, str):
+        value = {"path": value}
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError("memory takes {path: /list, rounds: 5, mode: navigate|spa}, or nothing")
+    unknown = set(value) - {"path", "rounds", "mode"}
+    if unknown:
+        raise ValueError(f"memory does not know {', '.join(sorted(map(str, unknown)))}; it takes path, rounds and mode")
+    out: dict[str, Any] = {}
+    if value.get("path") not in (None, ""):
+        out["path"] = str(value["path"]).strip()
+    if value.get("rounds") is not None:
+        rounds = _number("memory", "rounds", value["rounds"], minimum=1)
+        if rounds != int(rounds) or rounds > MAX_MEMORY_ROUNDS:
+            raise ValueError(f"memory rounds is a whole number from 1 to {MAX_MEMORY_ROUNDS}, got {value['rounds']!r}")
+        out["rounds"] = int(rounds)
+    if value.get("mode") is not None:
+        mode = str(value["mode"]).strip().lower()
+        if mode not in MEMORY_MODES:
+            raise ValueError(f"memory mode is navigate (leave the page and come back) or spa (click an in-page link "
+                             f"that redraws the view), got {value['mode']!r}")
+        out["mode"] = mode
+    return out
+
+
+COOKIE_KEYS = ("name", "value", "contains", "domain", "secure", "http_only", "same_site", "absent")
+COOKIE_SAME_SITE = {"strict": "Strict", "lax": "Lax", "none": "None"}
+STORAGE_KEYS = ("key", "value", "contains", "kind", "absent")
+STORAGE_KINDS = ("local", "session")
+DOWNLOAD_KEYS = ("click", "name", "min_bytes", "max_bytes", "type")
+MAILBOX_KEYS = ("url", "to", "subject", "pick", "pattern", "save_as", "timeout_ms")
+MAILBOX_PICKS = ("code", "link")
+IMAGE_TEXT_KEYS = ("text", "target", "contains", "absent", "min_score")
+VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _only_keys(action: str, value: dict[str, Any], known: tuple[str, ...], hints: dict[str, str] | None = None) -> None:
+    """Refuse keys a step does not take; ``hints`` maps a likely wrong key to the right one."""
+    unknown = [k for k in value if k not in known]
+    if unknown:
+        first = str(unknown[0])
+        hint = (f" (use {hints[first]}, not {first})" if hints and first in hints
+                else did_you_mean(first, known))
+        raise ValueError(f"{action} does not know {', '.join(map(str, unknown))}{hint}; it takes {', '.join(known)}")
+
+
+def _count_value(value: Any) -> int:
+    """expect_count's value: how many elements match, a whole number of 0 or more (or a ``${name}`` reference)."""
+    if value is None:
+        raise ValueError("expect_count needs a value: the number of matching elements, "
+                         "{target: ..., value: 3} (not count)")
+    if isinstance(value, str) and "${" in value:
+        return value  # type: ignore[return-value]  # a saved value (${name}): filled in and checked when the step runs
+    number = _number("expect_count", "value", value, minimum=0)
+    if not math.isfinite(number) or number != int(number):
+        raise ValueError(f"expect_count value needs a whole number, got {value!r}")
+    return int(number)
+
+
+def _text_param(action: str, key: str, value: Any) -> str:
+    """A text a check compares with: a string, or a number or true/false written without quotes."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str | int | float) and str(value) != "":
+        return str(value)
+    raise ValueError(f"{action} {key} needs a text, got {value!r}")
+
+
+def _flag_param(action: str, key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{action} {key} is true or false, got {value!r}")
+    return value
+
+
+def _cookie_value(value: Any) -> dict[str, Any]:
+    """expect_cookie: a name, or {name, value?, contains?, domain?, secure?, http_only?, same_site?, absent?}."""
+    if isinstance(value, str):
+        value = {"name": value}
+    if not isinstance(value, dict) or not str(value.get("name") or "").strip():
+        raise ValueError("expect_cookie needs the cookie's name: expect_cookie: {name: session, secure: true, "
+                         "http_only: true, same_site: Lax} (or absent: true for one that must not be set)")
+    _only_keys("expect_cookie", value, COOKIE_KEYS)
+    out: dict[str, Any] = {"name": str(value["name"]).strip()}
+    for key in ("value", "contains", "domain"):
+        if value.get(key) is not None:
+            out[key] = _text_param("expect_cookie", key, value[key])
+    for key in ("secure", "http_only"):
+        if value.get(key) is not None:
+            out[key] = _flag_param("expect_cookie", key, value[key])
+    if value.get("same_site") is not None:
+        site = COOKIE_SAME_SITE.get(str(value["same_site"]).strip().lower())
+        if site is None:
+            raise ValueError(f"expect_cookie same_site is Strict, Lax or None, got {value['same_site']!r}")
+        out["same_site"] = site
+    if value.get("absent") is not None:
+        if _flag_param("expect_cookie", "absent", value["absent"]):
+            extra = [k for k in out if k not in ("name", "domain")]
+            if extra:
+                raise ValueError(f"expect_cookie absent: true says the cookie is not set, so it cannot also name "
+                                 f"{', '.join(extra)}")
+            out["absent"] = True
+    return out
+
+
+def _storage_value(value: Any) -> dict[str, Any]:
+    """expect_storage: a key, or {key, value?, contains?, kind: local|session, absent?}."""
+    if isinstance(value, str):
+        value = {"key": value}
+    if not isinstance(value, dict) or not str(value.get("key") or "").strip():
+        raise ValueError("expect_storage needs the storage key: expect_storage: {key: theme, value: dark} "
+                         "(kind: local or session; absent: true for a key that must not be there)")
+    _only_keys("expect_storage", value, STORAGE_KEYS)
+    kind = str(value.get("kind") or "local").strip().lower()
+    if kind not in STORAGE_KINDS:
+        raise ValueError(f"expect_storage kind is local (localStorage) or session (sessionStorage), "
+                         f"got {value['kind']!r}")
+    out: dict[str, Any] = {"key": str(value["key"]).strip(), "kind": kind}
+    if "value" in value:
+        if value["value"] is None:
+            raise ValueError("expect_storage value needs something to compare with (a text, number, true/false, "
+                             "or a JSON object or list); for a key that is not there write absent: true")
+        out["value"] = value["value"]
+    if value.get("contains") is not None:
+        out["contains"] = _text_param("expect_storage", "contains", value["contains"])
+    if value.get("absent") is not None and _flag_param("expect_storage", "absent", value["absent"]):
+        if "value" in out or "contains" in out:
+            raise ValueError("expect_storage absent: true says the key is not there, so it cannot also name a "
+                             "value or contains")
+        out["absent"] = True
+    return out
+
+
+def _console_errors_value(value: Any) -> dict[str, Any]:
+    """expect_no_console_errors: true, or {ignore: [text, ...]} (messages holding one of them do not count)."""
+    if value is None or value is True:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("expect_no_console_errors takes true or {ignore: [\"ResizeObserver loop\"]}")
+    _only_keys("expect_no_console_errors", value, ("ignore",))
+    ignore = value.get("ignore") or []
+    if isinstance(ignore, str):
+        ignore = [ignore]
+    if not isinstance(ignore, list) or not all(isinstance(i, str) and i.strip() for i in ignore):
+        raise ValueError("expect_no_console_errors ignore is a list of texts: messages holding one of them are left "
+                         "out, e.g. ignore: [\"favicon\", \"ResizeObserver loop\"]")
+    return {"ignore": [i.strip() for i in ignore[:20]]} if ignore else {}
+
+
+def _download_value(value: Any) -> dict[str, Any]:
+    """expect_download: {click: TARGET, name?: glob, min_bytes?, max_bytes?, type?: extension or content type}."""
+    if not isinstance(value, dict) or value.get("click") in (None, "", {}):
+        raise ValueError("expect_download needs the control that starts the download: expect_download: "
+                         "{click: {text: Export CSV}, name: \"report-*.csv\", min_bytes: 1, type: text/csv}")
+    _only_keys("expect_download", value, DOWNLOAD_KEYS)
+    out: dict[str, Any] = {"click": Target.parse(value["click"]).model_dump(exclude_none=True, exclude_defaults=True)}
+    if value.get("name") is not None:
+        out["name"] = _text_param("expect_download", "name", value["name"])
+    for key in ("min_bytes", "max_bytes"):
+        if value.get(key) is not None:
+            number = _number("expect_download", key, value[key], minimum=0)
+            if number != int(number):
+                raise ValueError(f"expect_download {key} is a whole number of bytes, got {value[key]!r}")
+            out[key] = int(number)
+    if "min_bytes" in out and "max_bytes" in out and out["min_bytes"] > out["max_bytes"]:
+        raise ValueError(f"expect_download min_bytes ({out['min_bytes']}) is above max_bytes ({out['max_bytes']})")
+    if value.get("type") is not None:
+        out["type"] = _text_param("expect_download", "type", value["type"]).strip().lower()
+    return out
+
+
+def _mailbox_value(value: Any) -> dict[str, Any]:
+    """mailbox: {url?, to?, subject?, pick: code|link, pattern?, save_as, timeout_ms?}."""
+    if not isinstance(value, dict):
+        raise ValueError("mailbox needs {pick: code, save_as: otp, to?, subject?, pattern?, url?, timeout_ms?}: "
+                         "it reads a one-time code or a link from a local test mailbox (Mailpit or MailHog) and "
+                         "saves it as ${otp} for the steps after it")
+    _only_keys("mailbox", value, MAILBOX_KEYS)
+    pick = str(value.get("pick") or "").strip().lower()
+    if pick not in MAILBOX_PICKS:
+        raise ValueError(f"mailbox pick is code (a one-time code) or link (the first link), got {value.get('pick')!r}")
+    name = str(value.get("save_as") or "").strip()
+    if not VARIABLE_NAME.fullmatch(name):
+        raise ValueError("mailbox save_as is a name for what it finds, e.g. save_as: otp (then ${otp} in later steps)")
+    out: dict[str, Any] = {"pick": pick, "save_as": name}
+    for key in ("url", "to", "subject", "pattern"):
+        if value.get(key) is not None:
+            out[key] = _text_param("mailbox", key, value[key]).strip()
+    if "url" in out and not out["url"].startswith(("http://", "https://")) and "${" not in out["url"]:
+        raise ValueError(f"mailbox url is the test mailbox's address, e.g. http://127.0.0.1:8025, got {out['url']!r}")
+    if "pattern" in out and "${" not in out["pattern"]:
+        try:
+            re.compile(out["pattern"])
+        except re.error as exc:
+            raise ValueError(f"mailbox pattern is not a regular expression ({exc}): {out['pattern']!r}") from None
+    if value.get("timeout_ms") is not None:
+        out["timeout_ms"] = _millis("mailbox", value["timeout_ms"], MAX_WAIT_UNTIL_MS, "timeout_ms ")
+    return out
+
+
+def _image_text_value(value: Any) -> dict[str, Any]:
+    """expect_image_text: "words", or {text, target?, contains?, absent?, min_score?}."""
+    if isinstance(value, str | int | float) and not isinstance(value, bool):
+        value = {"text": value}
+    if not isinstance(value, dict) or value.get("text") in (None, ""):
+        raise ValueError("expect_image_text needs the words that are drawn in the picture: expect_image_text: "
+                         "\"Sale 40%\" (or {text: \"Sale 40%\", target: {css: .banner}, absent: true}); LeanQA "
+                         "takes a screenshot of the target (default: the visible page) and reads its text")
+    _only_keys("expect_image_text", value, IMAGE_TEXT_KEYS)
+    out: dict[str, Any] = {"text": _text_param("expect_image_text", "text", value["text"])}
+    if value.get("target") not in (None, "", {}):
+        out["target"] = Target.parse(value["target"]).model_dump(exclude_none=True, exclude_defaults=True)
+    for key in ("contains", "absent"):
+        if value.get(key) is not None:
+            out[key] = _flag_param("expect_image_text", key, value[key])
+    if out.get("absent") and out.get("contains") is False:
+        raise ValueError("expect_image_text: absent: true says the words are not read, so it cannot also say "
+                         "contains: false")
+    if value.get("min_score") is not None:
+        score = _number("expect_image_text", "min_score", value["min_score"], minimum=0)
+        if score > 1:
+            raise ValueError(f"expect_image_text min_score is how sure the reader must be, 0 to 1 (default 0.5), "
+                             f"got {score:g}")
+        out["min_score"] = score
+    return out
+
+
 def _check_value(action: str, value: Any) -> Any:
+    if action == "expect_image_text":
+        return _image_text_value(value)
+    if action == "expect_cookie":
+        return _cookie_value(value)
+    if action == "expect_storage":
+        return _storage_value(value)
+    if action == "expect_no_console_errors":
+        return _console_errors_value(value)
+    if action == "expect_download":
+        return _download_value(value)
+    if action == "mailbox":
+        return _mailbox_value(value)
+    if action == "throttle":
+        return _throttle_value(value)
+    if action in ("offline", "unused_code"):
+        return _paths_value(action, value)
+    if action == "memory":
+        return _memory_value(value)
     if action == "wait":
         if value is None or isinstance(value, str) and "${" in value:
             return value  # no value: the default pause; ${name}: checked when it is filled in

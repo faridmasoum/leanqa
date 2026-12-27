@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import ConsoleMessage, Page, Request, Response
 
-from ..context import GATEWAY_STATUSES, RunContext, url_key
+from ..context import CONSOLE_SKIPPED, GATEWAY_STATUSES, RunContext, url_key
 from ..netwatch import NetWatch
 
 # A post to a sign-in or sign-out address starts or ends a session: listed with the writes, not a data change.
@@ -26,6 +26,14 @@ SIGNIN_WRITE = re.compile(r"(^|/)(wp-login|log[-_]?in|log[-_]?out|sign[-_]?in|si
 # A "session" inside a versioned API namespace (/wp-json/chat/v1/session: a visitor starting a chat) is the app's
 # own resource, not the account's sign-in.
 APP_SESSION = re.compile(r"(/wp-json/|[?&]rest_route=|/v\d+/).*(^|/)session(/|$)", re.I)
+
+
+def write_kind(ctx: RunContext, url: str, resource_type: str = "") -> tuple[bool, bool]:
+    """(signing in, analytics beacon) for a write to ``url``: the one place that tells them from data changes, used
+    by the writes list and by the write filter of an unapproved run."""
+    path = urlsplit(url).path
+    return (bool(ctx.signing_in or signin_write(path)),
+            resource_type == "ping" or bool(BEACON_PATH.search(path)))
 
 
 def signin_write(path: str) -> bool:
@@ -82,17 +90,22 @@ class PageMonitor:
         self.submissions: list[dict[str, Any]] = []
         self.rate_limits: dict[str, dict[str, float]] = {}  # "POST /path" -> {"limit", "remaining", "at"}
         self._tasks: set[asyncio.Future[Any]] = set()
+        self.remeasuring = 0  # slow API calls being asked again right now (checks.api): settle waits for them
         self._writes: dict[Request, dict[str, Any]] = {}  # write requests waiting for their answer
         self._handlers = {
             "console": self._on_console, "pageerror": self._on_page_error, "response": self._on_response,
             "requestfailed": self._on_request_failed, "request": self._on_request, "crash": self._on_crash,
         }
+        from .realtime import RealtimeWatch  # the page's own WebSockets (realtime.py)
+
+        self._handlers["websocket"] = RealtimeWatch(self).on_websocket
         for event, handler in self._handlers.items():
             page.on(event, handler)  # type: ignore[call-overload]
         NetWatch.of(page)  # counts requests in flight from the start, so fields and forms can wait for theirs
 
     def detach(self) -> None:
         """Stop listening: the tab is reused by the next scenario, which brings its own monitor."""
+        self.ctx.console_flush()
         for event, handler in self._handlers.items():
             try:
                 self.page.remove_listener(event, handler)
@@ -141,22 +154,40 @@ class PageMonitor:
             self.requests.append((request.method, request.url))
         if request.method in WRITE_METHODS and self.ctx.same_origin(request.url) and len(self.ctx.writes) < MAX_WRITES:
             # Anything that may have changed the app's data is listed in the report, with what sent it.
+            signin, beacon = write_kind(self.ctx, request.url, request.resource_type)
             entry = {"method": request.method, "url": request.url[:300], "path": urlsplit(request.url).path,
                      "status": None, "scenario": self.ctx.scenario, "role": self.ctx.role or "",
                      "action": self.ctx.action or self.ctx.current_step or "",
-                     "signin": bool(self.ctx.signing_in or signin_write(urlsplit(request.url).path)),
-                     "at": round(time.time(), 3)}
+                     "signin": signin, "at": round(time.time(), 3)}
             # An analytics beacon (sendBeacon, a ping, a keepalive post to /trail or /collect) records a visit,
             # it changes no data: listed apart (round 14: /trail beacons were counted as writes).
-            entry["beacon"] = request.resource_type == "ping" or bool(BEACON_PATH.search(entry["path"]))
+            entry["beacon"] = beacon
+            if not self.ctx.exploring_click and not self.ctx.action:
+                # The page sent it by itself, no click of LeanQA's behind it (a read done with POST): the write
+                # filter of an unapproved run lets this method and path through later (round 18).
+                self.ctx.own_writes.add((request.method, entry["path"]))
             # Sent by a signed-out visitor (a chat started, a cart filled): public, nobody's account was used.
             entry["public"] = (not entry["signin"] and not entry["beacon"] and not self.ctx.signed_in
                                and not self.ctx.role)
             self.ctx.writes.append(entry)
             self._writes[request] = entry
 
+    def _record_console(self, level: str, text: str, location: dict[str, Any]) -> None:
+        """Keep the message in the run's console.jsonl (before any filter below: what is not an issue is kept too)."""
+        line = location.get("lineNumber")  # the browser counts lines from 0
+        where = f"{location['url']}:{line + 1 if isinstance(line, int) else ''}" if location.get("url") else ""
+        self.ctx.console_record(level, text, self.page.url, where)
+
     def _on_console(self, message: ConsoleMessage) -> None:
-        if self.muted or message.type != "error":
+        if self.muted:
+            return
+        try:
+            kind = message.type
+            if kind == "error" or (kind not in CONSOLE_SKIPPED and self.ctx.console_mode() == "all"):
+                self._record_console(kind, message.text, message.location or {})
+        except Exception:  # keeping the record never changes what the monitor does
+            pass
+        if message.type != "error":
             return
         text = message.text.strip()
         if not text or text.startswith("Failed to load resource"):  # reported through the network check
@@ -184,6 +215,10 @@ class PageMonitor:
             return
         text = str(error)
         stack = str(getattr(error, "stack", "") or "")
+        try:
+            self.ctx.console_record("pageerror", stack or text, self.page.url, script_of(stack))
+        except Exception:
+            pass
         first = text.splitlines()[0] if text else "Unknown error"
         source = script_of(stack)
         urls = scripts_of(stack)
@@ -510,6 +545,8 @@ class PageMonitor:
             return
         if self.ctx.guard is not None and self.ctx.guard.is_blocked_failure(request.url, reason):
             return  # stopped on purpose (outside the machine): listed in the report, not a defect
+        if f"{request.method} {request.url}" in self.ctx.held_requests:
+            return  # a write held back on an unapproved run (round 18): listed under writes.blocked, not a defect
         if any(noise in request.url for noise in NOISE) or request.url.startswith(("data:", "blob:", "chrome-extension:")):
             return
         rtype = request.resource_type
@@ -580,6 +617,11 @@ class PageMonitor:
         """Wait for answers still being read (an Inertia response's validation errors)."""
         pending = [t for t in self._tasks if not t.done()]
         if pending:
+            if self.remeasuring:
+                # A slow call is being asked again before it is filed (round 18): its finding belongs to this
+                # scenario, so wait out the asks (they stop at their cap) instead of losing it.
+                timeout = max(timeout, 6.0)
+                self.ctx.log(f"waiting up to {timeout:g}s for {self.remeasuring} slow API call(s) being measured again")
             await asyncio.wait(pending, timeout=timeout)
 
     def _track_submission(self, request: Request, response: Response, status: int) -> None:

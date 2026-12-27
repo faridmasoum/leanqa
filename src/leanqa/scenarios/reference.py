@@ -44,6 +44,9 @@ Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - che
              one, and a missing one fails with the fields that are there.
              - upload: {target: TARGET, value: path/to/file}                - press: Enter
              - wait: 500 (ms, 0 to 120000)  - wait_for: TARGET   - screenshot: name
+             - inspect: name (saves the page's markup, visible text, accessibility outline, speed numbers, cookie and
+               storage names and a screenshot as files of the run; or {name, parts: [html, text, outline, perf,
+               storage, screenshot]})
              - wait_until: {text: "Chat ended", timeout_ms: 90000}   polls until it is true (also no_text, url,
                target, or settled: true for an SPA route that stopped changing); timeout_ms up to 300000, default
                the step timeout. For what happens later (a timeout in the app, a cron job). There is no time limit
@@ -56,12 +59,15 @@ Actions      - click: TARGET        - dblclick: TARGET   - hover: TARGET   - che
 Assertions   Each waits up to the step timeout for the page to match, then fails. A check passes only on what it
              names: it is never matched by similarity (a failed one names the closest element on the page instead).
              - expect_text: "words"     the page's visible text contains the words (case-insensitive substring;
-                                        no regex). Also {text: "words"}.
+                                        no regex). Also {text: "words"}. Text in a collapsed or hidden part
+                                        is not visible: open that part first. Text inside a text field or
+                                        textarea does not count; use expect_value for it.
              - expect_no_text: "words"  the visible text does not contain them (waits for it to go)
              Both take {text: "words", within: TARGET, last: N}: only the text of the elements TARGET
                matches (the last N of them), e.g. the newest chat reply, not the whole transcript:
                expect_no_text: {text: "Saturday", within: {css: .message}, last: 1}
-             - expect_url: /part        the address contains /part; re:REGEX matches a regular expression
+             - expect_url: /part        the address contains /part; re:REGEX matches a regular expression.
+                                        It is the address after redirects: name where a route lands.
              - expect_title: "words"    the title contains the words; re:REGEX allowed
              - wait_for: TARGET         an element is visible (e.g. wait_for: {text: "Order received"});
                                         wait_for: {url: /dashboard} waits for the address (= wait_until url)
@@ -80,6 +86,31 @@ Assertions   Each waits up to the step timeout for the page to match, then fails
                first step on, so a refused form is never reported as a failed request. Without this step, a
                400/409/422 is still not reported when a later expect_text or expect_visible in the scenario
                passes, or when the same request is sent again and succeeds (a confirm-then-retry flow).
+             - expect_cookie: {name: session, value?, contains?, domain?, secure?, http_only?, same_site?}
+                                        the browser holds that cookie with those attributes (same_site: Strict, Lax
+                                        or None); absent: true (with name, domain) says it must not be set. A failure
+                                        lists the cookie names set; a session-like value is never quoted
+             - expect_storage: {key: theme, value?, contains?, kind: local|session, absent?: true}
+                                        a localStorage (default) or sessionStorage key holds the value. A stored
+                                        JSON text is compared as JSON (an object by the keys given: value: {a: 1});
+                                        a failure lists the keys that are there
+             - expect_no_console_errors: true   (or {ignore: ["ResizeObserver loop"]}) the page logged no console
+                                        error and threw no uncaught exception since it was opened, or since the
+                                        last expect_no_console_errors (messages holding an ignore text do not count)
+             - expect_download: {click: TARGET, name?: "report-*.csv", min_bytes?, max_bytes?, type?}
+                                        click the control and wait for the browser to download a file: its name
+                                        (glob), size, and type (an extension like csv, or a content type like
+                                        text/csv or image/*); the file is kept in the run's folder. It is a click:
+                                        a model-written scenario does not press a control whose label says it
+                                        changes data unless side effects are approved
+             - expect_image_text: "Sale 40%"   (or {text, target?: TARGET, contains?: true, absent?: true,
+                                        min_score?: 0.5}) text that is only drawn in pixels (a banner image, a
+                                        canvas, a chart): LeanQA takes a picture of the target (default: the
+                                        visible page) and reads it, local OCR first (pip install 'leanqa[ocr]'),
+                                        then a vision model, then the agent that views images. Compared ignoring
+                                        case and extra spaces; contains: false needs the whole text to equal it;
+                                        absent: true needs it not read. A failure quotes what was read; when
+                                        nobody can read it fails as an environment problem, not an app defect
              There is no assert_* step: the checks are the expect_* steps and wait_for.
 HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: {title: "QA"}, as: session,
                          expect_status: 201, expect_json: {status: open}, save: {item_id: "$.id"}}
@@ -89,6 +120,13 @@ HTTP         - request: {method: POST, path: /wp-json/my-plugin/v1/items, json: 
                /wp-json/ the WordPress nonce (X-WP-Nonce) is added for the signed-in role (nonce: false sends none).
                retry_until: {status: 200, json: {state: sent}, timeout_ms: 90000, every_ms: 2000} sends it again
                until that answer comes (default: its expect_status / expect_json); a POST needs resend: true.
+Mailbox      - mailbox: {pick: code, save_as: otp, to?: user@example.com, subject?: "verify", pattern?,
+                         url?: http://127.0.0.1:8025, timeout_ms?: 10000}   waits for the newest message of a local
+               Mailpit (or MailHog) that matches to and subject, takes its one-time code (default: 4 to 8 digits;
+               pattern is a regex, its first group is the code) or, with pick: link, its first link (pattern
+               narrows which), and saves it as ${otp} for later steps. It only reads, and only a mailbox on this
+               machine (127.0.0.1, localhost) or the address in the project setting mailbox_url. The saved value
+               is masked in every report.
 Commands     - command: "wp option update chatomatic_mode dark"   or {run, expect_exit: 0, timeout_ms: 60000,
                          save: name, cwd: sub/folder}   a shell command on this machine, in the project folder
                (LEANQA_BASE_URL is set). Fails on another exit code, with its output; save keeps its output as
@@ -104,13 +142,21 @@ Smart steps  - crawl: {max_pages: 25, depth: 3}   visit every reachable page and
                A crawl starts at the page the scenario is on (with its query) and keeps the session. max_pages: 1
                clicks only that page's controls; stay_under: "/admin/settings" (a path or query prefix such as
                "/wp-admin/admin.php?page=my-plugin", or "here") keeps links and clicks inside one area.
-(no AI)      - audit: [a11y, perf, layout, images, links, seo, security, i18n, visual]   audit the current page
+(no AI)      - audit: [a11y, perf, layout, images, links, seo, security, i18n, visual, network]   audit the current page
                as it is now, without reloading it (open dialogs, typed values and errors included); each finding
                names the step it was taken after
              - fuzz_forms           empty / invalid / hostile / double submissions on every form
              - keyboard_nav         tab through the page like a keyboard-only user
              - not_found            how the site answers an unknown address
              - slow_network         first render on a slow connection
+             - throttle: slow-3g    slower network and CPU for the rest of the scenario (slow-3g, fast-3g, slow-4g,
+                         offline, none; or {network: slow-4g, cpu: 4}, {latency_ms: 300, down_kbps: 800, cpu: 6}:
+                         cpu is a slowdown from 1 to 20). Page timings taken meanwhile are marked throttled.
+             - offline: [/pricing]  the page opened with no connection (a service worker may serve it: otherwise an
+                                    info note), then one safe in-page action while offline must not break it
+             - unused_code: [/]     JavaScript and CSS a page loads but never runs (Chromium only)
+             - memory: {path: /list, rounds: 5, mode: spa}   the JS heap after each visit: does it keep growing?
+                                    (Chromium only; mode: spa clicks an in-page control instead of reloading)
              - nav_resilience       back, forward and reload
 Vision       - ask_vision: "yes/no question about how the page looks"   (needs a vision model; else skipped)
 Agent        - ask_agent: {kind: db_query, question: "How many orders does user demo have?", expect: "3"}

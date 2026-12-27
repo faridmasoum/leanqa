@@ -239,6 +239,11 @@ def auth_state(ctx: RunContext) -> AuthState:
 ROLE_ENV = {"identifier": "identifier_env", "password": "password_env", "otp": "otp_env", "extra": "extra_env"}
 
 
+def has_password_path(spec: Any) -> bool:
+    """Does the role name any environment variable to sign in with (so the sign-in form is a way in)?"""
+    return any(getattr(spec, attr, "") for attr in (*ROLE_ENV.values(), "totp_env"))
+
+
 def role_state(ctx: RunContext, role: str, spec: Any) -> tuple[AuthState | None, str]:
     """The sign-in state of a declared role, its values read from the environment variables the project file
     names. Returns ``(state, problem)``; a problem (a variable that is not set) means the role cannot sign in."""
@@ -446,6 +451,9 @@ async def _login(page: Page, ctx: RunContext, state: AuthState, screen: LoginScr
     wrong = 0
     throttled = 0
     start_url = ""
+    if not state.role and signin_skipped(ctx, page.url):
+        state.skipped = True  # also with details on file: the caller asked for a public run
+        return False
     current: LoginScreen | None = screen
     for _ in range(MAX_STEPS):
         await ctx.checkpoint()
@@ -775,16 +783,32 @@ async def _totp_code(ctx: RunContext, state: AuthState) -> None:
     ctx.log("using a verification code made from the authenticator secret (TOTP)")
 
 
-GOAL_NEEDS_SIGNIN = re.compile(r"sign ?(in|up)|log ?in|account|admin|dashboard|profile|password|member|role", re.I)
+GOAL_NEEDS_SIGNIN = re.compile(r"sign[ -]?(in|up)|log[ -]?in|account|admin|dashboard|profile|password|member|role", re.I)
+
+
+def signin_skipped(ctx: RunContext, url: str = "") -> bool:
+    """The caller asked not to sign in (signin="skip", or a goal that says so): nobody is asked, not the person and
+    not the coding agent, and LeanQA goes on without an account."""
+    if ctx.options.get("signin") != "skip":
+        return False
+    ctx.log(f"not signing in{' at ' + url if url else ''}: the caller asked to skip sign-in", "info")
+    ctx.notice("signin-skip-asked", "Sign-in was skipped because the caller asked",
+               f"{url or 'A page'} asks to sign in. The run was started with sign-in skipped (signin=\"skip\", or "
+               "a goal that says so), so nobody was asked for an account and pages behind sign-in are reported as "
+               "not tested. Pass signin=\"ask\" to be asked instead.", url=url, level="info")
+    return True
 
 
 def _public_goal(ctx: RunContext, url: str) -> bool:
     """A goal-driven run on a public start page, with no account or role declared and a goal that says nothing of
     signing in: a sign-in page met on the way is left alone, nobody is asked (round 14: a public storefront asked
     for an account)."""
+    from ..scenarios.intent import without_negated
+
     goal = str(ctx.options.get("goal") or "")
     roles = ctx.spec is not None and bool(ctx.spec.signin.roles)
-    if not goal or not ctx.start_public or roles or GOAL_NEEDS_SIGNIN.search(goal):
+    # "Skip sign-in" does not need an account: only what the goal asks to test counts.
+    if not goal or not ctx.start_public or roles or GOAL_NEEDS_SIGNIN.search(without_negated(goal)):
         return False
     if ctx.options.get("given_only"):
         return False  # only the agent's scenarios run: _not_asking says so with its own notice (R8)

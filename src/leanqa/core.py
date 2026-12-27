@@ -34,7 +34,7 @@ from .analyzer.runtime import asset_refs, origin_of
 from .config import Settings, get_settings
 from .db import Database, get_db, new_id
 from .engine.browser import BrowserManager
-from .engine.context import SEVERITIES, RunContext, issue_origin
+from .engine.context import SEVERITIES, RunContext, audit_blocking, issue_origin
 from .engine.network import NetworkGuard
 from .engine.progress import Progress
 from .engine.runner import execute_run, expand_for_roles
@@ -57,6 +57,8 @@ PERMISSION_TIMEOUT_S = 900
 # Tags of the scenarios LeanQA writes itself (smart packs and goal crawls, a scope's crawl, changed pages, journeys a
 # model planned): counted apart from the caller's own in "Scenarios: x/y".
 ADDED_TAGS = {"smart", "scope", "changed", "ai"}
+WAIT_REASONS = {"waiting_signin": "sign-in", "waiting_permission": "permission", "waiting_agent": "the coding agent",
+                "paused": "paused"}  # run status -> what the run waits for (not counted as testing time)
 PROGRESS_PHASES = {"starting": "starting"}  # run status -> progress phase (the runner sets the later ones)
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 OUTPUT_LINES = 400  # lines of a started command's output kept in memory (the tail explains a failure)
@@ -639,6 +641,11 @@ class LeanQA:
         project = self.project(project_id)
         if not project["path"]:
             raise ValueError("this project has no folder to read")
+        if (project.get("settings") or {}).get("base_url_source") == "user":
+            serverlock.log(self.settings.home, f"resolve_target of {project_id}: the address {project['base_url']} "
+                           "was set by the user and is kept")
+            raise ValueError(f"the address {project['base_url']} was set by the user and is kept; AI does not "
+                             "replace it. Change it with set_project_context(base_url=...) when it is wrong")
         router = self.router()
         if not router.text_enabled:
             raise ValueError("no text model is configured; add one in Settings or set LEANQA_TEXT_MODEL")
@@ -779,12 +786,14 @@ class LeanQA:
             app = [r for r in own if result_cause(r) not in HARNESS_CAUSES]
             harness = [r["name"] for r in own if result_cause(r) in HARNESS_CAUSES]
             verdicts = dict(summary.get("verdicts") or {})
-            blocking = self.db.one("SELECT COUNT(*) AS n FROM issues WHERE run_id = ? AND severity IN "
-                                   "('critical', 'high')", [run_id]) or {}
+            # (the audit's own findings only: not third-party or site issues, not a scenario's failure)
+            blocking = {"n": audit_blocking(self.db.query(
+                "SELECT severity, kind, details FROM issues WHERE run_id = ? AND severity IN ('critical', 'high')",
+                [run_id]))}
             unchecked = verdicts.get("scenarios") == "incomplete" and not summary.get("harness_only")
             status = ("failed" if app or summary.get("roles_failed") or int(blocking.get("n") or 0)
                       and verdicts.get("audit") == "failed" else
-                      "incomplete" if harness or unchecked else "passed")
+                      "incomplete" if harness or unchecked or summary.get("requested_not_tested") else "passed")
             verdicts["scenarios"] = "failed" if app else "incomplete" if harness or unchecked else "passed"
             summary.update(status=status, verdicts=verdicts)
             summary.pop("harness_only", None)
@@ -903,9 +912,13 @@ class LeanQA:
         total = len((run.get("options") or {}).get("scenarios") or [])
         finished = run["status"] not in ACTIVE
         elapsed = ((run.get("finished_at") or time.time()) - run["started_at"]) if run.get("started_at") else 0.0
+        summary = run.get("summary") or {}
+        if summary.get("active_ms") is not None:  # testing time; older runs only have the wall time
+            elapsed = summary["active_ms"] / 1000
         return {"percent": 100 if finished else 0, "phase": "done" if finished else run["status"], "scenario": "",
                 "scenario_index": total if finished else 0, "scenario_total": total, "step_index": 0,
-                "step_total": 0, "elapsed_s": round(elapsed, 1), "eta_s": 0.0 if finished else None}
+                "step_total": 0, "elapsed_s": round(elapsed, 1), "eta_s": 0.0 if finished else None,
+                "waited_s": round((summary.get("waited_ms") or 0) / 1000, 1), "waiting_for": ""}
 
     async def wait_for_change(self, run_id: str, timeout: float) -> None:
         """Sleep until the run's status changes (a request, a pause, the end) or ``timeout`` passes. No polling:
@@ -986,7 +999,9 @@ class LeanQA:
                     items.append((row["id"], row["source"], Scenario.from_yaml(row["yaml"])))
                 except ScenarioError:
                     continue
-        items = self._focus_on_changes(project, items, options, keep=bool(scenarios))
+        # The caller's own scenarios are kept as given; a plan LeanQA wrote itself gives way to the changed pages.
+        items = self._focus_on_changes(project, items, options,
+                                       keep=bool(scenarios) and not options.pop("planned_only", False))
         if not items:
             raise ValueError("there is nothing to run: no enabled scenarios")
         items = [(sid, source, row) for sid, source, s in items for row in s.expand_rows()]  # each: one per row
@@ -1101,6 +1116,8 @@ class LeanQA:
         if not options.get("only_changed") or not paths or unmapped or keep:
             return items
         crawl = {"start": paths, "max_pages": len(paths) + 2, "depth": 0, "use_routes": False}
+        serverlock.log(self.settings.home, f"run of {project['id']}: only_changed, so only the {len(paths)} page(s) "
+                       f"the changed files map to are tested: {', '.join(paths[:8])}")
         focused = [
             Scenario.from_dict({"name": "Changed pages", "tags": ["changed"], "steps": [{"crawl": crawl}, {"fuzz_forms": {"max_forms": 4}}]}),
             Scenario.from_dict({"name": "Changed pages on a phone", "viewport": "mobile", "tags": ["changed"],
@@ -1320,10 +1337,12 @@ class LeanQA:
     def _set_status(self, run_id: str, project_id: str, status: str, **values: Any) -> None:
         ctx = self.contexts.get(run_id)
         if ctx is not None:  # time spent waiting for a person or the agent is not counted as work
-            if status.startswith("waiting_") or status == "paused":
-                ctx.progress.pause()
+            if status in WAIT_REASONS:
+                ctx.progress.pause(WAIT_REASONS[status])
             else:
-                ctx.progress.resume()
+                ended = ctx.progress.resume()
+                if ended is not None and ended[0] > 1:
+                    ctx.log(f"waited {ended[0]:.0f}s for {ended[1] or 'an answer'}; not counted as testing time")
                 if status in PROGRESS_PHASES:
                     ctx.progress.set_phase(PROGRESS_PHASES[status])
         self.db.update("runs", run_id, {"status": status, **values})
@@ -1729,6 +1748,13 @@ class LeanQA:
         """A container from a different compose project that publishes this URL's port."""
         if not project.get("path") or urlsplit(url).hostname not in ("localhost", "127.0.0.1", "0.0.0.0"):
             return None
+        wordpress = (project.get("analysis") or {}).get("wordpress") or {}
+        if wordpress.get("kind") in ("plugin", "theme"):
+            # A plugin or theme checkout holds no compose file of the site: the site always runs elsewhere.
+            serverlock.log(self.settings.home, f"check_target of {project.get('id', '?')}: not looking for another "
+                           f"project's container at {url}: the site of a WordPress {wordpress['kind']} lives in "
+                           "another compose project by design")
+            return None
         if not (await self.docker.available())[0]:
             return None
         return await self.docker.port_owner(launcher.url_port(url), project["path"])
@@ -1737,6 +1763,10 @@ class LeanQA:
         """Ask the model ladder for a better URL or start command; True when the project changed."""
         project = ctx.project
         if not project.get("path") or ctx.options.get("_asked_ai_for_target") or ctx.ai is None:
+            return False
+        if (project.get("settings") or {}).get("base_url_source") == "user":
+            ctx.log(f"the address {ctx.base_url} was set by the user and is kept; AI is not asked where the app "
+                    "runs", "warn")
             return False
         ctx.options["_asked_ai_for_target"] = True
         if not ctx.ai.can_ask_text(ctx.run_id):
@@ -1755,6 +1785,14 @@ class LeanQA:
         if found["suggested_command"]:
             ctx.log(f"AI suggested `{found['suggested_command']}`, which LeanQA will not run on its own", "warn")
         ctx.log(f"AI says the app runs at {found['base_url']}: {found['reason']}")
+        new_command = bool(found["start_command"]) and found["start_command"] != project.get("start_command")
+        if found["base_url"] != ctx.base_url and not new_command:
+            # A cached or guessed answer may be stale: only an address that answers replaces the current one. (With a
+            # new start command the app is not running yet, so there is nothing to ask.)
+            seen = await launcher.probe(found["base_url"], root_expected=_serves_root(project.get("analysis") or {}))
+            if not seen.answered:
+                ctx.log(f"AI named {found['base_url']}, but nothing answers there: keeping {ctx.base_url}", "warn")
+                return False
         values = {"base_url": found["base_url"], "start_command": command,
                   "settings": {**(project.get("settings") or {}), "base_url_source": "ai"}}
         self.db.update("projects", project["id"], values)
@@ -2035,7 +2073,24 @@ class LeanQA:
 
         Precedence (the same for every side effect): 1. what leanqa.yml (or ``settings``) declares, also a "no";
         2. ``approve_side_effects`` (``auto``), for what the file leaves open; 3. an answer given before the run
-        (answer_run_setup); 4. unattended: "no"; 5. ask."""
+        (answer_run_setup); 4. unattended: "no"; 5. ask.
+
+        A question is asked and its answer announced once per run: the same kind and detail asked again gets the
+        first answer back, silently (no row, no status change, no call for attention)."""
+        ctx = self.contexts.get(run_id)
+        if ctx is None:
+            return await self._decide_permission(project_id, run_id, kind, detail, auto=auto)
+        known = ctx.permission_answers.get((kind, detail))
+        if known is not None:
+            ctx.say_once(f"permission-again|{kind}|{detail}",
+                         f"already answered in this run: {detail} \u2192 {'yes' if known else 'no'}")
+            return known
+        answer = await self._decide_permission(project_id, run_id, kind, detail, auto=auto)
+        ctx.permission_answers[(kind, detail)] = answer
+        return answer
+
+    async def _decide_permission(self, project_id: str, run_id: str, kind: str, detail: str, *,
+                                 auto: bool = False) -> bool:
         ctx = self.contexts.get(run_id)
         if ctx is None or ctx.spec is None:
             if auto:
@@ -2095,6 +2150,10 @@ class LeanQA:
                               note: str = "") -> dict[str, str] | None:
         """Pause the run until someone types the sign-in details the page asks for. ``None``: continue without."""
         ctx = self.contexts.get(run_id)
+        if ctx is not None and ctx.options.get("signin") == "skip":
+            # The caller asked for no sign-in (also without a project file): nobody is asked.
+            ctx.log(f"{url} asks to sign in; continuing without: the caller asked to skip sign-in", "info")
+            return None
         if ctx is not None and ctx.spec is not None:
             choice = ctx.decisions.get("signin") or ctx.spec.signin.on_missing
             if ctx.spec.unattended or choice == "skip" or (choice is None and ctx.spec.signin.roles):

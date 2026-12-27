@@ -8,6 +8,8 @@ Blocking (urllib); the server calls it in a thread so its own probe can be answe
 from __future__ import annotations
 
 import json
+import logging
+import shlex
 import shutil
 import socket
 import urllib.error
@@ -17,7 +19,34 @@ from typing import Any
 
 from . import agents
 
+logger = logging.getLogger("leanqa.doctor")
+
 Check = tuple[bool | None, str, str]
+
+
+def ready_command(host: str, port: int) -> str:
+    """The one line that registers LeanQA with the CLI agent for every folder (user scope), ready to paste.
+    Logged each time it is handed out, so the server log shows who was told to run it."""
+    command = shlex.join(agents.cli_agent_add_command(agents.mcp_url(host, port), "user"))
+    logger.info("%s is not registered with LeanQA for every folder: giving the command `%s`",
+                agents.BY_ID[agents.CLI_AGENT_ID].label, command)
+    return command
+
+
+def not_registered_line(host: str, port: int, project: Path, home: Path | None = None) -> str:
+    """One line for the connect reply: the CLI agent has no LeanQA entry for ``project`` (not in its user file, for
+    every folder or for this one, and not in the folder's own project file), with the command to paste. Empty when
+    it has one: a folder whose project file already names LeanQA needs no hint on every connect."""
+    home = home or Path.home()
+    cli = agents.BY_ID[agents.CLI_AGENT_ID]
+    try:
+        found = agents.find_entries(project.resolve(), home)
+    except OSError:
+        return ""
+    if any(item.client.id == cli.id for item in found):
+        return ""
+    return (f"LeanQA is not registered with {cli.label}: no entry in ~/{agents.CLI_AGENT_USER_FILE} and none in this "
+            f"folder. To register it for every folder, run: {ready_command(host, port)}")
 
 
 def _probe_health(port: int) -> tuple[str, dict[str, Any]]:
@@ -91,7 +120,8 @@ def agent_checks(host: str, port: int, project: Path, home: Path | None = None, 
     if not found:
         checks.append((False, f"No agent config on this machine names {agents.NAME!r} for sessions in {project}",
                        "Register it: leanqa install-mcp (the default client writes .mcp.json in this folder; add "
-                       "--scope user for every folder), then restart the agent session."))
+                       "--scope user for every folder), then restart the agent session. Or paste this: "
+                       f"{ready_command(host, port)}"))
     for item in found:
         where = f"{item.client.label} ({item.scope}, {item.path})"
         if item.url:
@@ -121,7 +151,7 @@ def agent_checks(host: str, port: int, project: Path, home: Path | None = None, 
     cli_agent = agents.BY_ID[agents.CLI_AGENT_ID]
     if found and not any(f.client.id == cli_agent.id for f in found) and shutil.which(agents.CLI_AGENT_BINARY):
         checks.append((None, f"{cli_agent.label} is installed but has no LeanQA entry for this folder",
-                       f"leanqa install-mcp --client {cli_agent.id}"))
+                       f"leanqa install-mcp --client {cli_agent.id}, or paste this: {ready_command(host, port)}"))
     checks.append((None, "Agents read MCP servers when a session starts: after any change here, start a new session "
                          f"({cli_agent.label}: `{agents.CLI_AGENT_BINARY} mcp list` shows what it sees)", ""))
     return checks

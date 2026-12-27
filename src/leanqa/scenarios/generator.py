@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..ai.router import AiRouter
+from .intent import without_negated
 from .model import Scenario, ScenarioError, Step
 from .reference import DSL_REFERENCE
 
@@ -80,26 +81,59 @@ SMART_PACKS: dict[str, dict[str, Any]] = {
     },
 }
 
-# Words in a plain-language request -> which packs / audits answer it. Checked before any model is asked.
+# Packs only a goal can ask for, by words (they are not in SMART_PACKS: a run without a goal, and a goal that asks
+# for everything, never runs them; their checks need Chromium and are opt-in).
+OPT_IN_PACKS: dict[str, dict[str, Any]] = {
+    "offline": {
+        "name": "Works without a connection",
+        "description": "Opens the home page with the connection cut and clicks one safe control while offline: a "
+                       "service worker may serve the page, and a failed request must not break it.",
+        "tags": ["smart", "offline"],
+        "steps": [{"offline": ["/"]}],
+    },
+    "unused_code": {
+        "name": "Unused JavaScript and CSS",
+        "description": "Loads the home page with code coverage on and lists what the page downloads but never runs.",
+        "tags": ["smart", "perf"],
+        "steps": [{"unused_code": ["/"]}],
+    },
+    "memory": {
+        "name": "Memory over repeated visits",
+        "description": "Opens the home page several times and reads the JavaScript heap after each visit.",
+        "tags": ["smart", "perf"],
+        "steps": [{"memory": {"path": "/"}}],
+    },
+}
+# What a goal says when it asks for forms by name ("test the contact form validation").
+FORMS_PATTERN = r"\bforms?\b|validation|xss|inject|sanitiz|input (fields?|validation)"
+# Words in a plain-language request -> which packs / audits answer it. Checked before any model is asked, on the
+# goal without its negated clauses (intent.without_negated: "do not fuzz forms" asks for no forms pack).
 GOAL_KEYWORDS: list[tuple[str, list[str], list[str]]] = [
     (r"accessib|a11y|wcag|screen ?reader|contrast|aria", ["keyboard"], ["a11y"]),
     (r"perform|speed|slow|fast|load time|lighthouse|web vitals|lcp|cls", ["slow"], ["perf"]),
     (r"mobile|responsive|phone|tablet|small screen|viewport", ["mobile", "tablet"], []),
-    (r"\bforms?\b|validation|xss|inject|sanitiz|input (fields?|validation)", ["forms"], []),
+    (FORMS_PATTERN, ["forms"], []),
     (r"broken link|dead link|\blinks?\b|404|not found", ["not_found"], ["links", "images"]),
     (r"\bimages?\b|picture|photo|blurry", [], ["images"]),
-    (r"\bseo\b|meta|search engine", [], ["seo"]),
+    (r"\bseo\b|meta|search engine|robots\.txt|sitemap|canonical|hreflang|open graph|json-ld", [], ["seo"]),
+    (r"\bhtml\b|markup|doctype|duplicate ids?|unclosed|deprecated (tags?|elements?)", [], ["html"]),
     (r"security|header|cookie|https|csp", [], ["security"]),
     (r"visual|regression|screenshot|pixel|looks? (different|the same)", [], ["visual"]),
     (r"i18n|rtl|translat|locali[sz]|language|encoding|unicode", [], ["i18n"]),
+    # "failed network request(s)" and "network errors" are the console check's words, not this audit's.
+    (r"(?<!failed )\bnetwork\b(?! errors?\b)(?! request\b)|(?<!failed )(?<!network )\brequests\b"
+     r"|caching|compress|gzip|brotli", [], ["network"]),
     (r"console|javascript error|js error|exception|network (error|request)|failed requests?|5\d\d", [], []),
     (r"keyboard|focus|tab order", ["keyboard"], []),
     (r"back button|reload|refresh|history", ["resilience"], []),
+    (r"offline|no connection|connection (drops?|lost)|lose the connection|\bpwa\b|service worker", ["offline"], []),
+    (r"unused|dead code|bundle size|coverage of (the )?code|code coverage", ["unused_code"], []),
+    (r"\bmemory\b|\bleak|\bheap\b", ["memory"], []),
 ]
 EVERYTHING = re.compile(r"everything|full|complete|whole|entire|all (the )?(tests|checks|pages)|smoke|sanity|regression|"
                         r"end.to.end|e2e|thorough|comprehensive|health", re.I)
 FLOW_HINT = re.compile(
-    r"log ?in|sign ?(in|up)|register|check ?out|add to cart|purchase|\bclick|\bfill|\btype\b|should (see|show|be|go|redirect)"
+    r"log[ -]?in|sign[ -]?(in|up)|register|check ?out|add to cart|purchase|\bclick|\bfill|\btype\b|should (see|show|be|go|redirect)"
     r"|verify that|make sure|\bthen\b|after (i|the user)|user can|can (i|the user)|workflow|\bflow\b|submit(s|ting)? the|creates? an?|"
     r"search for|upload|delete an?|edit an?"
     # Round 14: "a dish can be opened and added to the cart, and the cart shows it" is a journey too.
@@ -147,14 +181,15 @@ def default_scenarios(analysis: dict[str, Any]) -> list[dict[str, Any]]:
 
 # What a goal's packs are called as checks (see scenarios.scope.CHECKS); its audits have the same names there.
 PACK_CHECKS = {"keyboard": "keyboard", "slow": "slow_network", "mobile": "mobile", "tablet": "tablet",
-               "forms": "forms", "not_found": "not_found", "resilience": "nav_resilience"}
+               "forms": "forms", "not_found": "not_found", "resilience": "nav_resilience", "offline": "offline",
+               "unused_code": "unused_code", "memory": "memory"}
 
 
 def checks_for_goal(goal: str) -> list[str]:
     """The checks a plain-language goal names ("also check contrast on a phone" -> a11y, keyboard, mobile, tablet),
     for a run whose pages and checks were given exactly: the goal can add checks to it, never pages. A goal that
     asks for everything, or names nothing known, gives none."""
-    goal = (goal or "").strip()
+    goal = without_negated((goal or "").strip())  # what the goal says not to do asks for nothing
     if not goal or EVERYTHING.search(goal):
         return []
     found: list[str] = []
@@ -170,9 +205,10 @@ def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
     Returns ``(scenarios, needs_flow)``. ``needs_flow`` is true when the request also describes a
     specific user journey that only a model (or the requesting agent) can turn into steps.
     """
-    goal = (goal or "").strip()
+    asked = (goal or "").strip()
+    goal = without_negated(asked)  # "Do NOT submit any form" asks for no forms pack (round 18)
     needs_flow = bool(FLOW_HINT.search(goal))
-    if not goal or EVERYTHING.search(goal):
+    if not asked or EVERYTHING.search(goal):
         return [Scenario.from_dict(SMART_PACKS[key]) for key in SMART_PACKS], needs_flow
     packs: list[str] = []
     audits: list[str] = []
@@ -190,13 +226,53 @@ def scenarios_for_goal(goal: str) -> tuple[list[Scenario], bool]:
         label = ", ".join(audits) if audits else "console and network errors"
         scenarios.append(Scenario.from_dict({"name": f"Explore the site: {label}", "tags": ["smart", "goal"],
                                              "steps": [{"crawl": crawl}]}))
-    scenarios += [Scenario.from_dict(SMART_PACKS[key]) for key in packs]
+    scenarios += [Scenario.from_dict(SMART_PACKS.get(key) or OPT_IN_PACKS[key]) for key in packs]
     if not scenarios and not needs_flow:
         # A goal that names nothing known audits the page it points at, not the whole site (round 14: a goal
         # about one storefront became "Explore every page"). The full audit is for an empty goal.
         log.info("goal names no known check or journey: auditing the start page only")
         scenarios = [Scenario.from_dict(START_PAGE_ONLY)]
     return scenarios, needs_flow
+
+
+def pack_key(name: str) -> str:
+    """The smart pack a scenario of that name is ("" for any other)."""
+    return next((key for key, pack in {**SMART_PACKS, **OPT_IN_PACKS}.items() if pack["name"] == name), "")
+
+
+def pack_dropped(origin: str, skipped: list[str]) -> bool:
+    """Is the smart pack ``origin`` the one a skipped check names?"""
+    return PACK_CHECKS.get(origin, "") in skipped
+
+
+def drop_checks(scenarios: list[Scenario], skipped: list[str]) -> list[Scenario]:
+    """The scenarios of a goal or of the default packs without the checks the caller asked to skip: the pack of a
+    skipped check goes, and a skipped page audit (or the clicking) is taken out of the crawls that remain."""
+    from .scope import PAGE_AUDITS
+
+    if not skipped:
+        return scenarios
+    kept: list[Scenario] = []
+    for scenario in scenarios:
+        key = pack_key(scenario.name)
+        if key and pack_dropped(key, skipped):
+            log.info("skip_checks: the %s pack (%s) is left out", key, PACK_CHECKS[key])
+            continue
+        first = scenario.steps[0] if scenario.steps else None
+        narrows = "clicks" in skipped or any(c in PAGE_AUDITS for c in skipped)
+        if first is not None and first.action == "crawl" and "smart" in scenario.tags and narrows:
+            value = dict(first.value or {})
+            audits = [a for a in (value.get("audits") if value.get("audits") is not None else PAGE_AUDITS)
+                      if a not in skipped]
+            if "clicks" in skipped:
+                value["interact"] = False
+            if not audits and not value.get("interact") and "goal" in scenario.tags:
+                log.info("skip_checks: %r is left out, nothing but a visit would remain", scenario.name)
+                continue
+            value["audits"] = audits
+            first.value = value
+        kept.append(scenario)
+    return kept
 
 
 def goal_addresses(goal: str) -> list[str]:
@@ -298,7 +374,9 @@ async def plan_with_ai(router: AiRouter, project: dict[str, Any], goal: str, *, 
         "Rules: only user journeys (the crawl and audits already run separately); use targets that exist "
         "in the application description when possible; 3-10 steps each; end with an assertion; assert only text "
         "the application description shows, and for an amount check the number and the name as separate "
-        "expect_text steps (the app may write “40 × Kebab” where you would write “Kebab x40”).\n"
+        "expect_text steps (the app may write “40 × Kebab” where you would write “Kebab x40”). "
+        "Never assert text inside a collapsed, hidden or not-yet-opened part of a page before the step that opens "
+        "it, and assert an address as it is after redirects, not the one you opened.\n"
         'Answer with JSON only: {"scenarios": [{"name": "...", "steps": [...]}]}'
     )
     answer = await router.ask_text(

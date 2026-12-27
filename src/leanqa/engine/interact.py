@@ -25,7 +25,7 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Dialog, Locator, Page
 
-from . import human, js, overlays, unlock
+from . import human, js, overlays, sidefx, unlock
 from .checks.monitor import PageMonitor
 from .context import RunContext, url_key, url_pattern
 from .netwatch import NetWatch
@@ -49,6 +49,7 @@ RESULTS = {
     "changed": "changed the page", "native": "showed a browser dialog", "tab": "opened a new tab",
     "nothing": "did nothing", "failed": "could not be clicked",
     "refetched": "asked the server again; nothing on the page changed",
+    "blocked": "tried to change data; the request was held back",
 }
 
 
@@ -107,6 +108,12 @@ def choose(controls: list[dict[str, Any]], ctx: RunContext, base: str,
             risky.append(control)
             keys.add(key)
             continue
+        if control.get("writes") and not sidefx.approved(ctx):
+            # The label says clicking it changes data (Mark done, Dismiss, Send...) and nobody approved side effects:
+            # not clicked at all. allow_destructive does not unlock these, only approval does (round 18).
+            _left_alone_by_label(ctx, control, key)
+            keys.add(key)
+            continue
         if _sends_nothing(ctx) and (control["sig"] in ctx.writing_controls
                                            or CHAT_CONTROL.search(control.get("label") or "")):
             # Forms are not to be filled (declined, or a read-only goal): a chat launcher or a control that already
@@ -125,6 +132,29 @@ def choose(controls: list[dict[str, Any]], ctx: RunContext, base: str,
         keys.add(key)
         plan.append(control)
     return plan[:PAGE_BUDGET], risky
+
+
+def _left_alone_by_label(ctx: RunContext, control: dict[str, Any], key: str) -> None:
+    """A control whose label says it changes data is set aside on a run without approval: said once per control,
+    counted, and named in one notice for the run."""
+    label = control.get("label") or ""
+    if not ctx.say_once(f"left-alone|{key}", f"left alone {describe(control)}: its label says it changes data, and "
+                        f"{sidefx.NOT_APPROVED}"):
+        return
+    _count(ctx, sidefx.LEFT_ALONE_COUNT)
+    ctx.left_alone_writes += 1
+    if label and label not in ctx.left_alone_labels and len(ctx.left_alone_labels) < 40:
+        ctx.left_alone_labels.append(label)
+    shown = ", ".join(f"«{name}»" for name in ctx.left_alone_labels[:8])
+    more = f" and {ctx.left_alone_writes - 8} more" if ctx.left_alone_writes > 8 else ""
+    detail = (f"Buttons whose label says they change data were not clicked: {shown}{more}. Side effects were not "
+              "approved, so LeanQA's own exploring clicks change nothing in the app. approve_side_effects=true (or "
+              "answering yes to the forms permission) lets LeanQA click them.")
+    known = ctx.notices.get("writes-not-approved")
+    if known is None:
+        ctx.notice("writes-not-approved", "Buttons that change data were not clicked", detail, level="info")
+    else:
+        known["detail"] = ctx.redact(detail)[:2000]  # the notice names the labels met so far
 
 
 def _list_item(control: dict[str, Any]) -> bool:
@@ -180,7 +210,9 @@ async def explore_page(page: Page, ctx: RunContext, monitor: PageMonitor, *,
         return 0
     base = page.url
     allow_destructive = bool(ctx.project_settings.get("allow_destructive"))
-    plan, risky = choose(await discover(page, ctx.scope.get("selector") or None), ctx, base, allow_destructive)
+    controls = await discover(page, ctx.scope.get("selector") or None)
+    plan, risky = choose(controls, ctx, base, allow_destructive)
+    held = not sidefx.approved(ctx) and any(c.get("writes") and not c.get("submit") for c in controls)
     try:
         modal = await page.evaluate(js.OPEN_MODAL)
     except Exception:
@@ -189,7 +221,8 @@ async def explore_page(page: Page, ctx: RunContext, monitor: PageMonitor, *,
         _note_modal(ctx, base, modal)
         plan = [c for c in plan if c.get("region") == "dialog"]
     ctx.cover(base, "clicks", "done" if plan else "skipped",
-              "" if plan else ("only controls that look destructive were found" if risky else
+              "" if plan else ("only controls that change data or look destructive were found" if held else
+                               "only controls that look destructive were found" if risky else
                                "no clickable control was found"))
     for control in risky:
         ctx.acted.add(key_of(control, base))
@@ -263,6 +296,8 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
     net_mark = net.mark()
     url_before = page.url
     writes_before = _data_writes(ctx)
+    pending_before = len(monitor.pending)
+    blocked_before = len(ctx.blocked_writes)
     note = ""
     try:
         await page.evaluate(js.WATCH_START, None if control.get("frame") else f'[data-leanqa-act="{control["id"]}"]')
@@ -278,24 +313,30 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
     scroll_before = await _scroll(page)
     await page.wait_for_timeout(120)
     still = abs(await _scroll(page) - scroll_before) < 2  # a page still scrolling by itself says nothing
+    ctx.exploring_click = label  # the network guard holds back a write this click starts, unless approved
     try:
-        await locate(page, control).click(timeout=3000, no_wait_after=True)
-    except Exception as exc:
-        ctx.action = ""
-        reason = str(exc).splitlines()[0][:200]
-        if "intercepts pointer events" in str(exc):
-            await _report_covered(page, ctx, control, base, label, str(exc))
-        _record(ctx, base, control, "failed", reason)
-        return "failed"
-    _count(ctx, "clicked")
-    await _settle(page, ctx=ctx)
-    # Every xhr/fetch the click started, GETs too, waited for until answered: a "Today" button that asks for the
-    # same data again did send a request, even if the page looks the same afterwards.
-    fetched = await net.settle(net_mark, grace_ms=250, timeout_ms=4000)
+        try:
+            await locate(page, control).click(timeout=3000, no_wait_after=True)
+        except Exception as exc:
+            ctx.action = ""
+            reason = str(exc).splitlines()[0][:200]
+            if "intercepts pointer events" in str(exc):
+                await _report_covered(page, ctx, control, base, label, str(exc))
+            _record(ctx, base, control, "failed", reason)
+            return "failed"
+        _count(ctx, "clicked")
+        await _settle(page, ctx=ctx)
+        # Every xhr/fetch the click started, GETs too, waited for until answered: a "Today" button that asks for the
+        # same data again did send a request, even if the page looks the same afterwards.
+        fetched = await net.settle(net_mark, grace_ms=250, timeout_ms=4000)
+    finally:
+        ctx.exploring_click = ""
     try:
         watch = await page.evaluate(js.WATCH_STOP)
     except Exception:
         watch = {"changes": 0}
+    if len(ctx.blocked_writes) > blocked_before:
+        return await _held_back(page, ctx, monitor, control, base, label, blocked_before, pending_before)
     seen = monitor.since(mark)
     if _sends_nothing(ctx) and _data_writes(ctx) > writes_before:
         ctx.writing_controls.add(control["sig"])
@@ -350,6 +391,34 @@ async def try_control(page: Page, ctx: RunContext, monitor: PageMonitor, control
     _record(ctx, base, control, result, note)
     ctx.action = ""
     return result
+
+
+async def _held_back(page: Page, ctx: RunContext, monitor: PageMonitor, control: dict[str, Any], base: str,
+                     label: str, blocked_before: int, pending_before: int) -> str:
+    """The click tried to send a write on a run without approval and the network guard stopped it. The control is
+    not clicked again, what the aborted request caused (console errors, a failed request) is not reported, and the
+    page is opened afresh to leave any error state the page showed."""
+    held = ctx.blocked_writes[blocked_before:]
+    sent = ", ".join(f"{b['method']} {b['path']}" for b in held[:3])
+    ctx.writing_controls.add(control["sig"])
+    await page.wait_for_timeout(150)  # the page's own handling of the aborted request (a console error) arrives now
+    if len(monitor.pending) >= pending_before:
+        dropped = len(monitor.pending) - pending_before
+        del monitor.pending[pending_before:]
+        if dropped:
+            ctx.log(f"{dropped} finding(s) that followed the held-back request of {label} were not reported")
+    for entry in held:  # it never reached the app: not a write the run made
+        for write in reversed(ctx.writes):
+            if write["method"] == entry["method"] and write["path"] == entry["path"] and write["status"] is None:
+                ctx.writes.remove(write)
+                break
+    _count(ctx, sidefx.BLOCKED_COUNT)
+    ctx.log(f"{label} tried to send {sent}; {sidefx.NOT_APPROVED}, so the request was held back and the control "
+            "is not clicked again in this run")
+    _record(ctx, base, control, "blocked", f"it tried to send {sent}; {sidefx.NOT_APPROVED}")
+    ctx.action = ""
+    await back_to(page, ctx, base)
+    return "blocked"
 
 
 COVER_HTML = re.compile(r"(<[a-zA-Z][^>]*>)[^\n]*?intercepts pointer events")
@@ -700,7 +769,8 @@ async def _complete_box(page: Page, ctx: RunContext, monitor: PageMonitor, root:
             return False, False
         if overlay.get("inputs") and not await forms.forms_allowed(ctx):
             # Filling the box's fields can submit them (Enter in a field): not without consent.
-            ctx.log(f"«{gate['label']}» waits for fields in {where}; left alone, because submitting data was not allowed")
+            ctx.say_once("forms-declined", f"«{gate['label']}» waits for fields in {where}; left alone, because "
+                         "submitting data was not allowed (said once; the coverage lists each page)")
             ctx.cover(base, "forms", "skipped", f"a form in the dialog opened by {describe(opener_control)} was left "
                       "alone: submitting test data was not allowed")
             return False, False
@@ -711,7 +781,8 @@ async def _complete_box(page: Page, ctx: RunContext, monitor: PageMonitor, root:
             return False, True
         _count(ctx, "gates_opened")
         if not await forms.forms_allowed(ctx):
-            ctx.log(f"«{gate['label']}» is usable now; not pressed, because submitting data was not allowed")
+            ctx.say_once("forms-declined", f"«{gate['label']}» is usable now; not pressed, because submitting data "
+                         "was not allowed (said once; the coverage lists each page)")
             return False, False
         if overlays.NEVER_CLICK.search(gate.get("label") or "") or unlock.DANGER.search(gate.get("label") or ""):
             ctx.log(f"«{gate['label']}» is usable now; not pressed, because it looks destructive")

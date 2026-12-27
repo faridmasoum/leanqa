@@ -103,7 +103,7 @@ Each role names environment variables, never values. A file that contains a valu
 | `login_url` | Sign-in page, for example `/login` or `/wp-login.php`. |
 | `check_url` | A page only this role can open; used to confirm the sign-in worked. |
 | `cookie_command` | A command printing the role's session cookies: signs in without a password. `{user}` is `cookie_user`. |
-| `via` | `wp-cli`: the built-in WordPress cookie recipe for `cookie_user` (through `commands.wp`). |
+| `via` | `wp-cli`: the built-in WordPress cookie recipe for `cookie_user` (through `commands.wp`). It implies WordPress's `login_url` and `check_url`, so `preset: wordpress` is not needed for it. |
 | `cookie_user` | The account's login name (not a secret) a cookie command signs in as. |
 
 Where the values come from, first match wins:
@@ -238,6 +238,29 @@ Every route that was not tested gets a reason: `needs_signin`, `needs another ro
   from what the issue is and where, so the same problem keeps its id from run to run.
   A run with nothing new answers in a few lines.
 - `report.min_severity` keeps lower findings out of the default answer; `list_issues` still shows them.
+
+## Speed budgets
+
+```yaml
+budgets:                # every key is optional
+  lcp_ms: 2500
+  fcp_ms: 1800
+  inp_ms: 200           # judged only on a page where something was clicked or typed
+  tbt_ms: 300
+  cls: 0.1
+  ttfb_ms: 800
+  transfer_kb: 1500
+  requests: 80
+  js_kb: 400            # bytes of script on the wire, from the run's request log (capture_network not off)
+  paths:                # other limits for pages whose path matches a glob
+    "/checkout*": {lcp_ms: 3000}
+```
+
+A value over its budget is a medium `perf` issue ("Over the LCP budget", "Over the page weight budget", ...) that
+names the value, the budget and where the budget comes from. A budget replaces LeanQA's own threshold for that
+metric on that page. Timings are measured again and are `info` on a busy machine or a development server, as the
+built-in ones are. An unknown key under `budgets` (or under a `paths` entry) is refused with the list of valid keys.
+See [checks](checks.md#budgets).
 
 ## Testing only what changed
 

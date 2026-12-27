@@ -111,14 +111,15 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_no_failures: [/public/v1, /api/shop/*/live]` | Fails when a request to one of these addresses answered 400 or more, or got no answer at all, since the scenario started, and lists them. A path also matches everything under it; `*` matches one part. `{paths: [...], since: step}` looks only since the step before. |
 | `wait_for: TARGET` | Wait until the element is visible. `wait_for: {url: /dashboard}` waits for the address instead (the same as `wait_until: {url: /dashboard}`). |
 | `screenshot: name` | Save a screenshot as an artifact of the run. |
+| `inspect: name` | Save what the page is made of as files of the run: cleaned markup, visible text, the accessibility outline, speed numbers, the names and sizes (never the values) of cookies and storage keys, and a screenshot. `{name, parts: [html, text, outline, perf, storage, screenshot]}` saves only the parts named. It only reads the page. The MCP tool `inspect_page` runs this step on one address; `get_artifact` reads the files. |
 
 ### Assertions
 
 | Step | Passes when |
 |---|---|
-| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). When the only match is a message the scenario itself typed (a chat that echoes the visitor's line), the step waits for the app to write it too; if it never does, the step passes as **weak evidence**, said in its note and as a run notice. Check for a text only the app writes, or use `within` and `last`. In a journey a model planned (tag `ai`), the same words and numbers in another order or format also pass (`Kebab x40` / `40 × Kebab`), said in the note; with nothing like it the check fails as an *unverified expectation*. |
+| `expect_text: "words"` | The text is visible on the page (case-insensitive "contains"). When the only match is a message the scenario itself typed (a chat that echoes the visitor's line), the step waits for the app to write it too; if it never does, the step passes as **weak evidence**, said in its note and as a run notice. Check for a text only the app writes, or use `within` and `last`. In a journey a model planned (tag `ai`), the same words and numbers in another order or format also pass (`Kebab x40` / `40 × Kebab`), said in the note; with nothing like it the check fails; unless it has held before (earlier in this run or in an earlier run of the project), it is filed as an *unverified expectation* (see [Scenarios a model wrote](#scenarios-a-model-wrote)). Text inside a collapsed, hidden or not yet opened part of the page is not shown: assert it after the step that opens that part. Text inside a text field or textarea (or a message box being typed in) does not count; use `expect_value` for it. |
 | `expect_no_text: "words"` | The text is not on the page. Waits up to `step_timeout_ms` for it to go, so put it after the step that removes it; a text that has not appeared yet passes at once. `{text: "words", stable_ms: 500}` requires it to stay gone for 500 ms (`expect_hidden` takes `stable_ms` too). |
-| `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. |
+| `expect_url: /part` | The address contains `/part`. Use `re:REGEX` for a regular expression. The check waits for a client-side redirect to finish. If the address it expects is one the app redirects away from, the failure says "the app redirects /a to /b" and counts as a scenario problem, not an app defect, whoever wrote the scenario. Assert the address as it is after redirects. |
 | `expect_title: "words"` | The page title contains the words (`re:` works here too). |
 | `expect_visible: TARGET` | The element is visible. A widget host of no size (`#chat-root` with a fixed launcher inside its shadow root) counts as visible when its content is shown. When an element exists but is not drawn, the failure says so and why. |
 | `expect_hidden: TARGET` | The element is hidden or absent. |
@@ -126,6 +127,10 @@ Paths are relative to the project URL. Every action below comes from the scenari
 | `expect_count: {target: TARGET, value: 3}` | Exactly 3 elements match. |
 | `expect_status: 403` | The last page opened (or `request` sent) answered this status, or one of a list. |
 | `expect_response: {url: /api/login, method: POST, status: 422}` | The page made that request and got that answer, e.g. a form refused with 422 (`status` may be a list, `url` may hold `*` and `?name=value` parameters that must be sent, `method` is optional; `expect_request` and `path` are other names for the step and for `url`). When it fails, the message quotes the start of the last answer's body. Declared answers are expected from the scenario's first step, so a form refused on purpose is not reported as a failed request. |
+| `expect_cookie: {name: session, secure: true, http_only: true, same_site: Lax}` | The browser holds a cookie with that name and those attributes. Also `value` (exact), `contains`, `domain` (the cookie's domain, a leading dot does not matter). `absent: true` (with `name`, optionally `domain`) passes only when no such cookie is set. A bare name checks only that it is set. Waits up to `step_timeout_ms` for a cookie the page sets after loading. A failure lists the cookie names that are set and, for a cookie that is there, what differs; the value of a cookie that is HttpOnly or whose name looks like a session, token or key is never quoted. |
+| `expect_storage: {key: theme, value: dark, kind: local}` | A `localStorage` (`kind: local`, default) or `sessionStorage` (`kind: session`) key holds the value. A stored text that is JSON is compared as JSON: `value: {cart: {count: 2}}` needs those keys with those values (more keys may exist), `value: 3` equals the text `3`, `value: true` equals `true`. Also `contains` (substring) and `absent: true`. A failure lists the keys that are there. |
+| `expect_no_console_errors: true` | Fails when the page logged console errors or threw uncaught exceptions since it was opened (or since the previous `expect_no_console_errors`), and quotes them with the script address. `{ignore: ["ResizeObserver loop"]}` leaves out messages that hold one of the texts. Failed-to-load-resource messages count (the address and status are in the text); requests LeanQA's own network guard blocked do not. Errors logged while LeanQA runs its own probes do not count. |
+| `expect_download: {click: TARGET, name: "report-*.csv", min_bytes: 1, max_bytes: 5000000, type: csv}` | Click the control and wait for the browser to download a file. Checks the file name (a glob, case-insensitive), the size in bytes, and the type: an extension (`csv`, `.pdf`) or a content type (`text/csv`, `image/*`; the answer's `Content-Type` when the page made one, else the one the file name suggests). The file is saved in the run's folder and listed with the step. A failure names the file that came (name, size, type) or says no download started. It is a click: in a scenario a model wrote, a control whose label says it changes data is not pressed without approval. |
 
 Waiting assertions retry until the step timeout (`LEANQA_STEP_TIMEOUT_MS`, default 8000 ms; per project or
 per run with the `step_timeout_ms` setting). `wait` and `wait_until` have their own limits above and are not
@@ -177,6 +182,52 @@ the request again until it comes:
 below 400), `timeout_ms` (default 60000, at most 300000) and `every_ms` (default 2000). It retries only GET and
 HEAD; any other method needs `resend: true` in it, because each try sends the write again. The step's note says
 how many tries it took.
+
+### A code or link from a test mailbox
+
+A sign-up, a password reset or a two-step sign-in sends a message with a one-time code or a link. A `mailbox` step
+reads it from a local [Mailpit](https://mailpit.axllent.org) (or MailHog) and keeps it for the steps after it:
+
+```yaml
+- fill: {target: {label: Email}, value: qa-user@example.test}
+- click: {role: button, name: Send code}
+- mailbox: {to: qa-user@example.test, subject: "Your code", pick: code, save_as: otp}
+- fill: {target: {label: Code}, value: "${otp}"}
+```
+
+`pick: code` takes the first 4 to 8 digit number in the message (`pattern` is a regular expression instead; its first
+group is the code). `pick: link` takes the first `http(s)` link, in the text or an `href` (`pattern` picks the first
+link it matches, e.g. `/verify`). `to` and `subject` are case-insensitive "contains"; the newest message that matches
+both is used, so give each run its own address or subject, because an older message that matches is read too. The
+step waits up to `timeout_ms` (default 10000, at most 300000) for the message. `url` is the mailbox's address
+(default `http://127.0.0.1:8025`); the API of Mailpit (`/api/v1/messages`) or MailHog (`/api/v2/messages`) is found
+by itself. The step only reads (GET) and only a mailbox on this machine (`127.0.0.1`, `localhost`) or the address
+in the project setting `mailbox_url`: a public mail service is never contacted. The saved value is masked in every
+report. A failure says which messages were there (subject and recipient of the newest few). With no mailbox
+answering, the step fails as an environment problem.
+
+### Text that is only drawn in pixels
+
+A banner image, a chart or a canvas has words that are not in the page's markup, so `expect_text` cannot see them.
+`expect_image_text` takes a picture of a target (or of the visible page) and reads it:
+
+```yaml
+- expect_image_text: "Summer sale 40%"
+- expect_image_text: {text: "Order failed", target: {css: "#status-canvas"}}
+- expect_image_text: {text: "Sold out", target: {css: .banner}, absent: true}
+```
+
+The comparison ignores case and extra spaces. `contains` is true by default; `contains: false` needs everything read
+to equal `text`; `absent: true` needs the words not to be read. `min_score` (0 to 1, default 0.5) is how sure the
+reader must be of a line. The picture is read by local OCR first (`pip install 'leanqa[ocr]'`: free, on this
+machine), then by a vision model, then by the connected agent if it can view images; the scenario asked for the
+reading, so a model may be used when there is no local OCR. A failure quotes the first 300 characters that were read
+and says which reader read them. When nobody can read the picture (no extra, no model, no agent) the step fails as
+an environment problem with the reason, not as an app defect.
+
+A failed step also reads its own failure screenshot with local OCR only (never a model, so it stays free) and lists
+the lines that are on the screen but not in the page's markup as `screen_text` in the step's record, and in the
+failure message ("Text on screen that is not in the page's markup: ..."). Without the extra nothing is added.
 
 ### Shell commands
 
@@ -236,6 +287,15 @@ A scenario whose last click, fill, select or press is not followed by a check (`
 `wait_for`) ends as **incomplete**: it ran, but nothing confirmed what that action should lead to. It does not fail
 the run; the report counts it apart ("1 incomplete"). Each result lists the checks that ran (`checks`).
 
+### Scenarios a model wrote
+
+A check that a model wrote, in a journey LeanQA planned from a goal, is judged differently from one you wrote.
+When it fails, it is an app defect only if the same check has held before, earlier in the run or in an earlier run
+of the project. Otherwise it is an **unverified expectation**: the issue is titled `Unverified expectation in
+scenario "…" (step N)`, has `details.unverified = true` and cause `scenario`, and counts in the run's summary
+(`unverified_expectations`) and report (a line starting `UNVERIFIED:`). A check that held before and fails now says
+`(this expectation held before: …)` and is the app's. Scenarios you write yourself are not affected.
+
 ### Fields inside iframes and Stripe test payments
 
 A target may name a frame: `fill: {target: {label: Card number, frame: js.stripe.com}, value: "4242..."}`
@@ -257,11 +317,15 @@ badge); anything else is refused before a digit is typed. A decline is reported 
 | Step | What it does |
 |---|---|
 | `crawl: {max_pages: 25, depth: 3}` | Visit every reachable page of the same origin (breadth first, starting from the current page and the project's known routes) and audit each one. Optional: `audits: [...]` to limit the audits, `start: [/a, /b]` extra start pages, `use_routes: false`. Logout, delete and download links are not followed; at most 3 pages per URL pattern (`/product/1`, `/product/2`, ...). |
-| `audit: [a11y, perf, layout, images, links, seo, security, i18n, visual]` | Audit the current page now (all audits if no list is given). |
+| `audit: [a11y, perf, layout, images, links, seo, security, i18n, visual, network]` | Audit the current page now (all audits if no list is given). |
 | `fuzz_forms: {max_forms: 8}` | Submit every form empty, with invalid values, with hostile and international text, and with a double click. Asks permission first. |
 | `keyboard_nav` | Press Tab through the page like a keyboard-only user. |
 | `not_found` | Open an address that cannot exist and check the answer. |
 | `slow_network` | Load the page on an emulated slow connection (about 400 kbit/s, 400 ms latency). |
+| `throttle: slow-3g` | Slow the network and CPU for the rest of the scenario (until the next `throttle` or its end, when everything is reset): `slow-3g`, `fast-3g`, `slow-4g`, `offline`, `none`; or `{network: slow-4g, cpu: 4}` (cpu is a slowdown from 1 to 20), or `{latency_ms: 300, down_kbps: 800, up_kbps: 300, cpu: 6}`. Chromium. See [checks.md](checks.md#conditions-throttle-offline). |
+| `offline: [/pricing]` | Open each page with the connection cut (a service worker may serve it; otherwise an info note), then click one safe control while offline: the page must not break. No list: the open page. |
+| `unused_code: [/]` | Load each page with code coverage on and report JavaScript and CSS of the page's own host that is loaded but never runs (Chromium). |
+| `memory: {path: /list, rounds: 5, mode: spa}` | Open a page again and again (or, with `mode: spa`, click its first safe control) and read the JavaScript heap after each visit: does it keep growing? Rounds 1 to 10 (Chromium). |
 | `nav_resilience` | Back, forward and reload in the middle of a journey. |
 | `ask_agent: {kind: db_query, question: "..."}` | Hand one check to the coding agent that started the run (a database query after an order, a seeder, a command), within the capabilities it declared. See [protocol.md](protocol.md). |
 
@@ -445,6 +509,8 @@ and limits: [`src/leanqa/extension/README.md`](../src/leanqa/extension/README.md
 
 No lock-in: `GET /api/projects/{id}/export.py` returns every scenario of a project as a pytest file
 that uses only Playwright. Smart steps have no Playwright equivalent and become comments.
+`expect_cookie`, `expect_storage` and `expect_download` are exported as Playwright code; `expect_no_console_errors`,
+`expect_request`, `expect_response`, `expect_image_text` and `mailbox` have none and become comments.
 
 ```python
 """Exported from LeanQA. Run with: pip install pytest-playwright && pytest"""

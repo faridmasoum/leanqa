@@ -36,6 +36,8 @@ const eventKey = (e: LiveEvent) => `${e.type}|${e.ts}`;
 const ORIGINS: [IssueOrigin | "all", string][] = [
   ["own", "The project's"], ["third_party", "Third-party"], ["site", "Site"], ["all", "All"],
 ];
+// Statuses in which the run waits for a person or the agent: its time is not testing time.
+const WAITING: string[] = ["waiting_signin", "waiting_permission", "waiting_agent", "paused"];
 const TERMINAL_SCENARIO = ["passed", "failed", "incomplete", "interrupted", "skipped", "cancelled", "healed"];
 
 function deriveScenarios(planned: string[], events: LiveEvent[], results: Result[]): ScenarioView[] {
@@ -256,7 +258,7 @@ function Summary({ run }: { run: RunDetail }) {
     ["Scenarios", <><span className="text-emerald-700 dark:text-emerald-400">{s.scenarios.passed} passed</span>{s.scenarios.failed > 0 && <span className="text-red-700 dark:text-red-400"> · {s.scenarios.failed} failed</span>}<span className="text-faint"> of {s.scenarios.total}</span></>],
     ["Pages visited", num(s.pages)],
     ...(s.actions?.clicked ? [["Clicked", <>{num(s.actions.clicked)} <span className="text-faint">({num(s.actions.dialogs ?? 0)} dialogs, {num(s.actions.forms ?? 0)} forms{s.actions.skipped ? `, ${num(s.actions.skipped)} left alone` : ""})</span></>] as [string, ReactNode]] : []),
-    ["Duration", duration(s.duration_ms)],
+    ["Duration", s.waited_ms ? <>{duration(s.active_ms ?? s.duration_ms)} <span className="text-faint">testing · {duration(s.waited_ms)} waiting</span></> : duration(s.duration_ms)],
     ["AI calls", s.ai ? <>{num(s.ai.calls)} <span className="text-faint">({num(s.ai.cached)} cached)</span></> : "0"],
     ["AI cost", usd(s.ai?.cost_usd)],
   ];
@@ -327,6 +329,8 @@ function RunViewPage({ originFilter, setOriginFilter }: {
 
   const applyDetail = useCallback((detail: RunDetail) => {
     setRun(detail);
+    // A fresher measure than the last tick: a wait that began since then is in it.
+    if (detail.progress) setLiveProgress(detail.progress);
     setIssues((current) => {
       const map = new Map(current.map((i) => [i.id, i]));
       for (const i of detail.issues) map.set(i.id, i);
@@ -382,7 +386,7 @@ function RunViewPage({ originFilter, setOriginFilter }: {
     switch (event.type) {
       case "run.status":
         setRun((r) => (r ? { ...r, status: event.status, summary: event.summary ?? r.summary, error: event.error ?? r.error } : r));
-        if (!isActive(event.status) || event.status === "running" || event.status === "starting") void refreshDetail();
+        if (!isActive(event.status) || event.status === "running" || event.status === "starting" || WAITING.includes(event.status)) void refreshDetail();
         break;
       case "issue":
         setIssues((list) => (list.some((i) => i.id === event.issue.id) ? list : sortIssues([...list, event.issue])));
@@ -486,6 +490,23 @@ function RunViewPage({ originFilter, setOriginFilter }: {
   const paused = run.status === "paused" ? run.paused ?? null : null;
   const started = run.started_at;
   const elapsedMs = started ? ((run.finished_at ?? (active ? now / 1000 : started)) - started) * 1000 : 0;
+  // Testing time and waiting time (for a sign-in, a permission, the coding agent, a pause) are told apart: while the
+  // run waits the testing figure stands still and the waiting one ticks.
+  const waiting = active && WAITING.includes(run.status);
+  let testingMs = elapsedMs;
+  let waitedMs = 0;
+  if (!active) {
+    waitedMs = run.summary?.waited_ms ?? 0;
+    testingMs = run.summary?.active_ms ?? elapsedMs;
+  } else if (waiting && measured) {
+    testingMs = measured.elapsed_s * 1000;
+    waitedMs = Math.max(elapsedMs - testingMs, 0);
+  } else {
+    waitedMs = (measured?.waited_s ?? 0) * 1000;
+    testingMs = Math.max(elapsedMs - waitedMs, 0);
+  }
+  const waitingReason = measured?.waiting_for || (run.status === "paused" ? "paused" : "");
+  const waitingLabel = !waiting ? "Waiting" : waitingReason === "paused" ? "Paused" : `Waiting for ${waitingReason || "an answer"}`;
   const isLoad = run.options?.kind === "load";
   const isOpen = (s: ScenarioView) => toggled[s.key] ?? (s.status === "running" || s.status === "failed");
 
@@ -512,7 +533,14 @@ function RunViewPage({ originFilter, setOriginFilter }: {
             <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted">
               <span className="font-mono">{run.id}</span>
               <span>Started <Time ts={run.started_at ?? run.created_at} /></span>
-              <span>Elapsed <span className="tabular-nums">{started ? duration(elapsedMs) : "–"}</span></span>
+              {started && waitedMs > 0 ? (
+                <span data-testid="run-times">
+                  Testing <span className="tabular-nums">{duration(testingMs)}</span>
+                  {" · "}{waitingLabel} <span className="tabular-nums" data-testid="run-waited">{duration(waitedMs)}</span>
+                </span>
+              ) : (
+                <span>Elapsed <span className="tabular-nums">{started ? duration(elapsedMs) : "–"}</span></span>
+              )}
               {run.project?.base_url && <span dir="ltr">{run.project.base_url}</span>}
               {run.build?.label && <span dir="ltr" title="The build of the app this run tested">build {run.build.label}{run.build.same_as_previous ? " (same as the previous run)" : ""}</span>}
               {run.options?.auto_approve && <span>side effects pre-approved</span>}

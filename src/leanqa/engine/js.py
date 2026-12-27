@@ -1,5 +1,7 @@
 """JavaScript that runs inside the tested page. Kept in one place so it is easy to review."""
 
+from . import sidefx
+
 # Installed with add_init_script, so it exists in every document before page code runs.
 HELPERS = r"""
 (() => {
@@ -184,8 +186,42 @@ HELPERS = r"""
             width: Math.round(r.width), height: Math.round(r.height)}, viewport: {width: innerWidth, height: innerHeight},
             display: s.display, visibility: s.visibility, opacity: s.opacity, hidden_by: q.hiddenBy(el)};
   };
+  // The editable box a person is typing a message in (round 24): an element that is contenteditable (true or
+  // plaintext-only, itself or by an ancestor) and is, or sits in, a form or has role=textbox. What stands in it is
+  // a draft, not page content. Returns that box, else null: a bare editable region (a note, a heading) is content.
+  q.composer = (el) => {
+    let host = null;
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      const v = n.getAttribute('contenteditable');
+      if (v === null) continue;
+      const mode = v.toLowerCase();
+      if (mode === 'false') return null;
+      if (mode === '' || mode === 'true' || mode === 'plaintext-only') { host = n; break; }
+    }
+    if (!host) return null;
+    return host.closest('form') || host.getAttribute('role') === 'textbox' || host.closest('[role=textbox]') ? host : null;
+  };
+  // The text a person reads in an element: its innerText without the drafts of composer boxes in or around it.
+  q.content = (el) => {
+    if (q.composer(el)) return '';
+    let text = el.innerText || '';
+    if (!el.querySelector('[contenteditable]')) return text;
+    for (const box of el.querySelectorAll('[contenteditable]')) {
+      const draft = q.composer(box) === box ? (box.innerText || '').trim() : '';
+      if (draft) text = text.replace(draft, '');
+    }
+    return text;
+  };
+  // A control whose content is typed text: a textarea, an input that takes text (not a button, submit, checkbox...)
+  // or a composer box. A submit or button input shows its value as its label, so it is not one.
+  q.fieldEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.tagName === 'TEXTAREA') return true;
+    if (el.tagName === 'INPUT') return !/^(submit|button|reset|image|checkbox|radio|file|hidden|range|color)$/i.test(el.type || 'text');
+    return !!q.composer(el);
+  };
   // The deepest elements whose text contains the needle (whitespace and case are not compared), up to 300; null
-  // when the page's text does not contain it at all.
+  // when the page's text does not contain it at all. Text inside a composer box is a draft and is left out.
   // Open shadow roots are searched too: a widget's text is not in the page's own innerText.
   q.textLeaves = (needle) => {
     const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase();
@@ -203,7 +239,8 @@ HELPERS = r"""
     };
     if (has(document.body)) leaves([document.body]);
     for (const root of q.roots()) leaves(Array.from(root.children).filter(has).reverse());
-    return out.length ? out : null;
+    const content = out.filter((el) => !q.composer(el));
+    return content.length ? content : null;
   };
   // The text a person can read under a root (the page, or one shadow root), up to max characters: text that is
   // hidden, for screen readers only or inside a shadow root of its own is left out.
@@ -251,6 +288,25 @@ HELPERS = r"""
       .observe({ type: 'largest-contentful-paint', buffered: true });
     new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) q.cls += e.value; })
       .observe({ type: 'layout-shift', buffered: true });
+  } catch (e) {}
+  // Speed measures read by PERF. null means "the browser does not give it (yet)", never 0.
+  q.fcp = null; q.longtasks = null; q.inp = null;
+  try {
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) if (e.name === 'first-contentful-paint') q.fcp = e.startTime;
+    }).observe({ type: 'paint', buffered: true });
+  } catch (e) {}
+  try {
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) if (q.longtasks.length < 2000) q.longtasks.push({ s: e.startTime, d: e.duration });
+    }).observe({ type: 'longtask', buffered: true });
+    q.longtasks = [];
+  } catch (e) {}
+  try {
+    // Only entries of a real interaction (click, key press) have an interactionId; the slowest one is kept.
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) if (e.interactionId > 0 && e.duration > (q.inp || 0)) q.inp = e.duration;
+    }).observe({ type: 'event', buffered: true, durationThreshold: 16 });
   } catch (e) {}
   Object.defineProperty(window, '__leanqa', { value: q, enumerable: false, configurable: false });
 })();
@@ -301,7 +357,11 @@ HEAL_CANDIDATES = r"""
 PERF = r"""
 () => new Promise((resolve) => {
   const q = window.__leanqa || {};
-  setTimeout(() => {
+  const paintEntry = () => {
+    const e = performance.getEntriesByName('first-contentful-paint')[0];
+    return e ? e.startTime : null;
+  };
+  const read = () => {
     const nav = performance.getEntriesByType('navigation')[0] || {};
     const res = performance.getEntriesByType('resource');
     let bytes = nav.transferSize || 0;
@@ -311,17 +371,44 @@ PERF = r"""
       if ((r.transferSize || 0) > 300 * 1024) heavy.push({ url: r.name, kb: Math.round(r.transferSize / 1024) });
     }
     heavy.sort((a, b) => b.kb - a.kb);
+    const fcp = q.fcp != null ? q.fcp : paintEntry();
+    // Total blocking time: what long tasks kept the page from answering after the first paint (all of them when
+    // the first paint is unknown).
+    let tasks = null, taskMax = null, tbt = null;
+    if (Array.isArray(q.longtasks)) {
+      tasks = q.longtasks.length; taskMax = 0; tbt = 0;
+      for (const t of q.longtasks) {
+        taskMax = Math.max(taskMax, t.d);
+        if (fcp === null || t.s >= fcp) tbt += Math.max(t.d - 50, 0);
+      }
+    }
+    const heap = performance.memory && performance.memory.usedJSHeapSize;
     resolve({
       ttfb: Math.round(nav.responseStart || 0),
       dom_content_loaded: Math.round(nav.domContentLoadedEventEnd || 0),
       load: Math.round(nav.loadEventEnd || 0),
       lcp: Math.round(q.lcp || 0),
       cls: Math.round((q.cls || 0) * 1000) / 1000,
+      fcp: fcp === null ? null : Math.round(fcp),
+      long_tasks: tasks,
+      long_task_max: taskMax === null ? null : Math.round(taskMax),
+      tbt: tbt === null ? null : Math.round(tbt),
+      inp: q.inp ? Math.round(q.inp) : null,  // null: nothing was clicked or typed, which is not "fast"
+      js_heap_mb: heap ? Math.round(heap / 104857.6) / 10 : null,
       requests: res.length + 1,
       transfer_kb: Math.round(bytes / 1024),
       dom_nodes: document.getElementsByTagName('*').length,
       heavy: heavy.slice(0, 5),
     });
+  };
+  setTimeout(() => {
+    // A page that paints late (or never) has no first paint yet: wait a little for it, never for good.
+    const until = performance.now() + 3000;
+    const wait = () => {
+      if (q.fcp != null || paintEntry() !== null || performance.now() > until) read();
+      else setTimeout(wait, 100);
+    };
+    wait();
   }, 250);
 })
 """
@@ -366,6 +453,49 @@ IMAGES = r"""
 () => {
   const q = window.__leanqa;
   const out = [];
+  // What each file weighed on the wire, by address (the browser's own resource timing: no request of ours). An
+  // answer from another site without Timing-Allow-Origin reports 0, which means "not known", never "empty".
+  const weight = new Map();
+  for (const e of performance.getEntriesByType('resource')) {
+    const size = e.encodedBodySize || e.transferSize || 0;
+    if (size > 0) weight.set(e.name, Math.max(size, weight.get(e.name) || 0));
+  }
+  // Authored (not computed) sizes: a box that is fixed in the stylesheet or inline holds its place before the
+  // picture arrives; computed styles cannot tell that from a box the picture itself made.
+  const SIZED = /^[\d.]+(px|rem|em|vh|vw|vmin|vmax|ch|pt)$/;
+  const rules = [];
+  const collect = (list, depth) => {
+    for (const rule of list) {
+      if (rule.cssRules && depth < 3) collect(rule.cssRules, depth + 1);
+      if (!rule.style || !rule.selectorText) continue;
+      const s = rule.style;
+      const h = s.getPropertyValue('height') || s.getPropertyValue('min-height');
+      const ratio = s.getPropertyValue('aspect-ratio');
+      const pad = s.getPropertyValue('padding-bottom') || s.getPropertyValue('padding-top');
+      if (SIZED.test(h) || (ratio && ratio !== 'auto') || /%$/.test(pad)) rules.push(rule.selectorText);
+      if (rules.length > 2000) return;
+    }
+  };
+  for (const sheet of document.styleSheets) {
+    try { collect(sheet.cssRules, 0); } catch (e) { /* a sheet from another site cannot be read */ }
+  }
+  const fixed = (el) => {
+    const s = el.style;
+    if (!s) return false;
+    const h = s.getPropertyValue('height') || s.getPropertyValue('min-height');
+    const ratio = s.getPropertyValue('aspect-ratio');
+    const pad = s.getPropertyValue('padding-bottom') || s.getPropertyValue('padding-top');
+    if (SIZED.test(h) || (ratio && ratio !== 'auto') || /%$/.test(pad)) return true;
+    return rules.some((sel) => { try { return el.matches(sel); } catch (e) { return false; } });
+  };
+  const reserved = (img) => {
+    if (img.getAttribute('width') && img.getAttribute('height')) return true;
+    let node = img;
+    for (let up = 0; node && node.nodeType === 1 && up < 4; up++, node = node.parentElement) {
+      if (fixed(node)) return true;
+    }
+    return false;
+  };
   for (const img of document.images) {
     // An empty src attribute resolves to the page's own address: nothing was asked for, so nothing is broken.
     const attr = (img.getAttribute('src') || '').trim();
@@ -378,9 +508,84 @@ IMAGES = r"""
     const item = { src, selector: q.path(img), alt: img.getAttribute('alt'), w: Math.round(r.width), h: Math.round(r.height),
       nw: img.naturalWidth, nh: img.naturalHeight, complete: img.complete, visible: shown,
       hidden: q.hiddenTree(img) || (getComputedStyle(img).display === 'none') || q.clipped(img),
-      fit: getComputedStyle(img).objectFit, svg: /\.svg(\?|$)/i.test(src) || src.startsWith('data:image/svg') };
+      fit: getComputedStyle(img).objectFit, svg: /\.svg(\?|$)/i.test(src) || src.startsWith('data:image/svg'),
+      bytes: weight.get(src) || null, dpr: window.devicePixelRatio || 1,
+      top: Math.round(r.top + window.scrollY), vh: window.innerHeight,
+      loading: (img.getAttribute('loading') || '').toLowerCase(), reserved: reserved(img),
+      in_picture: !!img.closest('picture') };
     out.push(item);
     if (out.length >= 150) break;
+  }
+  return out;
+}
+"""
+
+IMAGE_LCP = r"""
+() => new Promise((resolve) => {
+  // The element the browser chose as the largest paint, when it is a picture: the buffered entry arrives at once.
+  let last = null;
+  const done = () => {
+    const el = last && last.element;
+    resolve(el && el.tagName === 'IMG' ? (window.__leanqa ? window.__leanqa.path(el) : '') : '');
+  };
+  try {
+    const watch = new PerformanceObserver((list) => { for (const e of list.getEntries()) last = e; });
+    watch.observe({ type: 'largest-contentful-paint', buffered: true });
+    setTimeout(() => { watch.disconnect(); done(); }, 120);
+  } catch (e) { resolve(''); }
+})
+"""
+
+IMAGE_TEXT = r"""
+() => {
+  const q = window.__leanqa;
+  const out = [];
+  const MIN_W = 120, MIN_H = 40;
+  const quiet = (el) => {
+    // Hidden from a screen reader on purpose: not this check's business.
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      if (node.getAttribute('aria-hidden') === 'true') return true;
+    }
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    return role === 'presentation' || role === 'none';
+  };
+  const named = (el) => ['aria-label', 'aria-labelledby', 'title'].some((a) => (el.getAttribute(a) || '').trim());
+  const control = (el) => el.closest('a[href],button,[role=button],[role=link],[onclick]');
+  const check = (el, src, kind) => {
+    if (quiet(el) || named(el) || !q.visible(el) || q.hiddenTree(el) || q.clipped(el)) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < MIN_W || r.height < MIN_H) return;
+    if (kind === 'img') {
+      if ((el.getAttribute('alt') || '').trim()) return;
+      const fig = el.closest('figure');
+      if (fig && fig.querySelector('figcaption') && (fig.querySelector('figcaption').textContent || '').trim()) return;
+    }
+    const link = control(el);
+    if (link && (named(link) || (link.innerText || '').trim() || (link !== el && link.querySelector('[aria-label]')))) {
+      return;  // the control has a name of its own: what the picture says is not what a screen reader needs
+    }
+    out.push({ kind, src, selector: q.path(el), w: Math.round(r.width), h: Math.round(r.height),
+      control: link ? (link.tagName === 'A' ? 'link' : 'button') : '', alt: el.getAttribute('alt') });
+  };
+  for (const img of document.images) {
+    const src = img.currentSrc || img.src || '';
+    if (src && !/^data:image\/svg/.test(src)) check(img, src, 'img');
+    if (out.length >= 60) return out;
+  }
+  let seen = 0;
+  for (const el of document.body.querySelectorAll('*')) {
+    if (++seen > 4000 || out.length >= 60) break;
+    if (/^(IMG|SCRIPT|STYLE|SVG|VIDEO|CANVAS|IFRAME|PICTURE|SOURCE)$/i.test(el.tagName)) continue;
+    const bg = getComputedStyle(el).backgroundImage;
+    const m = bg && bg.match(/url\(["']?([^"')]+)["']?\)/);
+    if (!m) continue;
+    if ((el.innerText || el.textContent || '').trim() || el.querySelector('img,svg,canvas,video')) continue;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'img' && named(el)) continue;
+    let src = m[1];
+    try { src = new URL(src, location.href).href; } catch (e) { continue; }
+    if (/^data:image\/svg/.test(src)) continue;
+    check(el, src, 'background');
   }
   return out;
 }
@@ -838,6 +1043,8 @@ ACTIONS = r"""
     return false;
   };
   const danger = /delete|remove|destroy|erase|\bpay\b|payment|purchase|\bbuy\b|checkout|place order|order now|unsubscribe|subscribe|install|log ?out|sign ?out|deactivate|cancel (account|subscription|order)|send (code|sms|otp)|resend|get code|supprimer|eliminar|löschen/i;
+  // Labels that say "this changes data" (Mark done, Dismiss, Send...): the same list as engine.sidefx.WRITE_LABEL.
+  const writeWord = /__WRITE_LABEL__/i;
   const SEL = 'button, input[type=button], [role=button], [role=tab], [role=menuitem], [role=menuitemradio], ' +
     '[role=menuitemcheckbox], [role=switch], [role=option], [role=treeitem], [role=link], summary, a:not([href]), ' +
     'a[href^="#"], a[href^="javascript:" i], [onclick], [aria-haspopup]:not([aria-haspopup=false]), [aria-expanded], ' +
@@ -919,6 +1126,7 @@ ACTIONS = r"""
     const r = el.getBoundingClientRect();
     out.push({ id, frame, how, tag, role, label, region, group: groupOf(el), href,
       sig: `${role}|${label.toLowerCase().replace(/\d+/g, '#')}|${region}`,
+      writes: writeWord.test(label) || writeWord.test(el.getAttribute('aria-label') || '') || writeWord.test(el.getAttribute('title') || ''),
       danger: danger.test(label) || danger.test(el.getAttribute('aria-label') || '') || danger.test(href) || devtool(el, label),
       popup: el.getAttribute('aria-haspopup') || (el.getAttribute('data-bs-toggle') || el.getAttribute('data-toggle') || ''),
       expanded: el.getAttribute('aria-expanded'), covered: covered(el), submit,
@@ -952,6 +1160,8 @@ ACTIONS = r"""
   return out;
 }
 """
+
+ACTIONS = ACTIONS.replace("__WRITE_LABEL__", sidefx.WRITE_LABEL_JS)  # one list for the browser and for Python
 
 # Status messages showing now (role=status, a polite live region: "Saved", "No results", "Signing you in"): not
 # errors, but what the app last told the person. Short ones only, newest last. A promotional banner that happens to
@@ -1005,7 +1215,7 @@ TEXT_LOOSE = r"""
   let best = '';
   for (const el of document.body.querySelectorAll('*')) {
     if (/^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT)$/.test(el.tagName)) continue;
-    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    const text = q.content(el).replace(/\s+/g, ' ').trim();
     if (!text || text.length > limit || (best && text.length >= best.length)) continue;
     const have = new Set(tokens(text));
     if (want.every((t) => have.has(t)) && q.shown(el)) best = text;
@@ -1067,9 +1277,33 @@ TEXT_BOX = r"""
 SHOWN_TEXTS = r"""
 (els) => {
   const q = window.__leanqa;
-  return els.filter((e) => q.shown(e) || Array.from(e.children).some(q.shown)).map((e) => e.innerText || '');
+  return els.filter((e) => q.shown(e) || Array.from(e.children).some(q.shown)).map((e) => q.content(e));
 }
 """
+
+# Is a text on the page only inside a form field (round 24): a textarea, a text input (its value or default) or a
+# composer box? Then a text check does not count it as shown, and its failure says so. true / false.
+TEXT_IN_FIELD = r"""
+(needle) => {
+  const q = window.__leanqa;
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase().trim();
+  needle = norm(needle);
+  if (!needle) return false;
+  for (const root of [document, ...q.roots()]) {
+    for (const el of root.querySelectorAll('textarea, input, [contenteditable]')) {
+      if (!q.fieldEl(el)) continue;
+      const own = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT';
+      const text = own ? (el.value || '') + ' ' + (el.defaultValue || '') : (el.innerText || el.textContent || '');
+      if (norm(text).includes(needle)) return true;
+    }
+  }
+  return false;
+}
+"""
+
+# Is this element a form field (see q.fieldEl)? For a lookup by Playwright's text engine, which matches a textarea
+# by its default content and a composer box by its words.
+IS_FIELD = r"""(el) => { const q = window.__leanqa; return !!(q && q.fieldEl(el)); }"""
 
 # A loading screen that is on screen right now ("" when none): something busy (aria-busy, a progress bar) or a
 # large box with no controls whose words say it is loading. Its text, so a wait can say what it waited for.

@@ -12,7 +12,7 @@ from typing import Any
 
 from .model import Scenario, statuses
 
-PAGE_AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual")
+PAGE_AUDITS = ("a11y", "perf", "layout", "images", "links", "seo", "security", "i18n", "visual", "network", "html")
 # check name -> what it covers. Console errors and failed requests are always watched on every opened page.
 CHECKS: dict[str, str] = {
     "a11y": "accessibility (axe-core): contrast, labels, roles, headings, landmarks",
@@ -20,14 +20,23 @@ CHECKS: dict[str, str] = {
     "layout": "sideways overflow, tiny tap targets, broken layout",
     "images": "broken, stretched, oversized and blurry images",
     "links": "broken links and redirects that lead nowhere",
-    "seo": "title, description, viewport, headings",
+    "seo": "title, description, viewport, headings, canonical, indexing, Open Graph, hreflang, JSON-LD, robots.txt, "
+           "sitemap",
     "security": "security headers, cookies, mixed content, password over http",
     "i18n": "right-to-left text, garbled encoding, unrendered placeholders",
     "visual": "pixel difference from the accepted baseline",
+    "network": "what makes a page slow or heavy on the wire: uncompressed text, files without caching, slow answers, "
+               "redirect chains, repeated requests, heavy images, third-party weight, HTTP/1.1",
+    "html": "mistakes in the served markup: duplicate ids, no doctype, lang or charset, misnested or unclosed tags, "
+            "deprecated elements",
     "clicks": "every button, tab, menu and dialog is clicked and its effect checked (dialog accessibility too)",
     "forms": "empty, invalid, hostile (XSS) and double submissions; field rules; a valid submission. Needs consent",
     "keyboard": "Tab order, focus traps, visible focus",
     "slow_network": "the page on a slow mobile connection",
+    "offline": "the page with the connection cut: opened offline, then an in-page action that fetches. Opt-in",
+    "unused_code": "JavaScript and CSS the page loads but never runs, own files and third-party apart "
+                   "(Chromium). Opt-in",
+    "memory": "the JavaScript heap after each of several visits: does it keep growing? (Chromium). Opt-in",
     "nav_resilience": "back, forward and reload in the middle of the journey",
     "not_found": "how the site answers an address that does not exist",
     "api": "the app's own API calls: errors, leaked stack traces or secrets, answers without sign-in",
@@ -42,10 +51,15 @@ CHECKS: dict[str, str] = {
 }
 # Names people use for a check, and the check they mean.
 CHECK_HINTS = {
-    "errors": "console", "js": "console", "javascript": "console", "console_errors": "console", "network": "console",
-    "js_errors": "console", "accessibility": "a11y", "axe": "a11y", "contrast": "a11y", "responsive": "layout",
+    "errors": "console", "js": "console", "javascript": "console", "console_errors": "console",
+    "network_errors": "console", "js_errors": "console", "caching": "network", "compression": "network",
+    "requests": "network", "accessibility": "a11y", "axe": "a11y", "contrast": "a11y", "responsive": "layout",
     "performance": "perf", "speed": "perf", "lighthouse": "perf", "tab": "keyboard", "focus": "keyboard",
     "headers": "security", "security_headers": "security", "broken_links": "links", "404": "not_found",
+    "pwa": "offline", "service_worker": "offline", "no_connection": "offline", "leak": "memory",
+    "memory_leak": "memory", "heap": "memory", "dead_code": "unused_code", "bundle_size": "unused_code",
+    "code_coverage": "unused_code", "markup": "html", "doctype": "html", "duplicate_ids": "html",
+    "html_validation": "html", "robots": "seo", "sitemap": "seo", "canonical": "seo",
 }
 DEFAULT_CHECKS = (*PAGE_AUDITS, "clicks", "forms", "keyboard", "api")
 # checks=["scenarios"] / ["none"] / [] (explicitly empty): run only the given scenarios, no audits. Stored as NONE.
@@ -91,6 +105,30 @@ def split_checks(checks: Any) -> tuple[list[str], list[str]]:
         raise ScopeError(f"unknown checks: {unknown_text(unknown)}. Known: {', '.join(CHECKS)}; or \"scenarios\" "
                          "(also \"none\" or an empty list) to run only the given scenarios, without audits")
     return known, unknown
+
+
+def split_skipped(skip: Any) -> tuple[list[str], list[str]]:
+    """The checks a caller asked to leave out (same names as ``checks``), and the unknown names. Nothing asked:
+    nothing left out. Raises ScopeError when no name is known: a typo must not start a run that still has the
+    check the caller wanted skipped."""
+    if skip in (None, "", []):
+        return [], []
+    known, unknown = split_checks(skip)
+    return [c for c in known if c != NONE], unknown
+
+
+def signin_choice(signin: Any, goal: str = "") -> str:
+    """``"skip"`` when the caller asked not to sign in (the ``signin`` argument, or a goal that says so), else "".
+    ``"ask"`` is today's behaviour and overrides the goal. Raises ScopeError for another value."""
+    from .intent import read_goal
+
+    value = str(signin or "").strip().lower()
+    if value not in ("", "skip", "ask"):
+        raise ScopeError(f"signin must be \"skip\" (do not sign in) or \"ask\" (ask for an account when a page "
+                         f"needs one), or empty; got “{str(signin)[:40]}”")
+    if value == "ask":
+        return ""
+    return "skip" if value == "skip" or read_goal(goal)["signin"] == "skip" else ""
 
 
 def clean_checks(checks: Any) -> list[str]:
@@ -151,7 +189,7 @@ def scenarios_for_scope(paths: list[str], checks: list[str], *, follow_links: bo
 
 
 # Checks that only run as a step of their own (a crawl's page audits never run them).
-STEP_CHECKS = ("keyboard", "slow_network", "nav_resilience", "not_found")
+STEP_CHECKS = ("keyboard", "slow_network", "nav_resilience", "not_found", "offline", "unused_code", "memory")
 
 
 def _label(openable: list[str], whole: bool) -> str:
@@ -204,6 +242,13 @@ def _step_checks(openable: list[str], checks: list[str],
             steps += [_visit(path, expected), {"keyboard_nav": None}]
         if "slow_network" in checks:
             steps += [_visit(path, expected), {"slow_network": None}]
+    # These open the pages themselves (offline and memory reload or leave them, unused_code needs the load).
+    if "offline" in checks:
+        steps.append({"offline": list(openable)})
+    if "unused_code" in checks:
+        steps.append({"unused_code": list(openable)})
+    if "memory" in checks:
+        steps += [{"memory": {"path": path}} for path in openable]
     if "nav_resilience" in checks:
         steps += [_visit(openable[0], expected), {"nav_resilience": None}]
     if "not_found" in checks:

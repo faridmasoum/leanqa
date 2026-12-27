@@ -368,13 +368,19 @@ class LoadTest:
         now = self.metrics.window(done_s, done_s)
         stage = self.stages[self.stage_index] if self.stage_index < len(self.stages) else None
         total = sum(s.duration_s for s in self.stages) + self.controls.extend_s
+        # the stage in progress from its own start: its status codes tell a 409 from a 503 while it runs
+        mark = self.stage_marks[-1] if self.stage_marks else None
+        this_stage = {"index": mark["index"], "users": mark["users"],
+                      **self.metrics.window(mark["start_s"], max(mark["start_s"], self.metrics.second()))} \
+            if mark is not None and mark["end_s"] is None else None
         return {
             "kind": self.spec.kind, "stage": self.stage_index + 1, "stages": len(self.stages),
             "stage_users": stage.users if stage else 0, "users": self.users(),
             "wanted": wanted if wanted is not None else self.users(), "elapsed_s": self.metrics.second(),
             "planned_s": round(total), "paused": self.is_paused(),
             "manual_users": self.controls.users, "rps_cap": self.controls.rps or self.spec.rps,
-            f"last_{seconds}s": recent, "total": self.metrics.total(), "broke": self.broke,
+            f"last_{seconds}s": recent, "total": self.metrics.total(), "this_stage": this_stage,
+            "broke": self.broke,
             # the last full second, as one row of the timeline (for live charts)
             "point": {"t": done_s, "users": now["users"], "rps": now["rps"], "p95_ms": now["p95_ms"],
                       "error_rate": now["error_rate"], "limited": now["limited"]},

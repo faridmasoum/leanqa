@@ -123,9 +123,12 @@ def read_index(base_url: str, *, cookies: dict[str, str] | None = None, nonce: s
 
 
 def plugin_routes(routes: list[dict[str, Any]], namespaces: set[str]) -> list[dict[str, Any]]:
-    """The routes of the plugin's namespaces; without namespaces from the code, every non-core namespace."""
+    """The routes of the plugin's namespaces and the ones below them; without namespaces from the code, every non-core
+    namespace."""
     if namespaces:
-        return [r for r in routes if r["namespace"] in namespaces]
+        # A plugin often registers siblings below its namespace (chatomatic/v1/admin): those are its routes too.
+        return [r for r in routes if r["namespace"] not in CORE_NAMESPACES and any(
+            r["namespace"] == n or r["namespace"].startswith(n + "/") for n in namespaces)]
     return [r for r in routes if r["namespace"] not in CORE_NAMESPACES]
 
 

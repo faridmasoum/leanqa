@@ -9,7 +9,49 @@ change below only adds to it.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
 ### Added
+- The speed audit measures first contentful paint, total blocking time, interaction to next paint (after a click
+  or a key press), long tasks and the JS heap, each re-measured and judged on the median like LCP.
+- `budgets:` in `leanqa.yml` sets a project's own limits (LCP, FCP, INP, TBT, CLS, TTFB, page weight, request
+  count, script size), also per path pattern. A budget replaces the built-in limit for its metric.
+- The scenario step `throttle` (`slow-3g`, `fast-3g`, `slow-4g`, `offline`, or a CPU slowdown) slows the rest of a
+  scenario; speed findings made under it say so and are kept apart from normal ones.
+- Opt-in checks `offline` (works offline, or breaks when the connection drops), `unused_code` (JavaScript and CSS
+  loaded but not run, per file) and `memory` (memory that keeps growing as a page is opened again and again).
+- `inspect_page(url)` (MCP) looks at one page the way a browser's developer tools do, read-only: title and
+  structure, speed numbers, every request, console messages, the names and flags of cookies and storage keys
+  (never their values), and files with the markup, the visible text, the accessibility outline and a screenshot.
+  The scenario step `inspect: name` does the same at any point of a journey.
+- `get_artifact(run_id, name)` (MCP) reads a run's files through the server: the list, a screenshot as an image,
+  a text file in parts with a search. It works when LeanQA runs in a container.
+- Every run keeps a log of its requests (`network.jsonl`; `capture_network: off | summary | full`, `full` also
+  writes `network.har`). The run summary carries `network`: totals, request types, slowest and largest requests,
+  pages, and API endpoints with p50 / p95 timings and error counts. No body and no header value is kept.
+- The `network` audit (on by default) finds text sent uncompressed, static files without caching, slow first
+  bytes, redirect chains, the same request three times, images heavy on the wire, a page made mostly of
+  third-party bytes, and many requests over HTTP/1.1.
+- A failed step and an issue about the page keep the page's markup (password and token fields emptied, long
+  inline scripts left out); `get_issue` shows the file. `capture_html: off | failures | issues`.
+- `capture_console: all` keeps every console message in `console.jsonl`; the default keeps the errors there.
+- The MCP server teaches its own use. `get_guide(topic)` and the resources `leanqa://guide/<topic>` serve nine
+  short topics with real replies (`quickstart`, `flow`, `requests`, `checks`, `scenarios`, `load`, `errors`,
+  `report-fields`, `recipes`); the prompts `test_my_site`, `verify_fix`, `speed_review` and `triage_failures` name
+  the calls for common jobs. `/llms.txt` lists the topics and `GET /llms/<topic>.md` serves one.
+- Every MCP tool has a title and hints (read-only, destructive, idempotent, reaches outside), and its schema names
+  the values a parameter takes (`severity`, `min_severity`, `origin`, `format`, `cause`, load `kind`, `signin`)
+  and the types of `settings`, `changed_files` and `routes`.
+- A failed tool call ends with `CODE:` (one of ten fixed codes such as `not_found`, `invalid_scenario`,
+  `needs_user_consent`, `wrong_state`) and `NEXT:` (the call or action that resolves it).
+- `start_load_test` says `LIMIT:` when it runs fewer visitors than asked.
+- `test_website` (also `POST /api/agent/test` and `leanqa run --signin`, `--skip-check`) takes `signin`
+  (`skip`: never sign in and never ask for an account; `ask`: ask whatever the goal says) and `skip_checks` (check
+  names to leave out, after `checks`, the defaults and the goal's additions are worked out).
+- The run summary carries `host` (`load_start`, `load_max`, `load_end`, `cpus`, `busy`): how loaded the machine
+  was while the run measured timings. The report says `HOST:` when it was busy.
+- The run summary carries `active_ms` and `waited_ms` beside `duration_ms`, `writes.blocked` and
+  `writes.left_alone`, `unverified_expectations`, and `requested_not_opened`.
 - `leanqa install-mcp` registers LeanQA's MCP server with a coding agent in one line: a command-line agent
   (`.mcp.json` in the folder, or `--scope user` through the client's own `mcp add`), Cursor, Windsurf, VS Code,
   Codex and Gemini; `--list` shows the client ids, `--stdio` and `--print`. Other servers in the file are kept, and the file is backed up once.
@@ -77,8 +119,62 @@ change below only adds to it.
 - The panel can start a load test: a "Load test" button on the project page opens a form (kind, users, duration,
   pages, and a confirmation that the site may be load-tested). New routes `POST /api/projects/{id}/load` and
   `GET /api/load/defaults`.
+- The `html` audit (on by default) reads the served source and reports duplicate ids, a missing doctype, `lang` or
+  charset, misnested or unclosed tags and deprecated elements.
+- The `seo` audit checks canonical links, a `noindex` page linked from the navigation, Open Graph tags, hreflang,
+  JSON-LD that does not parse, `robots.txt` that blocks the whole site, and `sitemap.xml`.
+- The `security` audit checks recommended headers, `Referrer-Policy: unsafe-url`, weak Content-Security-Policy
+  values, SameSite on cookies, CORS with credentials, subresource integrity, `target="_blank"` without `noopener`,
+  and GET-only probes of the project's own host for exposed `.env`, `.git`, `.DS_Store`, server-status, phpinfo and
+  backup files (values are never reported; soft-404 sites stay clean).
+- The `api` audit validates observed JSON answers against the app's OpenAPI document (new dependency `jsonschema`),
+  reports GraphQL errors inside a 200 answer and open GraphQL introspection (one GET; a POST only when side effects
+  are approved), and flags an endpoint with a high 5xx rate. The run summary has a per-endpoint table,
+  `api.endpoint_table`.
+- WebSocket checks on the app's own host: a connection that fails, an abnormal close code and an error frame.
+- Scenario steps `expect_cookie`, `expect_storage`, `expect_no_console_errors`, `expect_download` and `mailbox`
+  (a local Mailpit or MailHog, set with the new project setting `mailbox_url`).
+- Text in images is read on this machine with the optional extra `leanqa[ocr]` (RapidOCR on ONNX Runtime, models in
+  the wheel, no download and no model service). Without it a vision model reads the image, then an agent that views
+  images, else the result says nobody could. `leanqa doctor` and `get_ai_status` say who reads images.
+- The scenario step `expect_image_text` checks words that are only drawn in pixels (a banner, a canvas, a chart).
+- A failed step lists the text on its failure screenshot that the page's markup does not hold (`screen_text`), and a
+  visual difference names the words that changed; both use local OCR only, never a model.
+- `get_artifact(run_id, name, ocr=true)` (MCP) returns the text read in a saved image instead of the image.
+- The `images` audit also files, one issue per page and rule: a file that weighs more than 2 bytes per shown pixel,
+  a PNG, JPEG or GIF of 100 KB or more where WebP or AVIF would be smaller (info), an animated GIF of 200 KB or
+  more, pictures with no reserved space (naming the layout shift the speed audit measured), lazy pictures in the
+  first screen, heavy eager pictures far below it (info), and, with local OCR, text inside a picture that has no
+  text alternative.
+- `get_load_stats` lists the status codes of every stage (`answers: 200×1840, 409×35, 503×2`), and of the stage in
+  progress while the test runs.
+- `leanqa doctor` and `connect` print the complete command to paste when the command-line agent has no LeanQA entry.
 
 ### Changed
+- Deployment-only findings (robots.txt, sitemap, canonical, Open Graph, recommended headers) are not filed on a local
+  address; coverage lists them as left for the deployed site.
+- A finished run report always has a `NEXT` line, also when there is nothing new to fix. `PROGRESS` is printed
+  only while a run is going.
+- `leanqa wait` exits 2 for a run a person paused (it was 1) and 6 for an incomplete run (it was 1).
+- A value outside a parameter's fixed set (for example `severity="urgent"`) is now refused by the schema with the
+  list of valid values, before the tool runs.
+- `cancel_run` on an unknown run id answers `not_found` (it said "Cancel requested").
+- What a goal rules out is honoured: "skip sign-in" and "public pages only" skip sign-in, "do not submit or fuzz
+  forms" and "read-only" plan no forms check. A negated phrase no longer plans what it names.
+- Without `approve_side_effects`, no forms check is planned unless the caller names it (`checks=[..., "forms"]` or
+  the goal); the plan note says how to get it. A `forms.submit` declaration in `leanqa.yml` counts as approval.
+- Without approval, LeanQA's exploring clicks change no data: a button whose label says it changes data in one click
+  (Mark done, Dismiss, Approve, Send, Review, Save and the like) is not clicked, and a POST, PUT, PATCH or DELETE
+  started by an exploring click is held back in the browser. Sign-ins, beacons and writes the page sends by itself
+  pass; steps of a scenario the caller wrote run as written. The report says `WRITES HELD BACK:`.
+- A failed check that a model wrote is an app defect only if the same check held before (in the run or in an
+  earlier run of the project). Otherwise it is filed as an "unverified expectation" (cause `scenario`,
+  `details.unverified`) and counted apart (`UNVERIFIED:` in the report).
+- A timing issue (LCP, CLS, server response time, a slow GET API call) is filed only after two more measurements;
+  the median decides and the samples are attached. A write is never sent again ("measured once"). On a busy machine
+  (load per CPU above 1.5) timing issues are filed as info.
+- Waiting for a sign-in, a permission or the coding agent is shown apart from testing time: in the progress line,
+  the final report and the panel ("Testing … · Waiting …").
 - A run whose only failures are harness problems (the scenario as written, LeanQA, the environment) is
   `incomplete`, not `failed` (`summary.harness_only`); `leanqa run` exits 2 for it, and JUnit marks those
   scenarios skipped with the reason.
@@ -169,6 +265,43 @@ change below only adds to it.
 - Security: scenario names and step labels with line breaks can no longer become code in the exported pytest file.
 
 ### Fixed
+- A WordPress plugin or theme tested on a site that runs from another compose project is no longer taken for
+  "another project's container". An address the user set is never replaced by an AI answer, and an address AI
+  names is stored only when something answers there.
+- `test_website(paths=[...])` on pages that send a signed-out visitor to the sign-in page: those pages are reported
+  as not tested (`requested_not_tested`, a `NOT TESTED:` line) and the run ends `incomplete`. It ended `passed` on
+  the strength of the sign-in page.
+- A sign-in role with `via: wp-cli` works without `preset: wordpress`, and when its cookies cannot be made the run
+  says why. It said "no environment variables are named" for a role that needs none.
+- `api_access` counts a plugin's sibling REST namespaces (`myplugin/v1/admin`) as its own, and says "all N REST
+  routes are public" when the project file lists them all, not "no REST routes were found".
+- A failed scenario no longer reads as an audit failure: the headline says `scenarios failed; audit passed`, and
+  the audit verdict counts only what audits and the monitor found in the project's own code.
+- `fuzz_forms` puts the run back on the page it started on; a link click that lands on another page than the one
+  asked for is followed by opening that page by its address.
+- `validate_scenarios` refuses unknown keys on steps that take a target and a value. `expect_count: {count: 0}` was
+  accepted and crashed the run; the message now says to use `value`.
+- A scenario that ends on a `request` with `expect_status` or `expect_json` is no longer called incomplete.
+- A slow REST route of another plugin (WooCommerce's cart on a site where one plugin is under test) is filed as the
+  site's issue, outside pass/fail, not as the project's own.
+- `expect_text`, `expect_no_text` and `wait_until` do not count words that are only inside a text field, a textarea
+  or a message box being typed in; the failure names `expect_value`.
+- `test_website` with `changed_files` and `only_changed=true` tests only the changed pages. It ran the whole plan,
+  because the plan LeanQA wrote itself counted as the caller's own scenarios.
+- The agent instructions name the `incomplete` outcome, the `look` request kind and the `view_images` capability;
+  the tool table in `docs/agents.md` lists every tool with its real arguments; `set_project_context` says that
+  the test account's password is stored with the project.
+- A run whose `url` had a path could end `passed` without opening that page (a goal that named forms only to rule
+  them out planned the forms pack, which mapped the site from `/`). The requested page is now the page the run
+  opens first, pre-flight and sign-in discovery look at it instead of the front page, the run returns to it after a
+  skipped or declined sign-in, and a run that never opened it ends `incomplete` (`NOT OPENED:` in the report).
+- A public page of an app whose front page redirects to its sign-in page was treated as private, so a public-only
+  run was asked for an account.
+- Goal phrases written with a hyphen ("sign-in", "log-in") were not recognised.
+- `expect_url` judged the address while a client-side redirect was still in flight, and blamed the app for an
+  address it redirects by design; the failure now names the redirect and counts as a scenario problem.
+- A declined permission was announced again on later steps of the same run, and the same question could be asked
+  twice; the first answer now holds for the run.
 - The keyboard, slow-network and navigation checks LeanQA adds beside given scenarios opened their pages without
   the status those scenarios expect, so a page declared `goto: {path: /old, expect_status: 410}` failed on its
   410. The added visit now expects the same status.
@@ -270,6 +403,7 @@ change below only adds to it.
 
 First public version.
 
-[Unreleased]: https://github.com/faridmasoum/leanqa/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/faridmasoum/leanqa/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/faridmasoum/leanqa/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/faridmasoum/leanqa/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/faridmasoum/leanqa/releases/tag/v0.1.0

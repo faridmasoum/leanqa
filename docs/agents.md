@@ -139,22 +139,22 @@ installed only in a project's virtual environment, run it through that environme
 
 | Tool | What it does |
 |---|---|
-| `connect(project_path?, url?, capabilities?, context?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
-| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?)` | Give what `connect` listed as missing; remembered for every run. A `start_command` that is not an ordinary dev-server command is kept only with `user_confirmed=true`. |
-| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, settings?, unattended?, paths?, checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?, save_scenarios?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
-| `validate_scenarios(scenarios)` | Check scenarios (YAML, step names, values) without opening a browser. |
+| `connect(project_path?, url?, capabilities?, context?, agent_name?)` | Start here: register the project, declare what the agent can do for LeanQA, see what is missing. |
+| `set_project_context(project_id, base_url?, start_command?, account_identifier?, account_password?, notes?, capabilities?, user_confirmed?)` | Give what `connect` listed as missing; remembered for every run. A `start_command` that is not an ordinary dev-server command is kept only with `user_confirmed=true`. |
+| `test_website(url, goal?, scenarios?, project_path?, wait_seconds?, approve_side_effects?, signin?, settings?, unattended?, paths?, checks?, skip_checks?, selector?, follow_links?, secrets?, changed_files?, only_changed?, include_json?, save_scenarios?)` | Test a running app and return a short report. The main tool. With `paths` / `checks` / `selector`, only that part is tested (see “Testing one part” below). |
+| `validate_scenarios(scenarios?)` | Check scenarios (YAML, step names, values) without opening a browser. |
 | `get_run_summary(run_id)` | A finished run as JSON: verdicts for scenarios and audit, failed scenarios, new findings on the changed pages and elsewhere. |
 | `wait_run(run_id, wait_seconds?)` | Wait for a run without spending tokens: returns when it finishes or needs input. |
 | `get_run(run_id, wait_seconds?)` | Status and report of a run; with `wait_seconds` it waits like `wait_run`. |
-| `list_issues(run_id, severity?, kind?, limit?, new_only?, group?, min_severity?, format?)` | Issues of a run, worst first, one line per rule (with its pages) by default. `new_only`: only issues not in the baseline. `format='json'`: the machine-readable list (`id, severity, rule, url, selector, role, evidence` per issue), the same as `GET /api/runs/{run_id}/issues`. |
-| `get_issue(issue_id)` | Full detail of one issue, including the screenshot's URL and file path. |
+| `list_issues(run_id, severity?, kind?, limit?, new_only?, group?, min_severity?, format?, third_party?, origin?)` | Issues of a run, worst first, one line per rule (with its pages) by default. `new_only`: only issues not in the baseline. `format='json'`: the machine-readable list (`id, severity, rule, url, selector, role, evidence` per issue), the same as `GET /api/runs/{run_id}/issues`. |
+| `get_issue(issue_id?, id?, run_id?)` | Full detail of one issue, including the screenshot's URL and file path. |
 | `answer_request(request_id, answer?, decline?)` | Answer a `REQUEST #id` a paused run sent the agent, or decline it. |
 | `answer_requests(answers)` | Answer several requests in one call. |
 | `answer_question(question_id, answer)` | Older name of `answer_request`. |
-| `answer_permission(permission_id, allow, remember?)` | Relay the user's decision on a permission request. |
+| `answer_permission(permission_id?, allow?, remember?, request_id?)` | Relay the user's decision on a permission request. |
 | `answer_signin(request_id, identifier?, password?, code?, extra?, skip?, remember?)` | Give the sign-in details the user supplied. |
 | `cancel_run(run_id)` | Stop a run (only when the user asks). |
-| `pause_run(run_id)` / `resume_run(run_id)` | Hold or continue a run (only when the user asks). |
+| `pause_run(run_id)` / `resume_run(run_id, secrets?)` | Hold or continue a run (only when the user asks). `resume_run` also finishes an interrupted run; pass the same `secrets` again. |
 | `get_scenario_format()` | The scenario YAML format (call once, then write scenarios yourself). |
 | `analyze_project(path)` | Read a project folder (stack, start command, routes, tests) and register it. |
 | `list_projects()` | Projects known to LeanQA and their last result. |
@@ -162,14 +162,17 @@ installed only in a project's virtual environment, run it through that environme
 | `list_scenarios(project_id)` | Scenarios of a project. |
 | `add_scenario(project_id, scenario_yaml)` | Save a journey so it runs on every future run. |
 | `run_project(project_id, scenario_ids?, wait_seconds?, approve_side_effects?, secrets?, settings?, unattended?, changed_files?, routes?, only_changed?, paths?, checks?, selector?, follow_links?)` | Run a project's saved scenarios, or only one part of it. With a `leanqa.yml` or `settings`, it starts the app, signs in per role and stops the app itself. |
-| `start_load_test(project_id, kind?, users?, duration_s?, paths?, targets?, stages?, thresholds?, rps?, role?, profile?, user_confirmed?, secrets?)` | Start a load, stress, spike, soak or burst test as a run. |
-| `get_load_stats(run_id)` | Live numbers of a load test (visitors, requests/s, p50/p95/p99, failures, 429s, stage), or its result per stage. |
+| `start_load_test(project_id, kind?, users?, duration_s?, paths?, targets?, stages?, thresholds?, rps?, role?, profile?, user_confirmed?, secrets?, think_ms?, rounds?, browser_probe?, wait_seconds?)` | Start a load, stress, spike, soak or burst test as a run. |
+| `get_load_stats(run_id)` | Live numbers of a load test (visitors, requests/s, p50/p95/p99, failures, 429s, stage), or its result per stage, each with its status codes (`answers: 200×1840, 409×35`). |
 | `adjust_load(run_id, users?, rps?, extend_s?, next_stage?)` | Change a running load test. |
 | `get_load_test_format()` | Each kind of load test, its defaults, thresholds and safety rules. |
-| `get_project_file_format(project_path?)` | The `leanqa.yml` format; with a path, a file suggested from that project's code. |
+| `get_project_file_format(project_path?, base_url?)` | The `leanqa.yml` format; with a path, a file suggested from that project's code. |
 | `answer_run_setup(run_id, start_app?, submit_forms?, signin?)` | Answer every decision of a run in one call, before the browser opens. |
 | `accept_baseline(run_id, issue_ids?)` | Accept a run's issues as known: later reports show only new ones. |
-| `list_untested(run_id)` | Routes that were not tested, each with its reason. |
+| `list_untested(run_id, reason?)` | Routes that were not tested, each with its reason. |
+| `get_guide(topic?)` | How to use LeanQA, by topic, with real replies: `quickstart`, `flow`, `requests`, `checks`, `scenarios`, `load`, `errors`, `report-fields`, `recipes`, `inspect`. Without a topic it lists them. The same texts are the resources `leanqa://guide/<topic>` and `GET /llms/<topic>.md`; the prompts `test_my_site`, `verify_fix`, `speed_review` and `triage_failures` name the calls for common jobs. |
+| `inspect_page(url, parts?, wait_seconds?, signin?, secrets?)` | One read-only look at one address with what a browser's developer tools show: title and structure, speed numbers, every request (`network.har`), console messages, cookie and storage names (never values), and files with the markup, the visible text, the accessibility outline and a screenshot. It clicks and submits nothing. A page whose script throws is inspected all the same. |
+| `get_artifact(run_id, name?, query?, offset?, limit?, ocr?)` | A file a run saved, read through the server (so it also works when LeanQA runs in a container). Without `name`: the list. A screenshot comes back as an image; a text file in parts, by lines (`.jsonl`, `.txt`, `.yml`) or characters (`.html`, `.json`, `.har`), with `query` to search it. `ocr=true` on an image returns the text read in it (local OCR, then a vision model) instead of the picture. Only files in the run's own folder can be named. |
 | `get_capabilities()` | Every kind of check, how to test one part, the settings, and what LeanQA does not test. |
 | `get_coverage(run_id, only_gaps?)` | Per page: how it was opened, which checks ran, which did not and why; API endpoints called and documented ones never called. For WordPress: REST routes left out as public (by code, or called by the visitor page) and `register_rest_route` calls LeanQA could not read. |
 | `get_user_actions(run_id)` | Everything a person did during the run, with where the run was and the effect. |
@@ -186,10 +189,16 @@ installed only in a project's virtual environment, run it through that environme
 
 `test_website` parameters:
 
-- `url`: where the app runs, for example `http://localhost:3000`. A deeper path starts the crawl there.
+- `url`: where the app runs, for example `http://localhost:3000`. A deeper path starts the crawl there, and
+  that page is the one the run opens first: the pre-flight and the sign-in check look at it instead of the
+  site's front page, also after sign-in was skipped or declined. If no scenario ever opens it, the run ends
+  `incomplete` (see "Report lines and summary fields" below). This does not apply when only your own scenarios run.
 - `goal`: plain words: "everything", "forms and validation", "accessibility on mobile", "broken
   links". Empty means the full check. Recognised goals cost no AI. With `scenarios`, the goal adds
-  nothing: only the given scenarios run (the report says so in its `PLAN:` line).
+  nothing: only the given scenarios run (the report says so in its `PLAN:` line). A goal that rules something
+  out is honoured: "skip sign-in" or "public pages only" mean `signin="skip"`; "do not submit or fuzz forms" or
+  "read-only" plan no forms check. A negated phrase is read as what it rules out ("Do NOT submit any form" does
+  not plan the forms check).
 - `scenarios`: journeys as YAML text, one object `{name, steps}`, or a list of objects or of YAML
   strings (format: `get_scenario_format`; check them first with `validate_scenarios`). Writing them
   yourself is exact and free; a journey given only in words needs a text model.
@@ -208,7 +217,17 @@ installed only in a project's virtual environment, run it through that environme
 - `wait_seconds` (default 45, max `LEANQA_AGENT_WAIT_MAX_S`, 300): how long to wait before returning. If
   the run is still going, the report's `NEXT` line says how long to `wait_run`.
 - `approve_side_effects`: `true` only if the user agreed that LeanQA may submit test data into forms
-  and start the app. Otherwise the run pauses and asks.
+  and start the app. Otherwise the run asks before it starts the app, and before a forms check, which is
+  planned only when the caller names it (`checks` with `forms`, or "forms" in the goal). The plan note says
+  so. A `forms.submit` declaration in `leanqa.yml` counts as approval. Without approval, buttons that change
+  data are not clicked either (see "Report lines and summary fields" below).
+- `signin`: `"skip"` never signs in and never asks for an account; pages behind sign-in are reported as not
+  tested. `"ask"` asks when a page needs an account, whatever the goal says. Empty (the default) follows the
+  goal. CLI: `leanqa run --signin skip|ask`.
+- `skip_checks`: a list of check names to leave out, with the same names as `checks` (for example
+  `["forms", "clicks"]`). It is applied after `checks`, the defaults and what the goal adds. Without `paths`
+  or `checks` it removes the matching packs from the plan. An unknown name is reported, not ignored. CLI:
+  `leanqa run --skip-check NAME` (repeatable).
 
 The report's first line has two verdicts behind one status: `FAILED (audit: 2 blocking issues
 (critical/high); scenarios passed)` says the journeys passed and the audit found blocking issues.
@@ -218,6 +237,41 @@ folder: it does not start or stop that app. A new checkout of a repository that 
 baseline (another git worktree or clone) uses that baseline until it accepts its own. The HTTP
 endpoint is stateless: it issues no `Mcp-Session-Id` and needs none.
 
+### Report lines and summary fields
+
+The report and the run summary (`get_run_summary`, or `include_json`) carry these, next to the fields above:
+
+- **Waiting time.** Time spent waiting for a sign-in answer, a permission answer, the coding agent or a pause is
+  shown apart from testing time. The progress line reads `… testing, … waiting` (and `(waiting for sign-in)` while
+  it waits), the final report says `(of which … waiting for an answer)`, and the summary has `active_ms` and
+  `waited_ms`; `duration_ms` stays the wall-clock total.
+- **Requested pages.** `requested_not_opened` (`path`, `why`) lists a page named by `url` that no scenario opened.
+  The run ends `incomplete`, and the report has a line starting `NOT OPENED:`. This does not apply when only your
+  own scenarios run.
+- **Requested pages behind sign-in.** `requested_not_tested` lists the pages given in `paths` that only showed the
+  sign-in page (`path`, `why`). The run ends `incomplete`, and the report has a line starting `NOT TESTED:`. Run
+  them as a signed-in role.
+- **Writes held back.** Without approval, the click exploration does not click buttons whose label says they
+  change data in one click (Mark done, Dismiss, Approve, Reject, Send, Review, Save, Publish, Archive, Assign,
+  Move, Confirm, Apply, Submit and similar). A POST, PUT, PATCH or DELETE that one of its own clicks starts is held
+  back in the browser. Sign-ins, analytics beacons and writes the page sends by themselves while loading pass.
+  Steps of a scenario the caller wrote run as written; in a scenario a model wrote, a click on such a button is
+  skipped. The summary has `writes.left_alone` (buttons set aside) and `writes.blocked` (method, path, control),
+  the report has a line starting `WRITES HELD BACK:`, and a notice `writes-not-approved` names the labels.
+- **Unverified expectations.** A check a model wrote in a journey LeanQA planned from a goal, which fails without
+  having held before (earlier in the run or in an earlier run of the project), is an unverified expectation, not
+  an app defect. The issue is titled `Unverified expectation in scenario "…" (step N)` with
+  `details.unverified = true` and cause `scenario`; the summary has `unverified_expectations` (a count) and the report has a line
+  starting `UNVERIFIED:`. A check that held before and fails now says `(this expectation held before: …)` and is
+  the app's.
+- **Timings.** A timing issue (largest contentful paint, layout shift, server response time, a slow API call) is
+  filed only after it was measured again: the median decides, and the issue lists its samples (`details.samples`).
+  A non-GET call is never sent again and is marked "measured once". Page weight is filed from one measurement.
+- **Host load.** Every run records the machine's load in `summary.host` (`load_start`, `load_max`, `load_end`,
+  `cpus`, `busy`). When the load per CPU is above 1.5, timing issues are filed as `info`, a notice `busy-host`
+  says so, and the report has a line starting `HOST:`. On systems without a load average (Windows)
+  `summary.host` is absent.
+
 ## Recommended workflow for an agent
 
 When the user says "connect to LeanQA":
@@ -226,7 +280,7 @@ When the user says "connect to LeanQA":
    `set_project_context`.
 2. Call `test_website(url, goal)`; for a specific journey, call `get_scenario_format` once and pass
    `scenarios`.
-3. Every report ends with `STATE`, `PROGRESS` and `NEXT`. While `STATE: running`, call the `wait_run`
+3. Every report has a `STATE` and a `NEXT` line, and a `PROGRESS` line while the run is going. While `STATE: running`, call the `wait_run`
    that `NEXT` gives (or run `leanqa wait RUN_ID` in a background shell): waiting costs no tokens.
 4. `STATE: needs_agent`: answer each `REQUEST #id` with `answer_request`, or decline it.
    `STATE: needs_user`: ask the user and relay the answer.
@@ -265,7 +319,8 @@ A run can pause in three states; every report shows them:
   test data into forms, or let the agent run a seeder or a command. The report shows `PERMISSION #id ...
   needs the user's consent`. The agent should ask the user and relay the decision with
   `answer_permission`; the user can also answer in the panel. Unanswered requests are denied after 15
-  minutes.
+  minutes. A declined permission is asked once and announced once per run: the same question gets the same
+  answer for the rest of the run.
 - `STATE: needs_user` (`waiting_signin`): a sign-in screen asks for details nobody gave. Answer with
   `answer_signin` if you know a working account (seeders, the development database), otherwise ask the
   user. When the account you gave in a `test_account` request was refused, the `SIGNIN` line says so
@@ -368,9 +423,11 @@ test_website(url, paths=["/checkout", "/cart"], checks=["forms", "a11y", "api"],
 
 - `paths`: pages to test; `/admin` also covers what is under it, `/orders/:id` one level. Nothing else is
   opened, and routes outside the paths are not reported as untested.
-- `checks`: any of `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`,
-  `clicks`, `forms`, `keyboard`, `slow_network`, `nav_resilience`, `not_found`, `api`, `mobile`, `tablet`.
-  Default: every page check plus `clicks`, `forms`, `keyboard` and `api`. `checks=["scenarios"]` (also
+- `checks`: any of `a11y`, `perf`, `layout`, `images`, `links`, `seo`, `security`, `i18n`, `visual`, `network`,
+  `clicks`, `forms`, `keyboard`, `slow_network`, `nav_resilience`, `not_found`, `api`, `mobile`, `tablet`;
+  not run unless named: `offline`, `unused_code`, `memory`.
+  Default: every page check plus `clicks`, `forms`, `keyboard` and `api`; without `approve_side_effects`,
+  `forms` is left out unless named. `checks=["scenarios"]` (also
   `"none"` or `[]`) runs only the scenarios you pass, with no audit. Console errors and failed requests are
   always watched.
 - `selector`: one component. Accessibility, clicks and forms stay inside it; the other page checks still

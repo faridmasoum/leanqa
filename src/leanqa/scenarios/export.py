@@ -7,12 +7,12 @@ import re
 import unicodedata
 from typing import Any
 
-from .model import VIEWPORTS, Scenario, Step, Target
+from .model import BYTES_PER_KBIT, VIEWPORTS, Scenario, Step, Target, resolve_throttle
 
 log = logging.getLogger("leanqa.export")
 
 SMART = {"crawl", "audit", "fuzz_forms", "keyboard_nav", "not_found", "slow_network", "nav_resilience", "ask_vision",
-         "ask_agent"}
+         "ask_agent", "offline", "unused_code", "memory"}
 
 
 def _comment(text: Any) -> str:
@@ -62,6 +62,68 @@ def _pattern(value: Any) -> str:
     if text.startswith("re:"):
         return f"re.compile({text[3:]!r})"
     return f"re.compile({re.escape(text)!r}, re.I)"
+
+
+def _cookie_code(spec: dict[str, Any]) -> str:
+    """One line: read the cookie from the browser context and assert what the step names."""
+    name = spec["name"]
+    domain = f" and {spec['domain']!r}.lstrip('.').endswith(c['domain'].lstrip('.'))" if spec.get("domain") else ""
+    find = f"[c for c in page.context.cookies() if c['name'] == {name!r}{domain}]"
+    if spec.get("absent"):
+        return f"assert not {find}, {('cookie ' + name + ' is set')!r}"
+    checks = [f"assert cookies, {('cookie ' + name + ' is not set')!r}", "cookie = cookies[0]"]
+    if "value" in spec:
+        checks.append(f"assert cookie['value'] == {spec['value']!r}")
+    if "contains" in spec:
+        checks.append(f"assert {spec['contains']!r} in cookie['value']")
+    if "secure" in spec:
+        checks.append(f"assert cookie['secure'] is {spec['secure']!r}")
+    if "http_only" in spec:
+        checks.append(f"assert cookie['httpOnly'] is {spec['http_only']!r}")
+    if "same_site" in spec:
+        checks.append(f"assert cookie['sameSite'] == {spec['same_site']!r}")
+    return f"cookies = {find}; " + "; ".join(checks)
+
+
+def _storage_code(spec: dict[str, Any]) -> str:
+    """One line: read the storage key in the page and assert what the step names (a JSON value as parsed JSON)."""
+    store = "sessionStorage" if spec.get("kind") == "session" else "localStorage"
+    read = f"page.evaluate('k => window.{store}.getItem(k)', {spec['key']!r})"
+    if spec.get("absent"):
+        return f"assert {read} is None, {(store + ' holds ' + spec['key'])!r}"
+    checks = [f"stored = {read}", f"assert stored is not None, {(store + ' has no ' + spec['key'])!r}"]
+    if "value" in spec:
+        value = spec["value"]
+        if isinstance(value, dict | list | bool | int | float):  # LeanQA compares these as JSON; objects by the keys given
+            checks.append(f"parsed = page.evaluate('k => JSON.parse(window.{store}.getItem(k))', {spec['key']!r})")
+            checks.append(f"assert parsed == {value!r}")
+        else:
+            checks.append(f"assert stored == {str(value)!r}")
+    if "contains" in spec:
+        checks.append(f"assert {spec['contains']!r} in stored")
+    return "; ".join(checks)
+
+
+def _download_code(spec: dict[str, Any]) -> str:
+    """The click inside expect_download, then the file's name, size and type. Written over several lines: the
+    first line is the exported function's own indentation, the others carry it (four spaces, eight in the with)."""
+    click = _locator(Target.model_validate(spec["click"]))
+    lines = [f"with page.expect_download() as download_info:\n        {click}.click()",
+             "download = download_info.value", "name = download.suggested_filename",
+             "size = __import__('os').path.getsize(download.path())"]
+    if spec.get("name"):
+        lines.append(f"assert __import__('fnmatch').fnmatch(name.lower(), {spec['name'].lower()!r}), name")
+    if "min_bytes" in spec:
+        lines.append(f"assert size >= {spec['min_bytes']}, size")
+    if "max_bytes" in spec:
+        lines.append(f"assert size <= {spec['max_bytes']}, size")
+    kind = spec.get("type", "")
+    if kind and "/" not in kind:
+        lines.append(f"assert name.lower().endswith({'.' + kind.lstrip('.')!r}), name")
+    elif kind:
+        lines.append(f"# LeanQA also checked the content type ({_comment(kind)}): Playwright's download does not "
+                     "report one")
+    return "\n    ".join(lines)
 
 
 def _line(step: Step) -> str:
@@ -118,11 +180,43 @@ def _code(step: Step) -> str:
         case "expect_no_failures":
             paths = _comment(", ".join(str(p) for p in value["paths"]))
             return f"# check no request to {paths} answered 400+ (page.on('response'))"
+        case "expect_cookie":
+            return _cookie_code(value)
+        case "expect_storage":
+            return _storage_code(value)
+        case "expect_download":
+            return _download_code(value)
+        case "expect_no_console_errors":
+            return ("# expect_no_console_errors: register page.on('console', ...) and page.on('pageerror', ...) "
+                    "before the first goto, and assert that no error was logged")
+        case "expect_image_text":
+            return (f"# expect_image_text: read “{_comment(str(value['text']))}” in a screenshot of the "
+                    f"{'target' if value.get('target') else 'page'} yourself (Playwright has no OCR; use "
+                    "pytesseract or an OCR service on page.screenshot())"
+                    + (" and check it is absent" if value.get("absent") else ""))
+        case "mailbox":
+            return (f"# mailbox: read the {_comment(value['pick'])} from the test mailbox yourself (Mailpit: "
+                    f"GET /api/v1/messages); LeanQA kept it as ${{{_comment(value['save_as'])}}}")
         case "viewport":
             size = VIEWPORTS.get(str(value), VIEWPORTS["desktop"])
             return f"page.set_viewport_size({size!r})"
         case "screenshot":
             return f"page.screenshot(path={str(value or 'screenshot') + '.png'!r})"
+        case "throttle":
+            # One line (the exported test indents line by line); Chromium only, like the step itself.
+            spec = resolve_throttle(value)
+
+            def speed(kbps: float | None) -> int:
+                return -1 if kbps is None else int(kbps * BYTES_PER_KBIT)
+
+            network = {"offline": spec["offline"], "latency": spec["latency_ms"],
+                       "downloadThroughput": speed(spec["down_kbps"]), "uploadThroughput": speed(spec["up_kbps"])}
+            return ("cdp = page.context.new_cdp_session(page); "
+                    f"cdp.send('Network.emulateNetworkConditions', {network!r}); "
+                    f"cdp.send('Emulation.setCPUThrottlingRate', {{'rate': {spec['cpu']:g}}})  "
+                    "# Chromium only; set both back to unlimited and 1 to end it")
+        case "inspect":
+            return "# inspect: LeanQA saves the page's markup, text, outline, speed numbers and storage here"
         case "expect_text" if step.target is not None:
             return f"expect({_scope_locator(step.target)}).to_contain_text({str(value)!r})"
         case "expect_no_text" if step.target is not None:

@@ -167,7 +167,8 @@ def test_install_mcp_lists_the_client_ids_and_names():
     assert listed.output.splitlines() == [f"{item.id}  {item.label}" for item in agents.CLIENTS]
 
 
-def test_the_doctor_tool_is_listed_and_answers(client, tmp_path):
+def test_the_doctor_tool_is_listed_and_answers(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nobody"))  # not this machine's own agent config
     names = {t["name"] for t in mcp(client, "tools/list")["tools"]}
     assert "doctor" in names
     text = tool(client, "doctor", project_path=str(tmp_path))

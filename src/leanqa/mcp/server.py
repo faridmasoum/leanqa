@@ -13,20 +13,22 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import Context, Image, MCPServer
+from mcp.types import ToolAnnotations
 from pydantic import WithJsonSchema
 
 from .. import __version__, projectfile
 from ..analyzer.ai_resolve import SAFE_COMMAND
 from ..core import ACTIVE, LeanQA, NotFound
-from ..engine.context import issue_origin
+from ..engine.context import ISSUE_HTML_KEY, issue_origin
+from ..load.model import Kind as LoadKind
 from ..scenarios import generator
 from ..scenarios.model import Scenario, ScenarioError
 from ..scenarios.reference import DSL_REFERENCE
-from . import protocol
+from . import guide, inspecting, protocol
 
 log = logging.getLogger("leanqa.mcp")
 
@@ -34,23 +36,29 @@ INSTRUCTIONS = f"""\
 LeanQA tests web applications in a real Chromium browser and reports defects with screenshots.
 Hand it your browser testing instead of driving a browser yourself: it costs you a few hundred tokens.
 LeanQA does the work in plain Python; you are only asked for what it cannot find by itself.
+New here: get_guide() lists short how-to topics with real replies (quickstart, flow, requests, checks,
+recipes, errors, inspect); a failed call ends with CODE: and NEXT: lines that say what to call instead.
+To look inside one page without testing it (markup, requests, console, storage, screenshot): inspect_page(url);
+get_artifact(run_id) reads any run's saved files, screenshots as images.
 Over HTTP (POST /mcp, JSON-RPC) the server is stateless: it issues no Mcp-Session-Id and needs none; each call
 stands alone, and runs are followed by their run_id.
 
 Protocol {protocol.PROTOCOL_VERSION}, when the user says "connect to LeanQA":
 1. connect(project_path, url, capabilities, context). capabilities = what you can do for LeanQA:
-   read_code, db_query (read-only queries on the dev database), run_command, seed. context = 3-5 lines on
+   read_code, db_query (read-only queries on the dev database), run_command, seed, view_images (you can look
+   at a screenshot file). context = 3-5 lines on
    what the app is for and its main user journeys. Fill what the reply lists as missing with
    set_project_context. Everything is remembered for later runs.
-2. Start a run with test_website or run_project. Every report ends with three lines:
+2. Start a run with test_website or run_project. Every report has a STATE and a NEXT line, and a PROGRESS line while the run is going:
    STATE: running | needs_agent | needs_user | paused | interrupted | done
    PROGRESS: percent, scenario and step, issues so far, time left
    NEXT: the exact call to make now.
 3. While STATE is running, call wait_run(run_id, wait_seconds) with the number NEXT suggests. The call
    returns only when the run finishes, needs you, or the time is up: waiting costs no tokens. With a shell
-   you can instead run `leanqa wait RUN_ID` in the background (exit 0 passed, 1 problems, 2 needs input).
+   you can instead run `leanqa wait RUN_ID` in the background (exit 0 passed, 1 problems, 2 needs input or paused, 5 interrupted, 6 incomplete).
 4. STATE needs_agent: answer each REQUEST #id with answer_request (several at once: answer_requests), or
-   decline=true when you cannot. Kinds: question, plan, project_info, test_account, db_query, seed, command.
+   decline=true when you cannot. Kinds: question, plan, project_info, test_account, db_query, seed, command,
+   look (a screenshot to look at).
    Never invent data: a declined request is better than a wrong answer.
 5. STATE needs_user: ask the user, then relay with answer_permission or answer_signin
    (sign-in details only from the user, never invented; send every detail in one answer_signin call;
@@ -65,7 +73,8 @@ Protocol {protocol.PROTOCOL_VERSION}, when the user says "connect to LeanQA":
 7. STATE interrupted: the run stopped from the inside (the LeanQA server stopped or was restarted, the browser
    could not start, a crash). The report says why (Reason:), which scenarios finished and which are left; call
    resume_run(run_id) to run only the unfinished ones in the same run (pass the same secrets again). A run ends
-   with one outcome word everywhere: passed | failed | interrupted | cancelled. Only one LeanQA server runs per
+   with one outcome word everywhere: passed | failed | incomplete (no app defect, but some scenarios could not
+   be judged) | interrupted | cancelled. Only one LeanQA server runs per
    data folder: a second `leanqa up` says which process holds it.
 8. STATE done: read issues with list_issues / get_issue (grouped by rule; min_severity to narrow; format='json'
    or GET /api/runs/RUN_ID/issues for a machine-readable list), fix the code, run again to verify. Read the COVERAGE and SCOPE lines before you say something was tested: SCOPE
@@ -157,6 +166,124 @@ how to start it, seeded test accounts) and converts Playwright / Cypress / Selen
 """
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+# --- failures: the same two closing lines on every reply that did not do what was asked ------------------------------
+FAILURE_CODES = {
+    "not_found": "the run, project, scenario, issue or request id is not known",
+    "missing_argument": "a required argument is missing or empty",
+    "invalid_argument": "an argument has a value the tool cannot use",
+    "invalid_scenario": "the scenario is not valid",
+    "invalid_settings": "a setting, a load setting or a project file block is not valid",
+    "needs_user_consent": "the call needs the user's word: ask them, then repeat it with the consent flag it names",
+    "not_allowed": "a safety rule or the project file refuses it",
+    "wrong_state": "the run or request is not in a state this call applies to",
+    "nothing_to_do": "the call would change or start nothing",
+    "not_available": "the feature needs something that is not set up",
+}
+RUN_ID_NEXT = "use the run id from the reply of test_website or run_project (its first line says \"Run <id>\")."
+PROJECTS_NEXT = "list_projects() shows the project ids."
+SCENARIO_NEXT = ("validate_scenarios(scenarios=<the fixed scenarios>) checks them without a run; "
+                 "get_scenario_format() lists every step.")
+
+
+def failed(text: str, code: str, next_step: str) -> str:
+    """A reply that did not do what was asked: ``text`` unchanged, then ``CODE:`` (one of FAILURE_CODES) and the one
+    ``NEXT:`` call or action that resolves it. A text that already has a NEXT line keeps it (never two) and gets
+    only the CODE line; a text that already has a CODE line is returned as it is."""
+    lines = text.splitlines()
+    if any(line.startswith("CODE:") for line in lines):
+        return text
+    if code not in FAILURE_CODES:
+        log.warning("failure reply with a code that is not in FAILURE_CODES: %s", code)
+    log.info("failure reply: %s (%s)", code, FAILURE_CODES.get(code, "unlisted code"))
+    has_next = any(line.startswith("NEXT:") for line in lines)
+    return text.rstrip("\n") + f"\nCODE: {code}" + ("" if has_next else f"\nNEXT: {next_step}")
+
+
+def _no_such(exc: Exception, run_id: str = "", text: str = "") -> str:
+    """The reply for a NotFound raised by core: its text (or ``text``), a code and the call that resolves it."""
+    cause = str(exc)
+    text = text or cause
+    held = run_id or "<run_id>"
+    if cause.startswith("project "):
+        return failed(text, "not_found", PROJECTS_NEXT)
+    if cause.startswith("run ") and cause.endswith("does not exist"):
+        return failed(text, "not_found", RUN_ID_NEXT)
+    if cause.startswith("run "):  # not running, run by another process, not waiting for setup answers
+        return failed(text, "wrong_state", f"get_run(run_id='{held}') shows the state the run is in.")
+    if "no longer waiting" in cause:
+        return failed(text, "wrong_state", f"wait_run(run_id='{held}') shows what the run waits for now.")
+    return failed(text, "not_found", f"wait_run(run_id='{held}') lists the open requests with their ids "
+                                     "(REQUEST #id, PERMISSION #id, SIGNIN #id).")
+
+
+def _folder_failure(text: str, call: str) -> str:
+    """A refused project folder (create_project / bind_project raised ValueError); ``call`` is the call to repeat."""
+    if "outside the projects root" in text:
+        return failed(text, "not_allowed", f"{call} with a folder inside the projects root the message names.")
+    if text.startswith("give a project folder"):
+        return failed(text, "missing_argument", f"{call} with the absolute path of the source folder.")
+    return failed(text, "invalid_argument", f"{call} with the absolute path of an existing folder.")
+
+
+def _invalid_scenario(text: str) -> str:
+    return failed(text, "invalid_scenario", SCENARIO_NEXT)
+
+
+def _load_failure(exc: Exception, project_id: str) -> str:
+    """The reply for an error that stopped a load test (core.start_load_test) from starting."""
+    from ..load.run import LoadRefused
+
+    text = f"Not started: {exc}"
+    cause = str(exc)
+    if isinstance(exc, NotFound):
+        return _no_such(exc, text=text)
+    if isinstance(exc, LoadRefused):
+        if "user_confirmed=true" in cause:
+            return failed(text, "needs_user_consent", "ask the user; if they agree, repeat "
+                          f"start_load_test(project_id='{project_id}', user_confirmed=true) with the same other "
+                          "arguments.")
+        if "no URL to send load to" in cause:
+            return failed(text, "not_available", f"set_project_context(project_id='{project_id}', "
+                          "base_url='http://localhost:3000') says where the app runs.")
+        return failed(text, "not_allowed", "get_load_test_format() lists the safety rules; change the targets "
+                      f"(paths=[...]) and call start_load_test(project_id='{project_id}') again.")
+    if "no URL yet" in cause:
+        return failed(text, "not_available", f"set_project_context(project_id='{project_id}', "
+                      "base_url='http://localhost:3000') says where the app runs.")
+    if cause.startswith("no load profile"):
+        return failed(text, "invalid_argument", f"start_load_test(project_id='{project_id}', profile='<a listed "
+                      "profile>'), or leave profile out.")
+    return failed(text, "invalid_settings", "get_load_test_format() lists the kinds, stages, thresholds and limits; "
+                  f"fix the load settings and call start_load_test(project_id='{project_id}') again.")
+
+
+def _start_failure(exc: Exception, project_id: str) -> str:
+    """The reply for an error that stopped a run (core.start_run) from starting."""
+    from ..scenarios.scope import ScopeError
+
+    text = str(exc)
+    if isinstance(exc, NotFound):
+        return _no_such(exc)
+    if isinstance(exc, projectfile.ProjectFileError):
+        if "needs the user's consent" in text:
+            return failed(text, "needs_user_consent", "ask the user; if they agree, call "
+                          f"update_project_settings(project_id='{project_id}', changes=<that setting>, "
+                          "user_confirmed=true), then run again without it in settings.")
+        return failed(text, "invalid_settings", "get_project_file_format() shows the leanqa.yml keys; fix the file "
+                      "or the settings you passed and call again.")
+    if isinstance(exc, ScopeError):
+        return failed(text, "invalid_argument", "get_capabilities() lists the check names for checks=[...].")
+    if isinstance(exc, ScenarioError):
+        return _invalid_scenario(text)
+    if "no URL yet" in text:
+        return failed(text, "not_available", f"set_project_context(project_id='{project_id}', "
+                      "base_url='http://localhost:3000') says where the app runs.")
+    if text.startswith("there is nothing to run"):
+        return failed(text, "nothing_to_do", f"list_scenarios(project_id='{project_id}') shows the saved ones; "
+                      f"add_scenario(project_id='{project_id}', scenario_yaml=...) saves one.")
+    return failed(text, "invalid_argument", "check the arguments (get_capabilities() lists the checks and settings) "
+                  "and call again.")
 
 
 def _path(url: str) -> str:
@@ -279,6 +406,8 @@ def _why_failed(summary: dict[str, Any]) -> str:
         return "scenarios failed; audit passed"
     if verdicts.get("scenarios") != "failed":
         parts.append("scenarios passed")
+    elif verdicts.get("audit") != "failed":
+        parts.append("audit passed")  # said, so high issues listed beside the run are not read as its cause
     return "; ".join(parts)
 
 
@@ -483,6 +612,10 @@ def _run_facts(summary: dict[str, Any]) -> list[str]:
     elif beacons:
         lines.append(f"Writes: none that change data; {beacons} analytics beacon{'s' if beacons != 1 else ''} "
                      "(summary.writes).")
+    held, left = list(writes.get("blocked") or []), int(writes.get("left_alone") or 0)
+    if held or left:
+        lines.append(f"WRITES HELD BACK: {left} button(s) not clicked because their label says they change data, "
+                     f"{len(held)} request(s) blocked (approve_side_effects=true lets them through).")
     if summary.get("not_started"):
         lines.append(f"Shared site: NOT STARTED, {summary['not_started']}; nothing was tested (not an app defect).")
     site = summary.get("site_state") or {}
@@ -523,7 +656,10 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         tokens = int(ai.get("tokens_in") or 0) + int(ai.get("tokens_out") or 0)
         roles = summary.get("roles") or []
         lines[0] += (
-            f" in {summary['duration_ms'] / 1000:.0f}s. Scenarios: {sc['passed']}/{sc['total']} passed"
+            f" in {summary['duration_ms'] / 1000:.0f}s"
+            + (f" (of which {protocol.duration(summary['waited_ms'] / 1000)} waiting for an answer)"
+               if (summary.get("waited_ms") or 0) > 0 else "")
+            + f". Scenarios: {sc['passed']}/{sc['total']} passed"
             + (f" ({sc['skipped']} skipped)" if sc.get("skipped") else "")
             + (f", {sc['incomplete']} incomplete (no check after their last action: "
                f"{', '.join(sc.get('incomplete_names') or [])[:120]})" if sc.get("incomplete") else "")
@@ -556,6 +692,24 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
         from ..scenarios.scope import describe
 
         lines.append(f"SCOPE: {describe(options['scope'], summary.get('visited'), summary.get('audits'))}.")
+    not_opened = summary.get("requested_not_opened") or {}
+    if not_opened:
+        lines.append(f"NOT OPENED: {not_opened['path']} was never opened ({not_opened['why']}), so this run says "
+                     "nothing about it.")
+    not_tested = summary.get("requested_not_tested") or []
+    if not_tested:
+        shown = ", ".join(item["path"] for item in not_tested[:6])
+        lines.append(f"NOT TESTED: {len(not_tested)} requested page(s) only showed the sign-in page ({shown}"
+                     + (f" and {len(not_tested) - 6} more" if len(not_tested) > 6 else "") + "), so this run says "
+                     "nothing about them. Run them as a signed-in role: role='NAME' with signin.roles in leanqa.yml, "
+                     "or answer_signin.")
+    if summary.get("unverified_expectations"):
+        lines.append(f"UNVERIFIED: {summary['unverified_expectations']} expectation(s) written by a model failed "
+                     "without ever having held; they are listed as unverified, not as app defects.")
+    host = summary.get("host") or {}
+    if host.get("busy"):
+        lines.append(f"HOST: this machine was busy during the run (load up to {host['load_max']:g} on "
+                     f"{host['cpus']} CPUs); timings were filed as info only.")
     load = summary.get("maybe_load") or {}
     if load:
         why = []
@@ -576,13 +730,23 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
             lines += live_load_lines(core, run_id)
         for question in run["questions"]:
             lines += protocol.request_lines(question)
+        asked: dict[tuple[str, str], int] = {}  # the same question is one line, with how often it was asked
+        for permission in run["permissions"]:
+            if permission["kind"] != "run_setup":
+                key = (str(permission["kind"]), str(permission["detail"]))
+                asked[key] = asked.get(key, 0) + 1
+        said: set[tuple[str, str]] = set()
         for permission in run["permissions"]:
             if permission["kind"] == "run_setup":
                 lines.append(_setup_line(run_id, permission))
             else:
+                key = (str(permission["kind"]), str(permission["detail"]))
+                if key in said:
+                    continue
+                said.add(key)
                 call = f"answer_permission(permission_id='{permission['id']}', allow=true|false)"
                 lines.append(f"PERMISSION #{permission['id']} needs the user's consent ({call}): "
-                             f"{permission['detail']}")
+                             f"{permission['detail']}" + (f" (asked {asked[key]} times)" if asked[key] > 1 else ""))
                 lines += _still_unanswered(core, str(permission["id"]), call)
         signins = run.get("signin_requests") or []
         for request in signins:
@@ -681,7 +845,9 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
             continue
         lines.append(f"Failed scenarios, {CAUSES[cause]}:" if len(by_cause) > 1 or cause != "app"
                      else "Failed scenarios:")
-        lines += [f"- {r['name']}: {clip(r['error'] or '', 400)}" + _reclassified(r) for r in group[:5]]
+        lines += [f"- {r['name']}: {clip(r['error'] or '', 400)}" + _reclassified(r)
+                  + (" [unverified expectation, not an app defect]" if failure_cause(r)[1].get("unverified") else "")
+                  for r in group[:5]]
     lines.append(f"Panel: {panel_url}/runs/{run_id}")
     lines.append(f"STATE: {state}")
     shown = compare["shown"] if compare is not None else run["issues"]
@@ -711,9 +877,25 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     elif status in ("passed", "incomplete") and not layout:
         lines.append("No new issues." if compare is not None and compare["baseline"] else
                      ("No issues found." if not run["issues"] else "No new issues above the minimum severity."))
+    if not any(line.startswith("NEXT:") for line in lines):
+        lines.append(_next_when_finished(run_id, status, bool(failed)))
+        log.debug("run %s: finished report closes with %s", run_id, lines[-1][:60])
     lines += _screenshot_lines(core, run_id, run) if summary else []
     lines += _no_model_lines(core, summary, run.get("project_id") or "")
     return "\n".join(lines)
+
+
+def _next_when_finished(run_id: str, status: str, failed: bool) -> str:
+    """The NEXT line of a finished run that lists no new issue: every report names one next call, or says none."""
+    if status in ("interrupted", "error"):
+        return f"NEXT: resume_run('{run_id}') runs the scenarios that are left, in this run."
+    if status == "cancelled":
+        return "NEXT: nothing. The run was cancelled; start a new one when the user asks."
+    if failed:
+        return "NEXT: read the failed scenarios above; fix, then run again."
+    if status == "failed":
+        return f"NEXT: list_issues('{run_id}', min_severity='high') for what blocks the run; fix, then run again."
+    return f"NEXT: nothing to fix; get_coverage('{run_id}') says what was tested."
 
 
 def _screenshot_lines(core: LeanQA, run_id: str, run: dict[str, Any], limit: int = 20) -> list[str]:
@@ -833,6 +1015,14 @@ def _literal_secret_warning(scenario_yaml: str) -> str:
     return ""
 
 
+def answers_text(statuses: dict[str, int] | None) -> str:
+    """Status codes as `200×1840, 409×35, 503×2`, sorted by code; empty when nothing answered."""
+    def code(item: tuple[str, int]) -> tuple[int, str]:
+        return (int(item[0]), "") if str(item[0]).isdigit() else (10**9, str(item[0]))
+
+    return ", ".join(f"{key}×{count}" for key, count in sorted((statuses or {}).items(), key=code))
+
+
 def live_load_lines(core: LeanQA, run_id: str, full: bool = False) -> list[str]:
     """The LOAD line of a running load test."""
     try:
@@ -855,6 +1045,10 @@ def live_load_lines(core: LeanQA, run_id: str, full: bool = False) -> list[str]:
         lines.append(f"So far: {total.get('requests', 0)} requests, p50 {total.get('p50_ms')}ms, p95 "
                      f"{total.get('p95_ms')}ms, p99 {total.get('p99_ms')}ms, answers {total.get('statuses')}"
                      + (f", errors {total.get('errors')}" if total.get("errors") else ""))
+        here = live.get("this_stage") or {}
+        if answers_text(here.get("statuses")):
+            lines.append(f"Stage {live['stage']}/{live['stages']} so far: {here.get('requests', 0)} requests, "
+                         f"answers: {answers_text(here.get('statuses'))}")
         if live.get("broke"):
             lines.append(f"Broke at stage {live['broke']['stage']}: {live['broke']['why']}")
         lines.append(f"NEXT: adjust_load('{run_id}', users=..|rps=..|extend_s=..|next_stage=true), "
@@ -887,7 +1081,8 @@ def load_lines(result: dict[str, Any] | None, run_id: str, full: bool = False) -
     if full:
         for stage in result.get("stages") or []:
             lines.append(f"- stage {stage['index']}: {stage['users']} visitors, {stage['rps']} req/s, p95 "
-                         f"{stage['p95_ms']}ms, {stage['error_rate']:.1%} failed, {stage['limited']} limited")
+                         f"{stage['p95_ms']}ms, {stage['error_rate']:.1%} failed, {stage['limited']} limited"
+                         + (f", answers: {answers_text(stage.get('statuses'))}" if stage.get("statuses") else ""))
         for probe in (result.get("browser") or [])[:10]:
             lines.append(f"- browser at {probe['t']}s with {probe['users']} visitors: "
                          + (f"page loaded in {probe.get('load_ms')}ms (TTFB {probe.get('ttfb_ms')}ms)"
@@ -919,6 +1114,26 @@ ScenariosArg = Annotated[Any, WithJsonSchema({
                  [{"name": "Home", "steps": [{"goto": "/"}, {"expect_text": "Welcome"}]}]],
     "default": None,
 })]
+
+
+# The values a tool takes, as a schema an agent can read. Each list is kept equal to the code that consumes it by
+# tests/test_round19.py (SEVERITY_ORDER, CAUSES, load.model.Kind, the formats render_report knows).
+Severity = Literal["", "critical", "high", "medium", "low", "info"]  # "" = no filter
+Origin = Literal["own", "third_party", "site", "all"]
+IssueFormat = Literal["text", "json"]
+ReportFormat = Literal["json", "xml", "junit", "junit.xml", "html"]
+FailureCause = Literal["app", "scenario", "tool", "environment", "unclear"]
+InspectPart = Literal["html", "text", "outline", "perf", "storage", "screenshot"]
+SigninSetup = Literal["", "skip", "ask"]  # "" = not answered
+# test_website's signin is read without regard to case or spaces, so the enum is shown but nothing is rejected.
+SigninArg = Annotated[str, WithJsonSchema({"type": "string", "enum": ["", "skip", "ask"], "default": ""})]
+# settings: an object of leanqa.yml / project keys, or its JSON or YAML text; changed_files and routes: a list of paths,
+# or one text with a path per line.
+SettingsArg = Annotated[Any, WithJsonSchema({
+    "anyOf": [{"type": "object"}, {"type": "string"}, {"type": "null"}], "default": None})]
+PathListArg = Annotated[Any, WithJsonSchema({
+    "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}, {"type": "null"}],
+    "default": None})]
 
 
 def _shape(value: Any) -> str:
@@ -997,37 +1212,118 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
                         settings: Any = None, unattended: bool = False, paths: Any = None, checks: Any = None,
                         selector: str = "", follow_links: bool = False, secrets: dict[str, str] | None = None,
                         changed_files: Any = None, only_changed: bool = False, include_json: bool = False,
-                        save_scenarios: bool = False) -> str:
+                        save_scenarios: bool = False, signin: str = "", skip_checks: Any = None) -> str:
     """Shared by the MCP tool and the REST endpoint for agents without MCP."""
     if not url or not url.startswith(("http://", "https://")):
-        return "Give the URL where the app is running, including http:// (for example http://localhost:3000)."
+        return failed("Give the URL where the app is running, including http:// (for example http://localhost:3000).",
+                      "invalid_argument" if url else "missing_argument",
+                      "test_website(url='http://localhost:3000') with the address where the app runs.")
     url = url.rstrip("/")
     try:
         custom = parse_scenarios(scenarios)
     except ScenarioError as exc:
-        return scenario_error(exc)
+        text = scenario_error(exc)
+        if SCENARIO_SHAPES in text:
+            return text  # a wrong shape is answered in one line, and that line already names the next call
+        return _invalid_scenario(text)
+    from .. import serverlock
+    from ..scenarios import intent
+    from ..scenarios import scope as scoping
     from ..scenarios.scope import CHECKS, ScopeError
 
     try:
         scope = _scope(paths, checks, selector, follow_links)
     except ScopeError as exc:  # no known check at all: nothing to run
-        return (str(exc).split(" Known: ")[0] + " Nothing was started. Each check: "
-                + "; ".join(f"{k}: {v}" for k, v in CHECKS.items())
-                + ". Or \"scenarios\" (also \"none\") to run only the given scenarios.")
+        return failed(str(exc).split(" Known: ")[0] + " Nothing was started. Each check: "
+                      + "; ".join(f"{k}: {v}" for k, v in CHECKS.items())
+                      + ". Or \"scenarios\" (also \"none\") to run only the given scenarios.",
+                      "invalid_argument", f"test_website(url='{url}', checks=[...]) with names from the list above.")
+    try:
+        signin_mode = scoping.signin_choice(signin, goal)
+        skipped, skip_unknown = scoping.split_skipped(skip_checks)
+    except ScopeError as exc:  # a value that means nothing must not start a run that does the opposite
+        return failed(str(exc).split(" Known: ")[0].rstrip(".") + ". Nothing was started. Checks: "
+                      + ", ".join(CHECKS) + ".", "invalid_argument",
+                      f"test_website(url='{url}', signin='skip', skip_checks=[...]) with the values the message names.")
+    wants = intent.read_goal(goal)
+    named_checks = [str(c).strip().lower() for c in (_as_list(checks) if isinstance(checks, str) else checks or [])]
 
     base = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
     try:
         project, bound = await core.bind_project(path=project_path, base_url=base)
     except ValueError as exc:
-        return str(exc)
+        return _folder_failure(str(exc), f"test_website(url='{url}', project_path='<absolute folder>')")
 
     if not custom and not scope and SCENARIOS_ONLY_GOAL.search(goal or ""):
-        return ("No scenarios arrived, and the goal asks to run only scenarios, so nothing was started (LeanQA "
-                "would otherwise have explored the whole site). Pass them as `scenarios` (YAML text or a list of "
-                "objects; get_scenario_format shows the format), or say what to test in the goal.")
+        return failed("No scenarios arrived, and the goal asks to run only scenarios, so nothing was started (LeanQA "
+                      "would otherwise have explored the whole site). Pass them as `scenarios` (YAML text or a list "
+                      "of objects; get_scenario_format shows the format), or say what to test in the goal.",
+                      "missing_argument", f"test_website(url='{url}', scenarios=<your YAML>); get_scenario_format() "
+                      "shows the format.")
     # Given scenarios are the selection: a goal never adds pages or packs to them (it stays the run's description).
     planned, needs_flow = generator.scenarios_for_goal(goal) if not custom and not scope else ([], False)
     notes: list[str] = [f"Note: {bound}."] if bound else []
+    if skip_unknown:
+        notes.append(f"Note: unknown check name {scoping.unknown_text(skip_unknown)} in skip_checks left out; the "
+                     "others were skipped.")
+        serverlock.log(core.settings.home, f"test_website: unknown skip_checks left out: {skip_unknown}")
+    if signin_mode == "skip":
+        why = "signin=\"skip\"" if str(signin).strip().lower() == "skip" else "your goal says so"
+        notes.append(f"PLAN: sign-in is skipped ({why}); pages that need it are reported as not tested. "
+                     "Pass signin=\"ask\" to be asked for an account instead.")
+        serverlock.log(core.settings.home, f"test_website: sign-in skipped ({why})")
+    # Forms need permission to submit test data: not planned unless the caller named them or approved the side
+    # effects, and never when the goal says no form is to be submitted (round 18).
+    named_forms = "forms" in named_checks or bool(re.search(generator.FORMS_PATTERN, intent.without_negated(goal), re.I))
+    if wants["forms"] is False:
+        drop_forms = "the goal says no form is to be submitted"
+    elif not approve_side_effects and not named_forms and not _declared_submit(project, settings, base):
+        drop_forms = ("approve_side_effects is false. Pass approve_side_effects=true to run it, or "
+                      "checks=[..., \"forms\"] to be asked first")
+    else:
+        drop_forms = ""
+    leave_out = [*skipped, *(["forms"] if drop_forms else [])]
+    if planned and leave_out:
+        before = [s.name for s in planned]
+        planned = generator.drop_checks(planned, leave_out)
+        gone = [n for n in before if n not in [s.name for s in planned]]
+        if gone:
+            serverlock.log(core.settings.home, f"test_website: left out of the plan: {gone} ({leave_out})")
+        if drop_forms and any(generator.pack_key(n) == "forms" for n in gone):
+            notes.append(f"PLAN: the forms check was left out: {drop_forms}.")
+        if skipped and gone:
+            notes.append("PLAN: skip_checks left out: " + ", ".join(gone) + ".")
+        if not planned and not custom and not needs_flow:
+            return failed("skip_checks (and the forms rule) left out every check this run would have run, so "
+                          "nothing was started. Skipped: " + ", ".join(leave_out) + ".", "nothing_to_do",
+                          f"test_website(url='{url}', skip_checks=[...]) naming fewer checks, or checks=[...] to say "
+                          "what to run.")
+    if skipped and custom and not scope:
+        notes.append("PLAN: skip_checks changes nothing here: only your scenarios run.")
+    pruned = False
+
+    def prune_scope() -> str:
+        """The scope's checks without what was skipped and without forms the run may not submit; run once, after
+        the checks, the defaults and the goal's additions are worked out. A message when nothing is left."""
+        nonlocal pruned
+        if pruned or not scope or scoping.scenarios_only(scope["checks"]):
+            return ""
+        pruned = True
+        dropped = [c for c in skipped if c in scope["checks"]]
+        if dropped:
+            scope["checks"] = [c for c in scope["checks"] if c not in dropped]
+            notes.append(f"PLAN: skip_checks left out {', '.join(dropped)}.")
+            serverlock.log(core.settings.home, f"test_website: skip_checks left {dropped} out of the scope")
+        if drop_forms and "forms" in scope["checks"]:
+            scope["checks"] = [c for c in scope["checks"] if c != "forms"]
+            notes.append(f"PLAN: the forms check was left out: {drop_forms}.")
+            serverlock.log(core.settings.home, f"test_website: the forms check was left out: {drop_forms}")
+        if not scope["checks"]:
+            return failed("skip_checks (and the forms rule) left out every check of this run, so nothing was "
+                          "started. Skipped: " + ", ".join(leave_out) + ".", "nothing_to_do",
+                          f"test_website(url='{url}', skip_checks=[...]) naming fewer checks, or checks=[...] to say "
+                          "what to run.")
+        return ""
     if scope and scope.get("ignored"):
         from ..scenarios.scope import unknown_text
 
@@ -1040,8 +1336,6 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         notes.append(f"PLAN: only your {rows} scenario{'s' if rows != 1 else ''} (the goal adds nothing to them).")
     elif goal and scope:
         # paths decide the pages; the goal may name checks that were left out of `checks`, and those are added.
-        from ..scenarios import scope as scoping
-
         if scoping.scenarios_only(scope["checks"]):
             notes.append("PLAN: checks asks for scenarios only and none were given, so the goal added nothing.")
         else:
@@ -1050,7 +1344,9 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
             notes.append("PLAN: paths/checks decide what runs; your goal also names "
                          + (f"{', '.join(added)}, added to the checks." if added else
                             "no check beyond them, so it added nothing (it stays the run's description)."))
-        if generator.FLOW_HINT.search(goal) and not scoping.scenarios_only(scope["checks"]):
+            if message := prune_scope():
+                return message
+        if generator.FLOW_HINT.search(intent.without_negated(goal)) and not scoping.scenarios_only(scope["checks"]):
             # The goal names a journey: plan it inside the paths, or stop before anything runs with a stub.
             from .. import serverlock
 
@@ -1082,6 +1378,8 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
         notes.append("PLAN: your goal was read as: " + (", ".join(s.name for s in planned) or "a user journey")
                      + (" + a user journey" if needs_flow and planned else "")
                      + ". For an exact selection pass paths=[...] and/or checks=[...] instead of a goal.")
+    if message := prune_scope():  # a scope without a goal, or with given scenarios: the same rules
+        return message
     if needs_flow and not custom:
         router = core.router()
         flows = await generator.plan_with_ai(router, project, goal) if router.text_enabled else []
@@ -1112,16 +1410,22 @@ async def delegate_test(core: LeanQA, *, url: str, goal: str = "", scenarios: An
                 scenario.steps[0].value = value
     if scope and urlsplit(url).path not in ("", "/"):
         scope["start"] = _path(url)  # every pass over the scope (desktop, phone, tablet) starts at the page given
+    start = _path(url) if urlsplit(url).path not in ("", "/") else ""
+    if start:  # the run opens this page first, whatever scenarios it plans or was given (round 18)
+        serverlock.log(core.settings.home, f"test_website: the page {start} is the run's start page")
     try:
         run = await core.start_run(project["id"], scenarios=custom + planned, options={
             "agent": True, "goal": goal, "auto_approve": approve_side_effects,
             "bound_by": "folder" if project_path else "address",
+            **({"start": start} if start else {}), **({"signin": "skip"} if signin_mode == "skip" else {}),
+            **({"no_forms": True} if wants["forms"] is False else {}),
             **({"given_only": True} if custom and not scope else {}),
+            **({"planned_only": True} if not custom and not scope else {}),  # only_changed may replace the plan
             "settings": _with_unattended(settings, unattended), **({"scope": scope} if scope else {}),
             **({"changed_files": _as_list(changed_files), "only_changed": only_changed} if changed_files else {}),
         }, secrets=_secrets(secrets))
     except ValueError as exc:
-        return str(exc)
+        return _start_failure(exc, project["id"])
     kept = ""
     if custom and save_scenarios:
         saved = _save_given(core, project["id"], custom)
@@ -1199,6 +1503,8 @@ def issue_text(core: LeanQA, issue: dict[str, Any], panel_url: str) -> str:
                 else "of the page when the issue was found")
         lines += ["", f"Screenshot ({when}): {panel_url}/artifacts/{issue['screenshot']}",
                   f"Screenshot file: {core.settings.artifacts_dir / issue['screenshot']}"]
+    if raw.get(ISSUE_HTML_KEY):  # the page's markup when the issue was found, a file an agent can read
+        lines.append(f"HTML file: {core.settings.artifacts_dir / raw[ISSUE_HTML_KEY]}")
     history = core.issue_history(issue)
     older = [h for h in history if (h.get("created_at") or 0) < (issue.get("created_at") or 0)]
     before = (older[0].get("details") or {}).get("all_elements") if older else None
@@ -1218,6 +1524,20 @@ def issue_text(core: LeanQA, issue: dict[str, Any], panel_url: str) -> str:
             lines.append(f"- run {other['run_id']} ({_when(other.get('created_at'))})"
                          + (f": step {step}" if step else "") + f": {other['title'][:120]}")
     return "\n".join(lines)
+
+
+def _declared_submit(project: dict[str, Any], settings: Any, base: str) -> bool:
+    """Does the project file (or the run's settings) say that test data may be submitted into forms? That counts
+    as the approval approve_side_effects would give."""
+    try:
+        for_file, _ = projectfile.split_settings(settings)
+        stored = (project.get("settings") or {}).get("project_file") or {}
+        if stored:
+            for_file = projectfile._merge(stored, for_file)
+        spec = projectfile.resolve(project.get("path") or "", for_file or None)
+    except Exception:  # a broken file is reported by start_run, with its own message
+        return False
+    return spec is not None and spec.decided("submit_forms", base) is True
 
 
 def _with_unattended(settings: Any, unattended: bool) -> Any:
@@ -1293,17 +1613,19 @@ def _reporter(ctx: Context | None) -> Callable[[dict[str, Any]], Awaitable[None]
 
 # --- the handshake ----------------------------------------------------------------------------------------------
 async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", capabilities: Any = None,
-                        context: str = "", agent_name: str = "") -> str:
+                        context: str = "", agent_name: str = "", home: Path | None = None) -> str:
     """Find or register the project, record what the agent can do, and list what LeanQA still lacks."""
     if not project_path and not url:
-        return "Give project_path (the source folder), url (where the app runs), or both."
+        return failed("Give project_path (the source folder), url (where the app runs), or both.",
+                      "missing_argument", "connect(project_path='<absolute folder>', url='http://localhost:3000').")
     if url and not url.startswith(("http://", "https://")):
-        return "The url needs http:// or https:// (for example http://localhost:3000)."
+        return failed("The url needs http:// or https:// (for example http://localhost:3000).", "invalid_argument",
+                      "connect(url='http://localhost:3000') with the address where the app runs.")
     base = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}" if url else ""
     try:
         project, bound = await core.bind_project(path=project_path, base_url=base)
     except ValueError as exc:
-        return str(exc)
+        return _folder_failure(str(exc), "connect(project_path='<absolute folder>')")
     caps = protocol.clean_capabilities(capabilities)
     profile = core.set_agent_profile(project["id"], capabilities=caps, name=agent_name or None,
                                      context=context.strip()[:4000] or None, protocol=protocol.PROTOCOL_VERSION)
@@ -1358,6 +1680,19 @@ async def agent_connect(core: LeanQA, *, project_path: str = "", url: str = "", 
                      "get_project_file_format(project_path) suggests a leanqa.yml with signin.preset: wordpress, the "
                      "admin screens, scope.scripts and audits.api_access.")
     lines.append(cli_line(project["id"]))
+    from .. import agents
+    from ..doctor import not_registered_line
+
+    # the CLI agent's user file, read where `home` says (default: this machine's); the project's own folder or none
+    hint = not_registered_line(core.settings.host, core.settings.port, Path(project["path"] or home or Path.home()),
+                               home)
+    if hint:
+        lines.append(hint)
+        from .. import serverlock
+
+        serverlock.log(core.settings.home, f"connect: LeanQA is not registered with "
+                       f"{agents.BY_ID[agents.CLI_AGENT_ID].label} (no entry in its user file): gave the command "
+                       f"to paste for project {project['id']}")
     target = project["base_url"] or "URL"
     lines.append(f"NEXT: test_website(url='{target}', goal='everything') or run_project('{project['id']}'); "
                  "for one part: test_website(url, paths=[...], checks=[...]).")
@@ -1454,13 +1789,14 @@ def set_context(core: LeanQA, project_id: str, *, base_url: str = "", start_comm
     try:
         project = core.project(project_id)
     except NotFound as exc:
-        return str(exc)
+        return _no_such(exc)
     values: dict[str, Any] = {}
     saved = []
     refused = ""
     if base_url:
         if not base_url.startswith(("http://", "https://")):
-            return "base_url needs http:// or https://."
+            return failed("base_url needs http:// or https://.", "invalid_argument",
+                          f"set_project_context(project_id='{project_id}', base_url='http://localhost:3000').")
         values["base_url"] = base_url
         saved.append("base_url")
     if start_command:
@@ -1499,8 +1835,12 @@ def set_context(core: LeanQA, project_id: str, *, base_url: str = "", start_comm
     if profile:
         core.set_agent_profile(project_id, **profile)
     if not saved:
-        return refused or ("Nothing to save: give base_url, start_command, account_identifier/account_password, "
-                           "notes or capabilities.")
+        if refused:
+            return failed(refused, "needs_user_consent", "ask the user; if they agree, call "
+                          f"set_project_context(project_id='{project_id}', start_command=..., user_confirmed=true).")
+        return failed("Nothing to save: give base_url, start_command, account_identifier/account_password, notes or "
+                      "capabilities.", "missing_argument",
+                      f"set_project_context(project_id='{project_id}', base_url='http://localhost:3000').")
     remaining = _gaps(core.project(project_id), core.agent_profile(project_id))
     return (f"Saved {', '.join(saved)}." + (" Still missing: " + " ".join(remaining) if remaining else " Nothing missing.")
             + (f" {refused}" if refused else ""))
@@ -1540,13 +1880,16 @@ def _answer_signin_request(core: LeanQA, request_id: str, answer: str, decline: 
     if not decline:
         parsed = parse_json(answer)
         if not isinstance(parsed, dict):
-            return (f"#{request_id} is a SIGNIN request: answer with JSON like {{\"identifier\": \"...\", "
-                    "\"password\": \"...\"}, or decline=true to continue without signing in.")
+            return failed(f"#{request_id} is a SIGNIN request: answer with JSON like {{\"identifier\": \"...\", "
+                          "\"password\": \"...\"}, or decline=true to continue without signing in.",
+                          "invalid_argument", f"answer_signin(request_id='{request_id}', identifier=..., "
+                          "password=...) takes the same details, or answer_request(request_id='"
+                          f"{request_id}', decline=true) continues without signing in.")
         values = {SIGNIN_JSON_KEYS[k]: str(v) for k, v in parsed.items() if k in SIGNIN_JSON_KEYS and v}
     try:
         result = core.answer_credentials(request_id, values)
     except NotFound as exc:
-        return f"#{request_id}: {exc}"
+        return _no_such(exc, text=f"#{request_id}: {exc}")
     return f"#{request_id} recorded. NEXT: wait_run('{result['run_id']}', wait_seconds=60)."
 
 
@@ -1556,8 +1899,15 @@ def _answer(core: LeanQA, request_id: str, answer: str, decline: bool) -> str:
         return _answer_signin_request(core, request_id, answer, decline)
     try:
         row = core.answer_question(request_id, answer, decline=decline)
-    except (NotFound, ValueError) as exc:
-        return f"#{request_id}: {exc}"
+    except NotFound as exc:
+        return _no_such(exc, text=f"#{request_id}: {exc}")
+    except ValueError as exc:
+        if "is empty" in str(exc):
+            return failed(f"#{request_id}: {exc}", "missing_argument",
+                          f"answer_request(request_id='{request_id}', answer=...), or "
+                          f"answer_request(request_id='{request_id}', decline=true) when you cannot.")
+        return failed(f"#{request_id}: {exc}", "wrong_state", "wait_run(run_id='<run_id>') shows what the run "
+                      "waits for now; answer a request that is still open.")
     run = core.run(row["run_id"])
     waiting = core.db.one("SELECT COUNT(*) AS n FROM questions WHERE run_id = ? AND status = 'pending'",
                           [row["run_id"]]) or {}
@@ -1569,20 +1919,54 @@ def _answer(core: LeanQA, request_id: str, answer: str, decline: bool) -> str:
             f"NEXT: wait_run('{row['run_id']}', wait_seconds={protocol.suggest_wait(eta, _wait_limit(core))}).")
 
 
+async def inspect_one(core: LeanQA, *, url: str, parts: Any = None, wait_seconds: int = 45, signin: str = "",
+                      secrets: dict[str, str] | None = None, panel_url: str = "") -> str:
+    """One read-only look at a page (the inspect_page tool): a run of two steps, open and inspect, with the request
+    log and the console kept in full and no audit. The reply is what was found, or the run report when the page
+    could not be inspected or the run is still going."""
+    path = urlsplit(url).path or "/"
+    query = urlsplit(url).query
+    scenario = {"name": f"Inspect {path}"[:80], "steps": [
+        {"goto": path + (f"?{query}" if query else "")},
+        {"inspect": {"name": "inspect", "parts": [str(p) for p in parts or []]}}]}
+    report = await delegate_test(
+        core, url=url, scenarios=[scenario], checks=[], wait_seconds=wait_seconds, signin=signin, secrets=secrets,
+        panel_url=panel_url, settings={"capture_network": "full", "capture_console": "all", "auto_audit": False})
+    found = re.search(r"^Run (\w+):", report, re.M)
+    if not found or any(line.startswith("CODE:") for line in report.splitlines()):
+        return report
+    run_id = found.group(1)
+    if core.run(run_id)["status"] in ACTIVE:
+        return report + f"\nTHEN: get_artifact(run_id='{run_id}') lists what the inspection saved."
+    seen = inspecting.inspection_text(core, run_id)
+    if not seen:
+        log.info("inspect_page: run %s saved no inspection; the run report is returned", run_id)
+        return report
+    log.info("inspect_page: run %s inspected %s", run_id, path)
+    issues = len(core.run_detail(run_id)["issues"])
+    # An inspection is a look, not a verdict: the run's pass or fail is not the headline, what it met is one line.
+    met = (f" While opening it the run met {issues} issue(s): list_issues(run_id='{run_id}')." if issues else "")
+    return f"Run {run_id}: page inspected.{met}\n{seen}"
+
+
 def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServer:
     mcp = MCPServer(
         name="leanqa", title="LeanQA", version=__version__, instructions=INSTRUCTIONS,
         description="Real-browser web testing with minimal AI spend.",
     )
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Test a Website",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True),
+    )
     async def test_website(url: str, goal: str = "", scenarios: ScenariosArg = None, project_path: str = "",
-                           wait_seconds: int = 45, approve_side_effects: bool = False, settings: Any = None,
+                           wait_seconds: int = 45, approve_side_effects: bool = False, settings: SettingsArg = None,
                            unattended: bool = False, paths: list[str] | None = None, checks: list[str] | None = None,
                            selector: str = "", follow_links: bool = False,
                            secrets: dict[str, str] | None = None, changed_files: list[str] | None = None,
                            only_changed: bool = False, include_json: bool = False,
-                           save_scenarios: bool = False) -> str:
+                           save_scenarios: bool = False, signin: SigninArg = "",
+                           skip_checks: list[str] | None = None) -> str:
         """Test a running web app in a real browser and get a short defect report.
 
         To test only part of the project (exactly that, nothing else is opened):
@@ -1591,11 +1975,19 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                 ["scenarios"] (or "none", or []): run only the scenarios given, no audits.
         selector: one component on those pages (CSS selector): accessibility, clicks and forms stay inside it.
         follow_links: also test the pages those pages link to, inside the same paths.
+        skip_checks: checks to leave out, same names as checks, e.g. ["forms", "clicks"]; removed after the
+                checks, the defaults and the goal's additions are worked out. Without paths or checks it removes
+                the matching packs from the plan. A name LeanQA does not know is reported, not ignored.
         The report then says, per page and check, what ran and what did not and why (get_coverage).
 
-        url: where the app runs, e.g. http://localhost:3000 (a deeper path starts the crawl there).
+        url: where the app runs, e.g. http://localhost:3000 (a deeper path is the page the run opens first,
+              also after sign-in was skipped or declined; a run that never opened it ends incomplete).
         goal: plain language, e.g. "everything", "forms and validation", "accessibility on mobile",
-              "broken links". Empty = full check. Recognised goals cost no AI at all.
+              "broken links". Empty = full check. Recognised goals cost no AI at all. What the goal rules out
+              is honoured: "skip sign-in", "public pages only" mean signin="skip"; "do not submit or fuzz
+              forms", "read-only" plan no forms check.
+        signin: "skip" = never sign in and never ask for an account (pages behind sign-in are reported as not
+              tested); "ask" = ask when a page needs one, whatever the goal says; empty = as the goal says.
         scenarios: optional user journeys to run, as YAML text or a list of objects in the LeanQA
               format (call get_scenario_format once). Write them yourself for exact, free tests.
         project_path: optional absolute path of the source folder; lets LeanQA use the project's
@@ -1603,7 +1995,8 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         wait_seconds: how long to wait for the result (max LEANQA_AGENT_WAIT_MAX_S, default 300). If the
               run is still going you get a run_id to wait on with wait_run.
         approve_side_effects: true if the user agreed that LeanQA may submit test data into forms
-              and start the app. Otherwise the run pauses and asks (or follows leanqa.yml).
+              and start the app. Otherwise the run pauses and asks (or follows leanqa.yml); and no forms
+              check is planned unless you name it (checks=[..., "forms"] or "forms" in the goal).
         settings: optional, for this run: leanqa.yml keys (get_project_file_format), which win over the file,
               and project settings such as {"headless": true} (get_capabilities lists them).
         unattended: never wait for a person; anything not declared gets the safe answer.
@@ -1621,9 +2014,13 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                                    panel_url=panel_url, settings=settings, unattended=unattended, paths=paths,
                                    checks=checks, selector=selector, follow_links=follow_links, secrets=secrets,
                                    changed_files=changed_files, only_changed=only_changed,
-                                   include_json=include_json, save_scenarios=save_scenarios)
+                                   include_json=include_json, save_scenarios=save_scenarios, signin=signin,
+                                   skip_checks=skip_checks)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Connect a Project",
+        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def connect(project_path: str = "", url: str = "", capabilities: list[str] | None = None,
                       context: str = "", agent_name: str = "") -> str:
         """Start here when the user says "connect to LeanQA". Registers the project (or finds it again) and tells
@@ -1631,25 +2028,33 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
 
         project_path: absolute path of the source folder (lets LeanQA read routes, seeders, existing tests).
         url: where the app runs, e.g. http://localhost:3000.
-        capabilities: any of read_code, db_query (read-only queries on the dev database), run_command, seed.
+        capabilities: any of read_code, db_query (read-only queries on the dev database), run_command, seed,
+        view_images.
         context: 3-5 lines on what the app is for and its main user journeys.
         """
         return await agent_connect(core, project_path=project_path, url=url, capabilities=capabilities,
                                    context=context, agent_name=agent_name)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Set Project Context",
+        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     def set_project_context(project_id: str, base_url: str = "", start_command: str = "",
                             account_identifier: str = "", account_password: str = "", notes: str = "",
                             capabilities: list[str] | None = None, user_confirmed: bool = False) -> str:
         """Give LeanQA what connect listed as missing: where the app runs, how to start it, a test account that
-        exists in the development database, notes on the app, or changed capabilities. Remembered for every run.
+        exists in the development database, notes on the app, or changed capabilities. Remembered for every run:
+        the account's password is stored with the project, so give a test account only.
         A start_command that is not an ordinary dev-server command is saved only with user_confirmed=true: ask
         the user first."""
         return set_context(core, project_id, base_url=base_url, start_command=start_command,
                            account_identifier=account_identifier, account_password=account_password, notes=notes,
                            capabilities=capabilities, user_confirmed=user_confirmed)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Wait for a Run",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     async def wait_run(run_id: str, wait_seconds: int = 60, ctx: Context | None = None) -> str:
         """Wait for a run without spending tokens: returns when it finishes, needs you or the user, or wait_seconds
         pass (the report's NEXT line suggests how long). One call waits at most LEANQA_AGENT_WAIT_MAX_S seconds
@@ -1658,24 +2063,30 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         try:
             core.run(run_id)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
         capped = await _wait(core, run_id, wait_seconds, _reporter(ctx))
         return _capped_note(core, run_id, capped) + run_report(core, run_id, panel_url)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Run Report",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     async def get_run(run_id: str, wait_seconds: int = 0, ctx: Context | None = None) -> str:
         """Status and compact report of a run. wait_seconds > 0 waits like wait_run."""
         try:
             core.run(run_id)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
         capped = await _wait(core, run_id, wait_seconds, _reporter(ctx))
         return _capped_note(core, run_id, capped) + run_report(core, run_id, panel_url)
 
-    @mcp.tool()
-    def list_issues(run_id: str, severity: str = "", kind: str = "", limit: int = 40, new_only: bool = False,
-                    group: bool = True, min_severity: str = "", third_party: bool = False,
-                    origin: str = "own", format: str = "text") -> str:  # noqa: A002
+    @mcp.tool(
+        title="List Run Issues",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def list_issues(run_id: str, severity: Severity = "", kind: str = "", limit: int = 40, new_only: bool = False,
+                    group: bool = True, min_severity: Severity = "", third_party: bool = False,
+                    origin: Origin = "own", format: IssueFormat = "text") -> str:  # noqa: A002
         """Issues of a run, worst first. By default one line per rule, with the pages it was found on (group=false:
         one line per page). Filter by severity (exactly: critical|high|medium|low|info), min_severity (that or
         worse; default: the project's report.min_severity, else everything), kind (console|network|a11y|layout|
@@ -1688,8 +2099,11 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             try:
                 data = core.run_issues(run_id, min_severity=min_severity or severity,
                                        origin="" if origin == "all" else ("third_party" if third_party else origin))
-            except (NotFound, ValueError) as exc:
-                return str(exc)
+            except NotFound as exc:
+                return _no_such(exc, run_id)
+            except ValueError as exc:
+                return failed(str(exc), "invalid_argument",
+                              f"list_issues(run_id='{run_id}', format='json', min_severity='high') with a listed severity.")
             text = json.dumps(data, ensure_ascii=False)
             cut = 0
             while len(text) > 200000 and data["issues"]:  # whole issues are left out, never half of one
@@ -1704,7 +2118,7 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                 spec = ((core.run(run_id).get("options") or {}).get("spec") or {})
                 min_severity = (spec.get("report") or {}).get("min_severity") or ""
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
         wanted = "third_party" if third_party else (origin if origin in ("own", "third_party", "site", "all") else "own")
         outside = [i for i in issues if issue_origin(i) != "own"]
         issues = issues if wanted == "all" else [i for i in issues if issue_origin(i) == wanted]
@@ -1741,7 +2155,10 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                          "origin='third_party' or origin='site' lists them)")
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Issue Detail",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_issue(issue_id: str = "", id: str = "", run_id: str = "") -> str:  # noqa: A002 (id: agents use it)
         """Full detail of one issue (issue_id, e.g. "#7e532486a882" as the run report shows it): explanation, where
         it is, affected elements and the screenshot. The same problem keeps its id from run to run: run_id picks
@@ -1749,33 +2166,56 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         issue = core.issue(issue_id or id, run_id)
         if issue is None:
             if run_id and (issue_id or id):
-                return f"Issue not found in run {run_id}."
-            return "Issue not found." if (issue_id or id) else "Give issue_id, as the run report shows it (#...)."
+                return failed(f"Issue not found in run {run_id}.", "not_found",
+                              f"list_issues(run_id='{run_id}') shows the issue ids of that run.")
+            if issue_id or id:
+                return failed("Issue not found.", "not_found", "list_issues(run_id='<run_id>') shows the issue ids "
+                              "of a run (the run id is on the first line of its report).")
+            return failed("Give issue_id, as the run report shows it (#...).", "missing_argument",
+                          "get_issue(issue_id='#...') with an id from the run report or list_issues.")
         return issue_text(core, issue, panel_url)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Answer a Request",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     async def answer_request(request_id: str, answer: str = "", decline: bool = False) -> str:
         """Answer a REQUEST #id a paused run sent you, in the format the request names. decline=true when you
         cannot (the run continues with what LeanQA can do alone). Never invent data. A SIGNIN #id is answered here
         too, with JSON {"identifier": "...", "password": "...", "code": "..."} (the same as answer_signin)."""
         return _answer(core, request_id, answer, decline)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Answer Several Requests",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     async def answer_requests(answers: list[dict[str, Any]]) -> str:
         """Answer several requests in one call: [{"request_id": "...", "answer": "..."} or
         {"request_id": "...", "decline": true}, ...]."""
-        if not answers:
-            return "Give at least one answer."
-        return "\n".join(_answer(core, str(item.get("request_id") or item.get("id") or ""),
-                                 str(item.get("answer") or ""), bool(item.get("decline")))
-                         for item in answers if isinstance(item, dict))
+        replies = [_answer(core, str(item.get("request_id") or item.get("id") or ""), str(item.get("answer") or ""),
+                           bool(item.get("decline"))) for item in answers or [] if isinstance(item, dict)]
+        if not replies:
+            return failed("Give at least one answer.", "missing_argument",
+                          "answer_requests(answers=[{\"request_id\": \"<id>\", \"answer\": \"...\"}]) "
+                          "with an id from a REQUEST #id line.")
+        # One failure closing for the whole call: the first one's CODE and NEXT, the other replies stay as they are.
+        closings = [re.search(r"\nCODE: (\w+)(?:\nNEXT: (.*))?\Z", reply, re.S) for reply in replies]
+        first = next((m for m in closings if m), None)
+        text = "\n".join(reply[:m.start()] if m else reply for reply, m in zip(replies, closings, strict=True))
+        return failed(text, first.group(1), first.group(2) or "") if first else text
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Answer a Question",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     async def answer_question(question_id: str, answer: str) -> str:
         """Older name of answer_request (kept for agents configured before protocol 1)."""
         return _answer(core, question_id, answer, False)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Answer a Permission",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     async def answer_permission(permission_id: str = "", allow: bool | None = None, remember: bool = False,
                                 request_id: str = "") -> str:
         """Relay the user's decision on a PERMISSION #id request (submitting forms, starting the app):
@@ -1783,15 +2223,20 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         Ask the user first; do not decide for them."""
         given = (permission_id or request_id or "").strip()
         if not given or allow is None:
-            return ("Nothing recorded: answer_permission needs permission_id (the id after PERMISSION #) and allow: "
-                    "answer_permission(permission_id='<id>', allow=true|false).")
+            return failed("Nothing recorded: answer_permission needs permission_id (the id after PERMISSION #) and "
+                          "allow: answer_permission(permission_id='<id>', allow=true|false).", "missing_argument",
+                          "ask the user, then call answer_permission(permission_id='<id>', allow=...) with their "
+                          "decision; the id is after PERMISSION # in the run's report.")
         try:
             row = core.answer_permission(given.lstrip("#"), allow, remember)
         except NotFound as exc:
-            return f"Nothing recorded for PERMISSION #{given.lstrip('#')}: {exc}."
+            return _no_such(exc, text=f"Nothing recorded for PERMISSION #{given.lstrip('#')}: {exc}.")
         return f"Recorded. NEXT: wait_run('{row['run_id']}', wait_seconds=60)."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Answer a Sign-in",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     async def answer_signin(request_id: str, identifier: str = "", password: str = "", code: str = "",
                       extra: str | dict[str, str] = "", skip: bool = False, remember: bool = False) -> str:
         """Give the sign-in details a SIGNIN #id request asks for, all in one call: identifier (username, email or
@@ -1813,25 +2258,38 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         try:
             result = core.answer_credentials(request_id, values, remember)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc)
         return f"Recorded. NEXT: wait_run('{result['run_id']}', wait_seconds=60)."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Cancel a Run",
+        annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True, openWorldHint=False),
+    )
     async def cancel_run(run_id: str) -> str:
         """Stop a run (only when the user asks). The app LeanQA started is stopped and its teardown runs."""
+        try:
+            core.run(run_id)
+        except NotFound as exc:
+            return _no_such(exc, run_id)
         core.cancel_run(run_id, by="agent")
         return "Cancel requested."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Pause a Run",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     async def pause_run(run_id: str) -> str:
         """Hold a run where it is, only when the user asks. The user resumes it from the page or the panel."""
         try:
             core.pause_run(run_id, by="agent", reason="the coding agent paused it")
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
         return f"Paused. NEXT: resume_run('{run_id}') when the user says so."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Resume a Run",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     async def resume_run(run_id: str, secrets: dict[str, str] | None = None) -> str:
         """Continue a paused run (only when the user asks), or finish an interrupted one: STATE interrupted means
         LeanQA stopped during the run (a restart, a browser that would not start); resume_run runs only the
@@ -1839,18 +2297,28 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         first call: they are never stored."""
         try:
             resumed = core.resume_run(run_id, by="agent", secrets=secrets)
-        except (NotFound, ValueError) as exc:
-            return str(exc)
+        except NotFound as exc:
+            return _no_such(exc, run_id)
+        except ValueError as exc:
+            return failed(str(exc), "wrong_state", f"get_run(run_id='{run_id}') shows the run's result; "
+                          "start_load_test(project_id='<project_id>') starts the test again.")
         if not resumed:
-            return "Nothing to resume: the run is neither paused nor interrupted with scenarios left."
+            return failed("Nothing to resume: the run is neither paused nor interrupted with scenarios left.",
+                          "wrong_state", f"get_run(run_id='{run_id}') shows the state the run is in.")
         return f"Resumed. NEXT: wait_run('{run_id}', wait_seconds=60)."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Scenario Format",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_scenario_format() -> str:
         """The YAML format for user-journey scenarios accepted by test_website and add_scenario."""
         return DSL_REFERENCE
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Project File Format",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    )
     async def get_project_file_format(project_path: str = "", base_url: str = "") -> str:
         """The format of leanqa.yml, the file a project keeps in its root so runs never stop to ask: how to start
         the app on a throwaway database, test accounts per role, forms, outside hosts, minimum severity, scope,
@@ -1877,35 +2345,50 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                 text += f"\nNo suggestion: {exc}"
         return text
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Answer Run Setup",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     async def answer_run_setup(run_id: str, start_app: bool | None = None, submit_forms: bool | None = None,
-                               signin: str = "") -> str:
+                               signin: SigninSetup = "") -> str:
         """Answer a run's SETUP request: everything it may need decided, at once, before the browser starts. Ask
         the user first. signin: skip | ask. A question left out gets the safe answer (no / skip)."""
         try:
             core.answer_run_setup(run_id, start_app=start_app, submit_forms=submit_forms, signin=signin or None)
-        except (NotFound, ValueError) as exc:
-            return str(exc)
+        except NotFound as exc:
+            return _no_such(exc, run_id)
+        except ValueError as exc:
+            return failed(str(exc), "invalid_argument", f"answer_run_setup(run_id='{run_id}', signin='skip') "
+                          "with skip or ask.")
         return f"Recorded. NEXT: wait_run('{run_id}', wait_seconds=60)."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Accept Baseline Issues",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     def accept_baseline(run_id: str, issue_ids: list[str] | None = None) -> str:
         """Accept a run's issues (all, or the given ids) as known: later reports count them as still open, not
         new, so only what a change breaks shows up. Use it once the user agrees these can wait."""
         try:
             count = core.accept_baseline(run_id, issue_ids)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
+        if issue_ids and not count:  # ids were named and none of them is an issue of this run
+            return failed(f"Accepted {count} issue(s) into the project's baseline.", "not_found",
+                          f"list_issues(run_id='{run_id}') shows the issue ids of that run.")
         return f"Accepted {count} issue(s) into the project's baseline."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="List Untested Routes",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def list_untested(run_id: str, reason: str = "") -> str:
         """Routes a run did not test, each with the reason: needs_signin, needs another role, needs_params,
         not_reached (nothing links to it), page_limit, excluded, error. Filter by reason."""
         try:
             untested = (core.run(run_id).get("summary") or {}).get("untested") or {}
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
         items = untested.get("items") or []
         kept = len(items)
         items = [i for i in items if not reason or i["reason"].startswith(reason)]
@@ -1921,7 +2404,10 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             lines.append(f"The run kept the first {kept} of {untested['total']} untested routes.")
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Analyze a Project",
+        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def analyze_project(path: str) -> str:
         """Read a project folder (any language) without running it: stack, how to start it, routes,
         existing tests. Also registers it in LeanQA so its tests appear in the panel."""
@@ -1929,7 +2415,7 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             known = core.find_project_by_path(path) if path else None
             project = await core.reanalyze(known["id"]) if known else await core.create_project(path=path)
         except ValueError as exc:
-            return str(exc)
+            return _folder_failure(str(exc), "analyze_project(path='<absolute folder>')")
         from ..analyzer.recipes import verify_starts
 
         suggested = ""
@@ -1982,19 +2468,28 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         ]
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Find App URL",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True),
+    )
     async def find_app_url(project_id: str) -> str:
         """Ask the configured AI model where a project's app runs (URL and start command) and store the answer.
         Use it when a run says the URL answers with the wrong server or nothing answers."""
         try:
             result = await core.resolve_target(project_id)
+        except NotFound as exc:
+            return _no_such(exc)
         except (ValueError, LookupError) as exc:
-            return str(exc)
+            return failed(str(exc), "not_available", f"set_project_context(project_id='{project_id}', "
+                          "base_url='http://localhost:3000', start_command=...) says where the app runs yourself.")
         answer = result["answer"]
         return (f"Base URL: {answer['base_url']}\nStart command: {result['project']['start_command'] or 'none'}\n"
                 f"Reason: {answer['reason']}")
 
-    @mcp.tool()
+    @mcp.tool(
+        title="List Projects",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def list_projects() -> str:
         """Projects registered in LeanQA with their last result."""
         rows = core.projects()
@@ -2005,13 +2500,16 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             f"last={(p['last_run'] or {}).get('status', 'never run')}" for p in rows
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        title="List Scenarios",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def list_scenarios(project_id: str) -> str:
         """Scenarios of a project: id, source (project-test | smart | ai | agent | manual), name."""
         try:
             core.project(project_id)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc)
         lines = [f"{s['id']}  [{s['source']}]{'' if s['enabled'] else ' (disabled)'}  {s['name']}"
                  for s in core.scenarios(project_id)]
         rejected = ((core.project(project_id).get("analysis") or {}).get("tests") or {}).get("rejected") or []
@@ -2020,19 +2518,27 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             lines += [f"- {r['name']} ({r['origin']}): {r['reason']}" for r in rejected[:20]]
         return "\n".join(lines) or "No scenarios."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Add a Scenario",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     def add_scenario(project_id: str, scenario_yaml: str) -> str:
         """Save a user-journey scenario to a project so it runs on every future test run."""
         try:
             row = core.save_scenario(project_id, scenario_yaml, source="agent")
-        except (ScenarioError, NotFound) as exc:
-            return f"Not saved: {exc}"
+        except ScenarioError as exc:
+            return _invalid_scenario(f"Not saved: {exc}")
+        except NotFound as exc:
+            return _no_such(exc, text=f"Not saved: {exc}")
         return f"Saved scenario {row['id']}: {row['name']}" + _literal_secret_warning(scenario_yaml)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Run Project Scenarios",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True),
+    )
     async def run_project(project_id: str, scenario_ids: list[str] | None = None, wait_seconds: int = 45,
-                          approve_side_effects: bool = False, settings: Any = None, unattended: bool = False,
-                          changed_files: Any = None, routes: Any = None, only_changed: bool = False,
+                          approve_side_effects: bool = False, settings: SettingsArg = None, unattended: bool = False,
+                          changed_files: PathListArg = None, routes: PathListArg = None, only_changed: bool = False,
                           paths: list[str] | None = None, checks: list[str] | None = None, selector: str = "",
                           follow_links: bool = False, secrets: dict[str, str] | None = None) -> str:
         """Run a registered project's saved scenarios (all enabled ones, or the given ids). The project's
@@ -2052,12 +2558,15 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                 **({"scope": scope} if scope else {}),
             }, secrets=_secrets(secrets))
         except (ValueError, NotFound) as exc:
-            return str(exc)
+            return _start_failure(exc, project_id)
         capped = await _wait(core, run["id"], wait_seconds)
         return _capped_note(core, run["id"], capped) + run_report(core, run["id"], panel_url)
 
-    @mcp.tool()
-    async def start_load_test(project_id: str, kind: str = "load", users: int = 0, duration_s: float = 0,
+    @mcp.tool(
+        title="Start a Load Test",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True),
+    )
+    async def start_load_test(project_id: str, kind: LoadKind = "load", users: int = 0, duration_s: float = 0,
                               paths: list[str] | None = None, targets: list[dict[str, Any]] | None = None,
                               stages: list[dict[str, Any]] | None = None, thresholds: dict[str, Any] | None = None,
                               think_ms: int | None = None, rps: float | None = None, role: str = "",
@@ -2086,18 +2595,30 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                                              profile=profile, user_confirmed=user_confirmed,
                                              secrets=_secrets(secrets))
         except (ValueError, NotFound) as exc:
-            return f"Not started: {exc}"
+            return _load_failure(exc, project_id)
+        limit = int(core.settings.load_max_users)
+        cut = ""
+        if users > limit:  # said, not done silently: the numbers in the result are for the lower count
+            cut = (f"LIMIT: {users} visitors asked, {limit} is the most this server runs "
+                   f"(LEANQA_LOAD_MAX_USERS); the test runs with {limit}.\n")
+            log.info("load test of %s: %d visitors asked, cut to the limit of %d", project_id, users, limit)
         capped = await _wait(core, run["id"], wait_seconds)
-        return _capped_note(core, run["id"], capped) + run_report(core, run["id"], panel_url)
+        return cut + _capped_note(core, run["id"], capped) + run_report(core, run["id"], panel_url)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Load Stats",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_load_stats(run_id: str) -> str:
         """Live numbers of a load test while it runs (visitors, requests/s, p50/p95/p99, failures, 429s, stage), or
         its result per stage once it ended."""
         try:
             stats = core.load_stats(run_id)
-        except (ValueError, NotFound) as exc:
-            return str(exc)
+        except NotFound as exc:
+            return _no_such(exc, run_id)
+        except ValueError as exc:
+            return failed(str(exc), "wrong_state", f"get_run(run_id='{run_id}') reports any run; "
+                          "start_load_test(project_id='<project_id>') starts a load test.")
         head = f"Run {run_id}: {stats['status'].upper()}"
         if stats.get("live"):
             return "\n".join([head, *live_load_lines(core, run_id, full=True)])
@@ -2105,7 +2626,10 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             return "\n".join([head, *load_lines(stats["result"], run_id, full=True)])
         return f"{head}; no numbers yet (it is starting)."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Adjust a Load Test",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False),
+    )
     def adjust_load(run_id: str, users: int | None = None, rps: float | None = None, extend_s: float = 0,
                     next_stage: bool = False) -> str:
         """Change a load test while it runs. users: hold exactly this many visitors (-1: back to the plan); rps: cap
@@ -2113,12 +2637,22 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         next_stage: end the current stage now. pause_run / resume_run / cancel_run work as for any run."""
         try:
             change = core.adjust_load(run_id, users=users, rps=rps, extend_s=extend_s, next_stage=next_stage)
-        except (ValueError, NotFound) as exc:
-            return str(exc)
+        except NotFound as exc:
+            return _no_such(exc, run_id)
+        except ValueError as exc:
+            return failed(str(exc), "wrong_state", f"get_run(run_id='{run_id}') shows the state the run is in; "
+                          "adjust_load works only while a load test runs.")
         done = ", ".join(f"{k} {v}" for k, v in change.items() if k != "at") or "nothing changed"
-        return f"Load test {run_id}: {done}.\n" + "\n".join(live_load_lines(core, run_id))
+        reply = f"Load test {run_id}: {done}.\n" + "\n".join(live_load_lines(core, run_id))
+        if done == "nothing changed":
+            return failed(reply, "missing_argument", f"adjust_load(run_id='{run_id}', users=..) with at least one "
+                          "of users, rps, extend_s or next_stage.")
+        return reply
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Load Test Format",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_load_test_format() -> str:
         """How to ask for a load test: the kinds, their defaults, targets, stages, thresholds, limits and safety
         rules, and the load: section of leanqa.yml."""
@@ -2126,7 +2660,10 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
 
         return LOAD_REFERENCE
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Run Summary",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_run_summary(run_id: str) -> str:
         """A finished run as JSON: status, verdicts (scenarios / audit), failed scenarios with their errors, and new
         findings split into those on the pages a change touched (changed_files) and the rest. Each failure has a
@@ -2138,55 +2675,71 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         try:
             return json.dumps(run_json(core, run_id), ensure_ascii=False)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Validate Scenarios",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def validate_scenarios(scenarios: ScenariosArg = None) -> str:
         """Check scenarios without opening a browser: the YAML, every step name and its value. Same input as
         test_website's scenarios."""
         try:
             parsed = parse_scenarios(scenarios)
         except ScenarioError as exc:
-            return scenario_error(exc)
+            return _invalid_scenario(scenario_error(exc))
         if not parsed:
-            return "No scenarios given."
+            return failed("No scenarios given.", "missing_argument", "validate_scenarios(scenarios=<YAML text or a "
+                          "list of scenario objects>); get_scenario_format() shows the format.")
         return "Valid: " + "; ".join(f"“{s.name}” ({len(s.steps)} steps)" for s in parsed) + "."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Capabilities",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_capabilities() -> str:
         """Everything LeanQA can test and how to ask for it: each kind of check, how to test only part of a project,
         settings, and what it cannot do (so you never report something as tested that was not)."""
         return capabilities_text()
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Run Coverage",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_coverage(run_id: str, only_gaps: bool = False) -> str:
         """Per page: how it was opened (by clicking a link or by address), which checks ran, and which did not and
         why; documented API endpoints no page called. only_gaps=true lists only what did not run."""
         try:
             summary = core.run(run_id).get("summary") or {}
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
         return coverage_text(summary, only_gaps)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get User Actions",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_user_actions(run_id: str) -> str:
         """Everything a person did during a run (pause, resume, stop, closed the window, hid the bar, answered in
         the panel, changed settings), in order, with where the run was and the effect on the results."""
         try:
             core.run(run_id)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc, run_id)
         lines = _user_action_lines(core, run_id)
         return "\n".join(lines) if lines else "No person did anything to this run."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get Project Settings",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_settings(project_id: str) -> str:
         """A project's settings: the value each one has for its runs, and whether it comes from the project, the
         global settings or the default. Change them with update_project_settings."""
         try:
             project = core.project(project_id)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc)
         from .. import project_settings
 
         rows = project_settings.effective(core.settings, project.get("settings") or {})
@@ -2199,7 +2752,10 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         lines.append(f"AI: {'a text model is configured' if core.router().text_enabled else 'no model configured'}.")
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Update Project Settings",
+        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     def update_project_settings(project_id: str, changes: dict[str, Any], user_confirmed: bool = False) -> str:
         """Change settings of one project only (its runs use them; other projects keep theirs). changes:
         {"key": value}; null resets a key to the global value or default. get_settings lists keys and allowed
@@ -2218,26 +2774,36 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
             project = core.project(project_id)
             unknown = [k for k in changes if k not in project_settings.PROJECT_KEYS]
             if unknown:
-                return (f"unknown setting {', '.join(map(repr, unknown))}. Project settings: "
-                        f"{', '.join(sorted(project_settings.PROJECT_KEYS))}. Project file blocks (leanqa.yml keys, "
-                        f"kept with this project): {', '.join(sorted(file_keys))}")
+                return failed(f"unknown setting {', '.join(map(repr, unknown))}. Project settings: "
+                              f"{', '.join(sorted(project_settings.PROJECT_KEYS))}. Project file blocks (leanqa.yml "
+                              f"keys, kept with this project): {', '.join(sorted(file_keys))}", "invalid_argument",
+                              f"get_settings(project_id='{project_id}') lists the keys and their allowed values.")
             cleaned = project_settings.clean(changes)
             overlay = _file_overlay(project, for_file) if for_file else None
-        except (NotFound, ValueError) as exc:
-            return str(exc)
+        except NotFound as exc:
+            return _no_such(exc)
+        except ValueError as exc:
+            return failed(str(exc), "invalid_settings", f"get_settings(project_id='{project_id}') lists the keys "
+                          "and their allowed values; get_project_file_format() shows the leanqa.yml blocks.")
         risky = [k for k, v in cleaned.items() if k in project_settings.NEEDS_CONSENT and v]
         if risky and not user_confirmed:
-            return (f"Not changed: {', '.join(risky)} lets LeanQA do more to the app (it may click delete, pay or "
-                    "sign out). Ask the user; if they agree, call again with user_confirmed=true.")
+            return failed(f"Not changed: {', '.join(risky)} lets LeanQA do more to the app (it may click delete, pay "
+                          "or sign out). Ask the user; if they agree, call again with user_confirmed=true.",
+                          "needs_user_consent", "ask the user; if they agree, repeat "
+                          f"update_project_settings(project_id='{project_id}', changes=<the same changes>, "
+                          "user_confirmed=true).")
         if overlay is not None:
             commands = project_settings.new_command_settings(
                 (project.get("settings") or {}).get("project_file") or {}, overlay)
             if commands and not user_confirmed:
                 log.warning("project %s: project file change refused, it would let LeanQA run shell commands "
                             "(%s) and the user has not confirmed", project_id, ", ".join(commands))
-                return ("Not changed: " + "; ".join(f"{k} = {v[:80]}" for k, v in commands.items())
-                        + " would let LeanQA run shell commands on this machine. Ask the user; if they agree, call "
-                          "again with user_confirmed=true.")
+                return failed("Not changed: " + "; ".join(f"{k} = {v[:80]}" for k, v in commands.items())
+                              + " would let LeanQA run shell commands on this machine. Ask the user; if they agree, "
+                                "call again with user_confirmed=true.", "needs_user_consent",
+                              "ask the user; if they agree, repeat "
+                              f"update_project_settings(project_id='{project_id}', changes=<the same changes>, "
+                              "user_confirmed=true).")
             if commands:
                 log.info("project %s: project file change that enables commands saved, the user confirmed: %s",
                          project_id, ", ".join(commands))
@@ -2256,13 +2822,17 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         try:
             core.update_project(project_id, {"settings": current})
         except ValueError as exc:
-            return str(exc)
+            return failed(str(exc), "invalid_settings", f"get_settings(project_id='{project_id}') lists the keys "
+                          "and their allowed values.")
         saved = [f"{k}={json.dumps(v)}" for k, v in {**cleaned, **for_file}.items()]
         return ("Saved for this project: " + ", ".join(saved) + ". Runs already going keep their settings; the next "
                 "run uses these" + (" (project file blocks apply over its leanqa.yml; a run's own settings win)"
                                     if for_file else "") + ".")
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Get AI Status",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     def get_ai_status() -> str:
         """Whether LeanQA has a model configured, which ones (cheapest first), and what that means for your tokens."""
         router = core.router()
@@ -2271,12 +2841,18 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         lines = [f"AI mode: {core.settings.ai_mode}. Budget per run: ${core.settings.ai_budget_usd}."]
         lines.append("Text models: " + (", ".join(m["name"] for m in text) or "none"))
         lines.append("Vision models: " + (", ".join(m["name"] for m in vision) or "none"))
+        from ..ai import ocr
+
+        lines.append("Text in images (OCR): " + ocr.status(router)[1] + ".")
         if not text:
             lines.append(NO_MODEL_TIP)
         return "\n".join(lines)
 
-    @mcp.tool()
-    def set_failure_cause(run_id: str, scenario: str, cause: str, note: str = "", step: int = 0) -> str:
+    @mcp.tool(
+        title="Set Failure Cause",
+        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
+    def set_failure_cause(run_id: str, scenario: str, cause: FailureCause, note: str = "", step: int = 0) -> str:
         """Move a failed scenario to the right cause after you checked it: app (the app is wrong) or scenario | tool
         | environment (the harness was wrong: your scenario's assumption, LeanQA, the network). `scenario` is its
         name as the report shows it; `step` the failed step's number (default: the failed one); say why in `note`.
@@ -2284,17 +2860,31 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         from .. import serverlock
 
         if cause not in CAUSES:
-            return f"Nothing changed: cause is one of {', '.join(CAUSES)}."
+            return failed(f"Nothing changed: cause is one of {', '.join(CAUSES)}.", "invalid_argument",
+                          f"set_failure_cause(run_id='{run_id}', scenario='<name>', cause='app') with a listed cause.")
         try:
             moved = core.reclassify_failure(run_id, scenario, cause, note, step)
-        except (NotFound, ValueError) as exc:
-            return f"Nothing changed: {exc}"
+        except NotFound as exc:
+            return _no_such(exc, run_id, text=f"Nothing changed: {exc}")
+        except ValueError as exc:
+            text = f"Nothing changed: {exc}"
+            if "is still" in str(exc):
+                return failed(text, "wrong_state", f"wait_run(run_id='{run_id}') until the run finished, then call "
+                              "set_failure_cause again.")
+            if str(exc).startswith("no failed scenario"):
+                return failed(text, "not_found", f"get_run_summary(run_id='{run_id}') lists the failed scenarios "
+                              "by name.")
+            return failed(text, "invalid_argument", f"get_run_summary(run_id='{run_id}') shows which step of the "
+                          "scenario failed; pass it as step.")
         serverlock.log(core.settings.home, f"set_failure_cause {run_id} “{scenario}”: {moved['from']} -> {cause}")
         split = failure_split(run_json(core, run_id)["scenarios"]["failures"])
         return (f"“{scenario}” step {moved['step']}: {moved['from']} -> {cause}. Run {run_id} is now "
                 f"{moved['status']}. {split_line(split)}.")
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Diagnose Agent Setup",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
     async def doctor(project_path: str = "") -> str:
         """Why an agent does or does not see LeanQA: is the server on its port LeanQA, does /mcp answer, which agent
         configs (the project and user files of every client `leanqa install-mcp --list` shows) name it for
@@ -2309,27 +2899,37 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         serverlock.log(core.settings.home, f"doctor tool: {faults} fault(s) for sessions in {folder}")
         return render(checks)
 
-    @mcp.tool()
-    def export_report(run_id: str, format: str = "json") -> str:
+    @mcp.tool(
+        title="Export Run Report",
+        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
+    def export_report(run_id: str, format: ReportFormat = "json") -> str:
         """A run's full report as a file: json, xml (JUnit, for CI) or html. Returns the file's path."""
         from ..reports import render_report
 
         try:
             data, _type = render_report(core, run_id, format)
-        except (NotFound, ValueError) as exc:
-            return str(exc)
+        except NotFound as exc:
+            return _no_such(exc, run_id)
+        except ValueError as exc:
+            return failed(str(exc), "invalid_argument", f"export_report(run_id='{run_id}', format='json') with "
+                          "json, xml or html.")
         extension = {"junit": "xml", "junit.xml": "xml"}.get(format, format)
         path = core.settings.artifacts_dir / run_id / f"report.{extension}"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return f"Saved: {path}\nAlso at {panel_url}/api/runs/{run_id}/report.{extension}"
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Update a Scenario",
+        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     def update_scenario(scenario_id: str, scenario_yaml: str = "", enabled: bool | None = None) -> str:
         """Change a saved scenario's steps (scenario_yaml) or turn it on or off (enabled)."""
         row = core.db.get("scenarios", scenario_id)
         if row is None:
-            return "Scenario not found."
+            return failed("Scenario not found.", "not_found", "list_scenarios(project_id='<project_id>') shows the "
+                          "scenario ids of a project.")
         try:
             if scenario_yaml:
                 row = core.save_scenario(row["project_id"], scenario_yaml, scenario_id=scenario_id, enabled=enabled)
@@ -2337,20 +2937,29 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
                 core.db.update("scenarios", scenario_id, {"enabled": enabled})
                 row = core.db.get("scenarios", scenario_id) or row
             else:
-                return "Nothing to change: give scenario_yaml or enabled."
+                return failed("Nothing to change: give scenario_yaml or enabled.", "missing_argument",
+                              f"update_scenario(scenario_id='{scenario_id}', enabled=false) or "
+                              f"update_scenario(scenario_id='{scenario_id}', scenario_yaml=...).")
         except ScenarioError as exc:
-            return f"Not saved: {exc}"
+            return _invalid_scenario(f"Not saved: {exc}")
         return f"Saved scenario {scenario_id}: {row['name']}" + ("" if row.get("enabled", True) else " (disabled)")
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Delete a Scenario",
+        annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True, openWorldHint=False),
+    )
     def delete_scenario(scenario_id: str) -> str:
         """Delete a saved scenario (only when the user asks)."""
         if core.db.get("scenarios", scenario_id) is None:
-            return "Scenario not found."
+            return failed("Scenario not found.", "not_found", "list_scenarios(project_id='<project_id>') shows the "
+                          "scenario ids of a project.")
         core.db.delete("scenarios", scenario_id)
         return "Deleted."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Delete a Project",
+        annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True, openWorldHint=False),
+    )
     def delete_project(project_id: str) -> str:
         """Delete a project with its runs, issues and scenarios (only when the user asks): for a project bound to
         an old or wrong address. Its folder and files are not touched."""
@@ -2359,33 +2968,117 @@ def build_mcp(core: LeanQA, panel_url: str = "http://127.0.0.1:7878") -> MCPServ
         try:
             project = core.project(project_id)
         except NotFound:
-            return "Project not found."
+            return failed("Project not found.", "not_found", PROJECTS_NEXT)
         core.delete_project(project_id)
         serverlock.log(core.settings.home, f"delete_project: {project_id} ({project['name']}, {project['base_url']})")
         return f"Deleted project {project_id} ({project['name']}, {project['base_url'] or 'no address'})."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Clear Project Baseline",
+        annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True, openWorldHint=False),
+    )
     def clear_baseline(project_id: str) -> str:
         """Forget every accepted issue and visual baseline of a project (only when the user asks): the next run
         reports everything again and takes new reference screenshots."""
         try:
             core.project(project_id)
         except NotFound as exc:
-            return str(exc)
+            return _no_such(exc)
         core.clear_baseline(project_id)
         return "Baseline cleared."
 
-    @mcp.tool()
+    @mcp.tool(
+        title="Suggest Scenarios",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True),
+    )
     async def suggest_scenarios(project_id: str, goal: str = "") -> str:
         """Ask LeanQA's configured model to write user-journey scenarios for the project and save them. Without a
         model, write them yourself with add_scenario (get_scenario_format): exact and free."""
         try:
             rows = await core.suggest_scenarios(project_id, goal)
-        except (NotFound, ValueError) as exc:
-            return f"{exc}. Write the journeys yourself instead: get_scenario_format, then add_scenario."
-        return "\n".join(f"Saved {r['id']}: {r['name']}" for r in rows) or "The model suggested nothing usable."
+        except NotFound as exc:
+            return _no_such(exc, text=f"{exc}. Write the journeys yourself instead: get_scenario_format, then "
+                                      "add_scenario.")
+        except ValueError as exc:
+            return failed(f"{exc}. Write the journeys yourself instead: get_scenario_format, then add_scenario.",
+                          "not_available", f"get_scenario_format() shows the format, then "
+                          f"add_scenario(project_id='{project_id}', scenario_yaml=...) saves a journey.")
+        if not rows:
+            return failed("The model suggested nothing usable.", "nothing_to_do",
+                          f"add_scenario(project_id='{project_id}', scenario_yaml=...) with a journey you write "
+                          "yourself (get_scenario_format() shows the format).")
+        return "\n".join(f"Saved {r['id']}: {r['name']}" for r in rows)
 
+    @mcp.tool(
+        title="Inspect a Page",
+        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True),
+    )
+    async def inspect_page(url: str, parts: list[InspectPart] | None = None, wait_seconds: int = 45,
+                           signin: SigninArg = "", secrets: dict[str, str] | None = None) -> str:
+        """Open one page and report what a browser's developer tools show: title and structure, speed numbers,
+        every request (network.har), console messages, cookie and storage names (never values), and files with
+        its markup, visible text, accessibility outline and a screenshot. Read-only: no click, no form.
+        parts: any of html, text, outline, perf, storage, screenshot (default all). Read the files with
+        get_artifact. To find defects use test_website; this is for looking."""
+        return await inspect_one(core, url=url, parts=parts, wait_seconds=wait_seconds, signin=signin,
+                                 secrets=secrets, panel_url=panel_url)
+
+    @mcp.tool(
+        title="Read a Run's File",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+        structured_output=False,
+    )
+    async def get_artifact(run_id: str, name: str = "", query: str = "", offset: int = 0, limit: int = 0,
+                           ocr: bool = False) -> Any:
+        """A file a run saved. Without name: the list (screenshots, page markup, network.jsonl, console.jsonl,
+        inspect files). A screenshot comes back as an image. A text file comes back in parts: offset and limit
+        count lines (.jsonl, .txt, .yml) or characters (.html, .json, .har); query keeps only the lines, or shows
+        the places, that contain it. ocr=true on an image returns the text read in it."""
+        try:
+            if not name.strip():
+                return inspecting.artifact_list(core, run_id)
+            target = inspecting.find_file(core, run_id, name)
+            if target.suffix.lower() in inspecting.IMAGE_TYPES:
+                if ocr:
+                    return await _read_image_text(core, run_id, target)
+                log.info("get_artifact: run %s, image %s (%d bytes)", run_id, target.name, target.stat().st_size)
+                return Image(path=target)
+            if ocr:
+                log.info("get_artifact: ocr asked for %s, which is not an image", target.name)
+                return failed(f"ocr=true reads the text in an image, and {target.name} is not one (images: "
+                              f"{', '.join(sorted(inspecting.IMAGE_TYPES))}).", "invalid_argument",
+                              f"get_artifact(run_id='{run_id}', name='{target.name}') without ocr reads the file.")
+            log.info("get_artifact: run %s, %s, query %r, offset %s", run_id, target.name, query[:40], offset)
+            return inspecting.read_text_file(target, run_id, query, offset, limit)
+        except NotFound as exc:
+            return _no_such(exc, run_id)
+        except inspecting.ArtifactError as exc:
+            return failed(str(exc), exc.code, f"get_artifact(run_id='{run_id}') lists the run's files.")
+
+    guide.register(mcp)
     return mcp
+
+
+async def _read_image_text(core: LeanQA, run_id: str, target: Path) -> str:
+    """The text in a run's image, one line per text line: local OCR, then a vision model. Never the agent, which is
+    the caller and can open the image itself."""
+    from ..ai import ocr
+
+    try:
+        project_id = str(core.run(run_id).get("project_id") or "")
+    except Exception:
+        project_id = ""
+    result = await ocr.read_text(target.read_bytes(), core.router(), run_id=run_id, project_id=project_id,
+                                 purpose="get_artifact", agent=False)
+    if not result.read:
+        log.info("get_artifact: ocr of %s not read: %s", target.name, result.note[:160])
+        return (f"The text in {target.name} could not be read: {result.note}.\n"
+                f"NEXT: get_artifact(run_id='{run_id}', name='{target.name}') without ocr returns the image itself, "
+                "for you to look at.")
+    lines = result.text.splitlines()
+    log.info("get_artifact: ocr of %s read by %s: %d line(s)", target.name, result.engine, len(lines))
+    head = f"Text read from {target.name} by {result.engine} ({len(lines)} line{'s' if len(lines) != 1 else ''}):"
+    return "\n".join([head, *lines]) if lines else head + "\n(no text found in the image)"
 
 
 def capabilities_text() -> str:
@@ -2433,7 +3126,7 @@ def capabilities_text() -> str:
         "SCOPE: scope.scripts and scope.selectors in leanqa.yml decide what is the project's own; every issue "
         "carries origin own|third_party|site, and only own issues count for pass/fail.",
         "",
-        "RUN OUTCOMES: passed | failed | interrupted | cancelled. An interrupted run (server stopped, browser did "
+        "RUN OUTCOMES: passed | failed | incomplete | interrupted | cancelled. An interrupted run (server stopped, browser did "
         "not start) keeps its finished scenarios; resume_run runs only the rest.",
         "",
         "NOT DONE (do not report these as tested): the project's own unit tests; "
@@ -2467,6 +3160,9 @@ def coverage_text(summary: dict[str, Any], only_gaps: bool = False) -> str:
             line += ": ran " + (", ".join(page.get("done") or []) or "nothing")
         lines.append(line)
         lines += [f"    not run: {check}: {why}" for check, why in skipped.items()]
+        if not only_gaps:  # left for the deployed site (a local address): not a gap, but said, so it is not lost
+            lines += [f"    left for the deployed site: {check}: {why}"
+                      for check, why in (page.get("deferred") or {}).items()]
     api = summary.get("api") or {}
     for item in (api.get("called") or [])[:60] if not only_gaps else []:
         lines.append(f"API {item['endpoint']}: HTTP {', '.join(map(str, item['statuses']))}; checked "

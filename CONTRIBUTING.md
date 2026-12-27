@@ -128,7 +128,9 @@ Add a sample to `test_translate_cypress_selenium_and_python` (or a new test) in
 ## Pull requests
 
 - Keep changes focused; one topic per pull request.
-- `make lint` and `make test` must pass (CI runs both on Python 3.11 and 3.12 and builds the panel).
+- `make check` (`make lint` and `make test`) must pass on your machine before you push, and `make web` when you
+  changed `web/`. No hosted run starts on a push or a pull request: the CI workflow (Python 3.11, 3.12 and 3.13, and
+  the panel build) is started by hand, `gh workflow run CI --ref BRANCH`, when a check on Linux is wanted.
 - Add or update tests and docs for behaviour changes.
 - Keep user-facing text plain and short; it is read by beginners and by agents that pay per token.
 

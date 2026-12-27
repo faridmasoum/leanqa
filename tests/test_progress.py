@@ -129,3 +129,59 @@ def test_scenarios_without_history_use_the_measured_step_times():
     progress.step_done()
     progress.scenario_ended(1)
     assert 40 <= progress.eta() <= 44  # B: one goto (2 s) and one crawl (40 s), as measured
+
+
+def test_a_wait_is_told_apart_from_testing_in_the_snapshot():
+    clock = Clock()
+    progress = two_scenarios(clock)
+    progress.scenario_started(1)
+    clock.tick(10)
+    assert progress.snapshot()["waited_s"] == 0 and progress.snapshot()["waiting_for"] == ""
+    progress.pause("sign-in")
+    clock.tick(80)
+    during = progress.snapshot()
+    assert (during["elapsed_s"], during["waited_s"], during["waiting_for"]) == (10, 80, "sign-in")
+    assert progress.resume() == (80, "sign-in")
+    clock.tick(5)
+    after = progress.snapshot()
+    assert (after["elapsed_s"], after["waited_s"], after["waiting_for"]) == (15, 80, "")
+    progress.pause("permission")
+    clock.tick(20)
+    assert progress.resume() == (20, "permission")
+    assert progress.resume() is None  # nothing was waited for
+    assert progress.snapshot()["waited_s"] == 100
+
+
+def test_the_wait_a_run_is_in_is_the_one_named():
+    clock = Clock()
+    progress = two_scenarios(clock)
+    progress.pause("sign-in")
+    clock.tick(3)
+    progress.pause("paused")  # a person pauses the run while it waits for a sign-in
+    assert progress.snapshot()["waiting_for"] == "paused"
+    assert progress.resume() == (3, "paused")
+
+
+def test_the_timing_of_a_run_carries_what_it_waited():
+    clock = Clock()
+    progress = two_scenarios(clock)
+    assert "waited_s" not in progress.timing()  # nothing waited: the summary's timing stays as it was
+    progress.scenario_started(1)
+    progress.pause("the coding agent")
+    clock.tick(42)
+    assert progress.timing()["waited_s"] == 42  # a wait still in progress counts
+    progress.resume()
+    clock.tick(1)
+    assert progress.timing()["waited_s"] == 42
+
+
+def test_the_progress_line_tells_waiting_from_testing():
+    base = {"percent": 42, "phase": "scenarios", "scenario": "Checkout", "scenario_index": 3,
+            "scenario_total": 7, "step_index": 5, "step_total": 12, "eta_s": 80}
+    start = "PROGRESS: 42% (scenario 3/7 “Checkout”, step 5/12), 2 issues so far, about 80s left, "
+    line = protocol.progress_line({**base, "elapsed_s": 35, "waited_s": 0, "waiting_for": ""}, 2)
+    assert line == start + "35s elapsed"
+    assert protocol.progress_line({**base, "elapsed_s": 190, "waited_s": 125, "waiting_for": ""}, 2) == \
+        start + "3m10s testing, 2m05s waiting"
+    assert protocol.progress_line({**base, "elapsed_s": 190, "waited_s": 125, "waiting_for": "sign-in"}, 2) == \
+        start + "3m10s testing, 2m05s waiting (waiting for sign-in)"

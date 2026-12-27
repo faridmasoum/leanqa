@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import time
 import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 from ..config import Settings
 from ..db import Database, new_id
@@ -35,6 +36,19 @@ CredentialsAsker = Callable[[str, list[dict[str, Any]], str], Awaitable[dict[str
 # See leanqa.mcp.protocol for the kinds; core.LeanQA.request_agent decides whether the agent is asked at all.
 AgentRequester = Callable[..., Awaitable[str | None]]
 PROGRESS_EVERY_S = 1.0
+SNAPSHOT_MAX_BYTES = 400_000  # one saved page; beyond it the file is cut (a page that size is rarely what a fix needs)
+SNAPSHOT_MAX_FILES = 40  # saved pages per run
+SNAPSHOT_BULK = 2000  # an inline script or data: address longer than this is left out of a snapshot
+# Issue kinds for which the page's markup helps whoever fixes them; the others are about the server, the network or
+# the run itself, and a copy of the page says nothing about them.
+HTML_KINDS = frozenset({"a11y", "layout", "form", "interaction", "seo", "i18n", "link", "image", "assertion", "state",
+                        "overlay", "locator", "html"})
+# Where an issue keeps the path of its page snapshot. Not "html": a11y and layout issues already keep the markup of
+# the elements they are about there (a list of snippets) and the reports and get_run read it as such.
+ISSUE_HTML_KEY = "html_file"
+CONSOLE_MAX_LINES = 5000  # records in a run's console.jsonl, then one line saying how many were dropped
+CONSOLE_TEXT_MAX = 2000
+CONSOLE_SKIPPED = frozenset({"clear", "startGroup", "startGroupCollapsed", "endGroup", "profile", "profileEnd"})
 
 
 class RunCancelled(Exception):
@@ -94,6 +108,8 @@ class RunContext:
     issues: dict[str, dict[str, Any]] = field(default_factory=dict)
     audited: set[tuple[str, str, str]] = field(default_factory=set)
     checked_links: dict[str, int] = field(default_factory=dict)
+    # What the speed audit measured per page, also for a page a scenario opened itself (not in the sitemap).
+    perf_measures: dict[str, dict[str, Any]] = field(default_factory=dict)
     sitemap: dict[str, dict[str, Any]] = field(default_factory=dict)
     main_headers: dict[str, dict[str, str]] = field(default_factory=dict)
     vision_calls: int = 0
@@ -107,6 +123,13 @@ class RunContext:
     throttled_until: float = 0.0  # the app answered 429: no new page before this time
     throttle_wait_s: float = 0.0  # the longest wait the app asked for (Retry-After, or retry_after in its answer)
     throttle_url: str = ""
+    # The throttle step (not the 429 back-off above): {network, cpu} while the scenario runs on a slowed network
+    # or CPU, else None. The perf audit reads it, because timings taken throttled are not comparable.
+    conditions: dict[str, Any] | None = None
+    conditions_cdp: Any = None  # the DevTools session that holds those conditions (flows.throttle)
+    conditions_context: Any = None  # the browser context cut off by throttle: offline (service workers included)
+    code_weight: dict[str, dict[str, Any]] = field(default_factory=dict)  # page path -> js/css total and unused bytes
+    memory_readings: dict[str, dict[str, Any]] = field(default_factory=dict)  # page path -> heap readings per visit
     extra_delay_ms: int = 0  # added after the app rate-limited the test
     calm_pages: int = 0  # pages in a row without being rate-limited: the extra delay is halved every few
     client_address: str = ""  # the current conversation's address (network.client_address), "" = none
@@ -126,6 +149,7 @@ class RunContext:
     testing_form: bool = False  # submitting test values into a form: 400 and 422 answers are expected  # a page's main button waits for all its items: boxes are finished, not just opened
     spec: Any = None  # projectfile.ProjectFile: what the project declared (None: nothing, interactive as before)
     guard: Any = None  # engine.network.NetworkGuard when requests outside the machine are blocked
+    write_guard: Any = None  # the same class without the host filter, only to hold back writes (see sidefx)
     role: str = ""  # the declared role this part of the run is signed in as ("" = signed out / the only account)
     secrets: set[str] = field(default_factory=set)
     secret_store: Any = None  # leanqa.secrets.Secrets: the values ${NAME} and the *_env keys name (never stored)
@@ -165,6 +189,11 @@ class RunContext:
     # the box and styles of the element a failed step was about (js q.box), attached to its issue
     failure_element: dict[str, Any] | None = None
     scenario_source: str = ""  # the running scenario's source ("ai": written by a model, its guesses unverified)
+    # Assertions seen to hold (round 18): a model's check that fails is the app's only when its key is here (earlier
+    # in this run) or in held_before (earlier runs of the project); otherwise it is an unverified guess.
+    held: set[str] = field(default_factory=set)
+    held_before: set[str] = field(default_factory=set)
+    goto_landed: str = ""  # where the scenario's last goto ended (an expect_url right after it asks what moved)
     scenario_moved: bool = False  # the running scenario opened or changed the page itself (see crawl)
     variables: dict[str, Any] = field(default_factory=dict)  # values a scenario saved (request save:), as ${name}
     command_answers: dict[str, bool] = field(default_factory=dict)  # command step -> allowed, asked once a run
@@ -175,6 +204,17 @@ class RunContext:
     responses: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
     failed_requests: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))  # no answer at all
     writing_controls: set[str] = field(default_factory=set)  # sigs of controls whose click sent data
+    # Side effects were not approved (round 18): the label of LeanQA's own exploring click while it is in flight
+    # (a write request it starts is held back), what was held back, and the writes the page sends by itself.
+    exploring_click: str = ""
+    blocked_writes: list[dict[str, Any]] = field(default_factory=list)
+    held_requests: set[str] = field(default_factory=set)  # "METHOD url" of writes held back (not a failed request)
+    left_alone_writes: int = 0  # controls not clicked because their label says they change data
+    left_alone_labels: list[str] = field(default_factory=list)  # their labels (first ones), for the notice
+    own_writes: set[tuple[str, str]] = field(default_factory=set)  # (METHOD, path) the page sent with no click
+    # One answer per (kind, detail) of a permission asked in this run, and the log lines already said once.
+    permission_answers: dict[tuple[str, str], bool] = field(default_factory=dict)
+    said: set[str] = field(default_factory=set)
     start_public: bool = False  # the start page opened without signing in (round 14)
     scenario_began: float = 0.0  # when the running scenario started (expect_no_failures since: scenario)
     step_began: float = 0.0  # when the step before the running one started (since: step)
@@ -213,6 +253,7 @@ class RunContext:
     # Every request that may have changed the app's data (POST/PUT/PATCH/DELETE to the app), in order.
     writes: list[dict[str, Any]] = field(default_factory=list)
     build: dict[str, Any] = field(default_factory=dict)  # the build of the app under test (engine.build)
+    host_load: dict[str, Any] = field(default_factory=dict)  # load of this machine over the run (engine.hostload)
     # url key -> check -> {"status": "done" | "skipped", "reason": ...}: what was checked on each page, and what
     # was not and why. Reported to the agent (get_coverage), so silence never reads as "fine".
     coverage: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
@@ -228,6 +269,13 @@ class RunContext:
     step_times: dict[str, list[float]] = field(default_factory=dict)  # step kind -> seconds each one took
     phase_times: dict[str, float] = field(default_factory=dict)  # where the time went: clicks, settle, audits...
     _shots: dict[tuple[str, str], str] = field(default_factory=dict)
+    _pages_html: dict[tuple[str, str], str] = field(default_factory=dict)  # like _shots, for saved page markup
+    _snapshots: int = 0  # page snapshots saved in this run (SNAPSHOT_MAX_FILES)
+    _made: float = field(default_factory=time.monotonic)  # console records say how long after this they came
+    _console_lines: int = 0  # records written to console.jsonl
+    _console_dropped: int = 0  # records over CONSOLE_MAX_LINES
+    _console_tail: int | None = None  # where the "dropped" line starts in the file, once there is one
+    _console_said: tuple[int, int] = (0, 0)  # (lines, dropped) the log last told
     _progress_sent: float = 0.0
 
     # --- basics -----------------------------------------------------------
@@ -267,7 +315,8 @@ class RunContext:
         return not checks or check in checks
 
     def cover(self, url: str, check: str, status: str = "done", reason: str = "") -> None:
-        """Record that ``check`` ran on ``url`` (or was skipped, and why). A later "done" wins over "skipped"."""
+        """Record that ``check`` ran on ``url`` (or was skipped, and why). A later "done" wins over "skipped".
+        Status "deferred": a rule left for the deployed site; the coverage lists it apart, it is no gap."""
         if not url.startswith("http"):
             return
         entry = self.coverage.setdefault(url_key(url), {})
@@ -384,6 +433,31 @@ class RunContext:
         if own and re.match(r"/wp-content/(plugins|themes|mu-plugins)/[^/]+/", urlsplit(source).path):
             return not urlsplit(source).path.startswith(own)  # another plugin's script on the same site
         return False
+
+    def foreign_rest(self, url: str) -> str:
+        """The REST namespace of a same-origin request to another plugin's route (``wc/store`` for WooCommerce's
+        cart when the project is one WordPress plugin), else "". Only said when the project's code is a plugin or
+        theme whose own REST namespaces are known: a request outside them was answered by code that is not under
+        test, wherever the page that sent it came from."""
+        info = (self.project.get("analysis") or {}).get("wordpress") or {}
+        if not isinstance(info, dict) or info.get("kind") not in ("plugin", "theme") or not self.same_origin(url):
+            return ""
+        from ..analyzer.wordpress_live import code_namespaces
+
+        parts = urlsplit(url)
+        path = parts.path
+        if "/wp-json/" in path:
+            route = path.split("/wp-json/", 1)[1]
+        else:
+            route = next((v for k, v in parse_qsl(parts.query) if k == "rest_route"), "")
+        segments = [s for s in route.split("/") if s]
+        if not segments:
+            return ""
+        asked = "/".join(segments)
+        own = code_namespaces(self.project.get("analysis") or {})
+        if not own or any(asked == ns or asked.startswith(ns + "/") for ns in own):
+            return ""  # the plugin's own route, or its namespaces are not known: nothing is said
+        return "/".join(segments[:2])
 
     def mark_untested(self, url_or_path: str, reason: str) -> None:
         """Record why an address was not tested (the first reason wins; a later visit removes it)."""
@@ -527,6 +601,15 @@ class RunContext:
     def log(self, message: str, level: str = "info") -> None:
         self.event({"type": "log", "level": level, "message": message})
 
+    def say_once(self, code: str, message: str, level: str = "info") -> bool:
+        """Log ``message`` the first time ``code`` is seen in this run (a refusal repeated on every page is one
+        line, not one per page). True when it was logged now."""
+        if code in self.said:
+            return False
+        self.said.add(code)
+        self.log(message, level)
+        return True
+
     def event(self, data: dict[str, Any]) -> None:
         data = self.redact({"run_id": self.run_id, "ts": time.time(), **data})
         try:
@@ -658,6 +741,108 @@ class RunContext:
             self._shots[key] = await self.screenshot(page, "page")
         return self._shots[key]
 
+    # --- page markup and console --------------------------------------------
+    def html_mode(self) -> str:
+        """capture_html as this run sees it (the project's own value first); an unknown value reads as the default."""
+        value = self.option("capture_html", "issues")
+        return value if value in ("off", "failures", "issues") else "issues"
+
+    async def snapshot_html(self, page: Page, name: str = "") -> str:
+        """Save the page's markup as it is now and return its path relative to the artifacts directory ("" when
+        nothing was saved). Secrets, password and token fields, long inline scripts and long data: addresses are
+        left out first; the file is cut at SNAPSHOT_MAX_BYTES. Like a screenshot, it never fails a test."""
+        if self._snapshots >= SNAPSHOT_MAX_FILES:
+            self.say_once("html-cap", f"page snapshots: the limit of {SNAPSHOT_MAX_FILES} per run is reached, "
+                          "no more are saved")
+            return ""
+        try:
+            raw = await asyncio.wait_for(page.content(), 10)
+            cleaned, removed = clean_html(raw)
+            text = self.redact(cleaned)
+            data = text.encode("utf-8", "replace")
+            cut = len(data) > SNAPSHOT_MAX_BYTES
+            if cut:
+                size = len(raw.encode("utf-8", "replace"))
+                data = (data[:SNAPSHOT_MAX_BYTES].decode("utf-8", "ignore")
+                        + f"<!-- LeanQA cut this snapshot at {SNAPSHOT_MAX_BYTES} bytes; the page was {size} bytes "
+                        "-->").encode("utf-8")
+            filename = f"{_slug(name) or 'page'}-{new_id()}.html"
+            (self.run_dir / filename).write_bytes(data)
+        except Exception:  # a snapshot must never fail a test
+            return ""
+        self._snapshots += 1
+        notes = [f"{count} {what}" for what, count in removed.items() if count]
+        self.log(f"page snapshot saved: {self.run_id}/{filename} ({len(data)} bytes"
+                 + (f"; left out: {', '.join(notes)}" if notes else "") + ("; cut at the size limit" if cut else "")
+                 + ")")
+        return f"{self.run_id}/{filename}"
+
+    async def page_html(self, page: Page) -> str:
+        """One shared snapshot per page and viewport, reused by issues the way page_shot reuses a screenshot."""
+        key = (url_key(page.url), self.viewport)
+        if key not in self._pages_html:
+            self._pages_html[key] = await self.snapshot_html(page, "page")
+        return self._pages_html[key]
+
+    async def failure_html(self, page: Page) -> str:
+        """The snapshot taken when a step fails ("" when capture_html is off)."""
+        if self.html_mode() == "off":
+            self.say_once("html-off", "page snapshots are off (capture_html: off); none is saved")
+            return ""
+        return await self.snapshot_html(page, "failure")
+
+    def console_mode(self) -> str:
+        value = self.option("capture_console", "errors")
+        return value if value in ("errors", "all") else "errors"
+
+    def console_record(self, level: str, text: str, url: str = "", location: str = "") -> None:
+        """Append one console message (or uncaught error) to console.jsonl. The caller says whether the level is
+        wanted; this never raises, makes no request and touches no page."""
+        try:
+            line = {"t_ms": int((time.monotonic() - self._made) * 1000), "level": level,
+                    "text": self.redact(str(text))[:CONSOLE_TEXT_MAX], "url": self.redact(str(url)),
+                    "location": self.redact(str(location))}
+            target = self.run_dir / "console.jsonl"
+            if self._console_lines >= CONSOLE_MAX_LINES:
+                self._console_dropped += 1
+                if self._console_dropped == 1 or self._console_dropped % 100 == 0:
+                    self._console_write_tail(target)
+                return
+            if self._console_lines == 0:
+                self.log(f"console record: writing {self.run_id}/console.jsonl (capture_console: "
+                         f"{self.console_mode()})")
+            with target.open("ab") as handle:
+                handle.write((json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8"))
+            self._console_lines += 1
+        except Exception:  # a console record must never fail a run
+            pass
+
+    def _console_write_tail(self, target: Path) -> None:
+        """The last line of the file: how many records were left out. Written once, then rewritten in place."""
+        note = {"t_ms": int((time.monotonic() - self._made) * 1000), "level": "note", "url": "", "location": "",
+                "text": f"{self._console_dropped} more messages were dropped; the file holds the first "
+                        f"{CONSOLE_MAX_LINES}", "dropped": self._console_dropped}
+        data = (json.dumps(note, ensure_ascii=False) + "\n").encode("utf-8")
+        if self._console_tail is None:
+            self._console_tail = target.stat().st_size
+        with target.open("r+b") as handle:
+            handle.seek(self._console_tail)
+            handle.truncate()
+            handle.write(data)
+
+    def console_flush(self) -> None:
+        """Bring the file's last line up to date and say what the file holds (once per change)."""
+        try:
+            if self._console_dropped:
+                self._console_write_tail(self.run_dir / "console.jsonl")
+            seen = (self._console_lines, self._console_dropped)
+            if self._console_lines and seen != self._console_said:
+                self._console_said = seen
+                self.log(f"console record: {self._console_lines} line(s) in {self.run_id}/console.jsonl, "
+                         f"{self._console_dropped} dropped")
+        except Exception:
+            pass
+
     async def _origin(self, kind: str, page: Page | None, details: dict[str, Any], elements: list[str] | None,
                       highlight: str | None) -> str:
         """Whose problem it is: ``own`` (counts), ``third_party`` (another plugin, the theme, a tracker) or ``site``
@@ -683,6 +868,7 @@ class RunContext:
 
     def forget_shot(self, page: Page) -> None:
         self._shots.pop((url_key(page.url), self.viewport), None)
+        self._pages_html.pop((url_key(page.url), self.viewport), None)
 
     # --- issues -----------------------------------------------------------
     def _step_label(self) -> str:
@@ -760,6 +946,13 @@ class RunContext:
             screenshot = (
                 await self.screenshot(page, kind, highlight) if highlight else await self.page_shot(page)
             )
+        if page is not None and kind in HTML_KINDS and not details.get(ISSUE_HTML_KEY):
+            if self.html_mode() == "issues":
+                if saved := await self.page_html(page):
+                    details[ISSUE_HTML_KEY] = saved
+            else:
+                self.say_once("html-issues-off", f"page snapshots for issues are off (capture_html: "
+                              f"{self.html_mode()})")
         details.setdefault("viewport", self.viewport)
         if self._step_label():
             details.setdefault("after_step", self._step_label())
@@ -805,6 +998,14 @@ def issue_origin(issue: dict[str, Any]) -> str:
     if details.get("origin") in ("own", "third_party", "site"):
         return details["origin"]
     return "third_party" if details.get("third_party") else "own"
+
+
+def audit_blocking(issues: Iterable[dict[str, Any]]) -> int:
+    """How many issues fail the audit verdict: critical or high, the project's own, and found by an audit or the
+    monitor. A scenario's own failure (kind ``assertion``) is the scenarios verdict, not an audit finding: counted
+    here it made a run read "audit: 1 blocking issue" beside third-party issues that never counted."""
+    return sum(1 for issue in issues if issue.get("severity") in ("critical", "high")
+               and issue.get("kind") != "assertion" and issue_origin(issue) == "own")
 
 
 # A proxy's or tunnel's error pages (Cloudflare answers 52x): they come and go, the app's code is not behind them.
@@ -905,6 +1106,74 @@ def stable_key(raw: str) -> str:
     """An issue's identity across runs (for the baseline): its fingerprint with counts, sizes and ids taken out,
     so "3 images" and "4 images", or a console message with a timestamp, stay the same issue."""
     return hashlib.sha1(VOLATILE.sub("#", raw.lower()).encode()).hexdigest()[:16]
+
+
+# --- cleaning a page's markup before it is kept ----------------------------------------------------------------
+_ATTRS = r"""(?:[^>"']|"[^"]*"|'[^']*')*"""  # the inside of a start tag: a ">" in a quoted value does not end it
+_HTML_PART = re.compile(
+    r"<!--.*?-->"  # a comment: left as it is
+    r"|<(?P<raw>textarea|style|title)\b" + _ATTRS + r">.*?</(?P=raw)\s*>"  # text that only looks like markup
+    r"|(?P<script><script\b(?P<sattrs>" + _ATTRS + r")>)(?P<body>.*?)(?P<sclose></script\s*>)"
+    r"|(?P<input><input\b" + _ATTRS + r">)"
+    r"|(?P<meta><meta\b" + _ATTRS + r">)",
+    re.I | re.S,
+)
+_ATTR = re.compile(r"""([^\s"'<>/=]+)(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'>]+)?""")
+_SECRET_NAME = re.compile(r"password|passwd|token|secret|otp|cvv|card|csrf", re.I)
+_DATA_URI = re.compile(r"data:[^\s\"'()<>]{" + str(SNAPSHOT_BULK - 4) + r",}", re.I)  # "data:" and more: > BULK
+
+
+def _unquote(raw: str) -> str:
+    return raw[1:-1] if raw[:1] in ("'", '"') and raw[-1:] == raw[:1] and len(raw) > 1 else raw
+
+
+def _blank_attribute(tag: str, wanted: str) -> str:
+    """``tag`` with the value of its ``wanted`` attribute emptied (``value="x"`` becomes ``value=""``); the rest of
+    the tag is kept as it was."""
+    for found in _ATTR.finditer(tag):
+        if found.group(1).lower() == wanted and found.group(3):
+            return tag[:found.start(3)] + '""' + tag[found.end(3):]
+    return tag
+
+
+def _attributes(tag: str) -> dict[str, str]:
+    return {m.group(1).lower(): _unquote(m.group(3) or "") for m in _ATTR.finditer(tag[1:])}
+
+
+def clean_html(html: str) -> tuple[str, dict[str, int]]:
+    """A page's markup without what should not be kept: the value of password and secret-looking inputs, the content
+    of csrf and token meta tags, the body of inline scripts and the ``data:`` addresses longer than SNAPSHOT_BULK
+    characters (replaced by a marker that says how many were left out). Also the counts of what was changed."""
+    removed = {"secret fields": 0, "long scripts": 0, "long data addresses": 0}
+
+    def part(match: re.Match[str]) -> str:
+        if match.group("script"):
+            body = match.group("body")
+            if len(body) <= SNAPSHOT_BULK:
+                return match.group(0)
+            removed["long scripts"] += 1
+            return f"{match.group('script')}/* {len(body)} characters removed */{match.group('sclose')}"
+        if match.group("input"):
+            tag = match.group("input")
+            found = _attributes(tag)
+            secret = found.get("type", "").strip().lower() == "password" or any(
+                _SECRET_NAME.search(found.get(key, "")) for key in ("name", "id"))
+            blanked = _blank_attribute(tag, "value") if secret else tag
+            removed["secret fields"] += blanked != tag
+            return blanked
+        if match.group("meta"):
+            tag = match.group("meta")
+            blanked = _blank_attribute(tag, "content") if re.search(
+                r"csrf|token", _attributes(tag).get("name", ""), re.I) else tag
+            removed["secret fields"] += blanked != tag
+            return blanked
+        return match.group(0)
+
+    def data(match: re.Match[str]) -> str:
+        removed["long data addresses"] += 1
+        return f"data:,{len(match.group(0))}-characters-removed"
+
+    return _DATA_URI.sub(data, _HTML_PART.sub(part, html)), removed
 
 
 def _slug(text: str) -> str:

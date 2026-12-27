@@ -18,6 +18,7 @@ import random
 import time
 import weakref
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urljoin
 
 from playwright.async_api import Locator, Page, Response
 
@@ -278,6 +279,21 @@ async def click_link_to(page: Page, ctx: RunContext, url: str) -> tuple[Response
     return (responses[-1] if responses else None), (found.get("text") or "")
 
 
+def _landed_on(page: Page, response: Response | None, url: str) -> bool:
+    """Is the page on the address a link click was meant to open? Same address as ``url_key`` reads it (no
+    trailing slash, no fragment, sorted query). A server redirect from that address to another one still counts:
+    the app moved the visitor, the link was the right one."""
+    wanted = url_key(urljoin(page.url, url)) if not url.startswith("http") else url_key(url)
+    if url_key(page.url) == wanted:
+        return True
+    request = response.request if response is not None else None
+    while request is not None:
+        if url_key(request.url) == wanted:
+            return True
+        request = request.redirected_from
+    return False
+
+
 async def open_page(page: Page, ctx: RunContext, url: str, *, source: str = "") -> tuple[Response | None, str]:
     """Open ``url`` the way a person would: click its link on the open page; else go to the page the link was
     found on and click it there; else open the address. Returns (the document response, how: "click", "click
@@ -296,6 +312,12 @@ async def open_page(page: Page, ctx: RunContext, url: str, *, source: str = "") 
                     clicked = await click_link_to(page, ctx, url)
             except Exception:
                 clicked = None
+        if clicked is not None and not _landed_on(page, clicked[0], url):
+            # the click led somewhere else (a menu link whose handler goes elsewhere): open the address asked for
+            landed = page.url
+            ctx.log(f"clicked «{clicked[1] or url}» to open {url} but landed on {landed}: opening {url} directly",
+                    "warning")
+            clicked = None
         if clicked is not None:
             response, text = clicked
             how = "click" if response is not None else "click (client-side)"

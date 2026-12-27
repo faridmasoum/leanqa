@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -240,14 +241,20 @@ async def _open(page: Page, url: str, index: int, ctx: RunContext,
 # A goal that asks for any of these wants forms typed into; one that does not is read-only (round 14: "confirm the
 # menu loads and the cart shows it" was asked for permission to submit test data into forms).
 GOAL_WANTS_FORMS = re.compile(r"\bforms?\b|validation|xss|inject|sanitiz|input|submit|\bfill|\btype\b|\benter\b|"
-                              r"contact|sign ?up|register|message|chat|comment|review|subscribe|newsletter|book|"
+                              r"contact|sign[ -]?up|register|message|chat|comment|review|subscribe|newsletter|book|"
                               r"search|edit|create|post\b|upload|check ?out|pay", re.I)
 
 
 def read_only_goal(ctx: RunContext) -> bool:
-    """The run has a goal, and nothing in it or in its checks asks for forms to be filled."""
+    """The run has a goal, and nothing in it or in its checks asks for forms to be filled. A goal that says to
+    submit nothing ("Do NOT submit any form", "read-only") is read-only whatever else it names."""
+    from ...scenarios.intent import read_goal, without_negated
+
     goal = str(ctx.options.get("goal") or "")
-    return bool(goal) and not GOAL_WANTS_FORMS.search(goal) and "forms" not in (ctx.scope.get("checks") or [])
+    if ctx.options.get("no_forms") or read_goal(goal)["read_only"]:
+        return True  # "contact" in "Public storefront: home, contact. Do NOT submit any form" is a page, not a form
+    return (bool(goal) and not GOAL_WANTS_FORMS.search(without_negated(goal))
+            and "forms" not in (ctx.scope.get("checks") or []))
 
 
 async def forms_allowed(ctx: RunContext, *, asked_for: bool = False) -> bool:
@@ -368,6 +375,27 @@ async def fuzz_forms(page: Page, ctx: RunContext, monitor: PageMonitor, urls: li
     return tested
 
 
+async def back_to_start(page: Page, ctx: RunContext, start: str) -> None:
+    """Put the run back on the page the fuzz_forms step started on when the step ended on another one (it opens
+    every page with a form, and a submitted form leaves its own page), so the steps after it find the page they
+    were on. Called from a ``finally``: a cancelled run is left alone."""
+    thrown = sys.exc_info()[1]
+    if thrown is not None and "RunCancelled" in type(thrown).__name__:
+        return
+    if not start.startswith("http") or not ctx.same_origin(start):
+        return
+    try:
+        here = page.url
+    except Exception:
+        return
+    if url_key(here) == url_key(start):
+        return
+    from .. import interact
+
+    ctx.log(f"fuzz_forms: back on {start} (the step ended on {here})")
+    await interact.back_to(page, ctx, start)
+
+
 async def _load_forms(page: Page, ctx: RunContext, url: str) -> list[dict[str, Any]]:
     """Open ``url`` and read its forms, giving a single-page app time to draw them (it may load data first)."""
     from ..crawler import settle
@@ -397,7 +425,8 @@ async def test_dialog_forms(page: Page, ctx: RunContext, monitor: PageMonitor, u
         return 0
     if not await forms_allowed(ctx):
         by = " → ".join(interact.describe(c) for c in opener)
-        ctx.log(f"the form in the dialog opened by {by} on {url} was left alone: submitting was not allowed")
+        ctx.say_once("forms-declined", f"the form in the dialog opened by {by} on {url} was left alone: submitting "
+                     "was not allowed (said once; the coverage lists each page)")
         ctx.cover(url, "forms", "skipped", f"a form in the dialog opened by {by} was left alone: permission to "
                   "submit test data into forms was not given")
         return 0

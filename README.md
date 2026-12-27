@@ -138,19 +138,22 @@ All local, no AI. Details, severities and false-positive notes: [docs/checks.md]
 | Errors | Console errors, uncaught exceptions, crashed tabs, failed requests (4xx / 5xx), requests that never complete; `expect_no_failures` checks named addresses inside a scenario |
 | Accessibility | axe-core rules (bundled), keyboard-only navigation, focus traps, missing focus indicators |
 | Layout | Sideways scrolling on desktop, tablet and phone; tap targets smaller than 24×24 px on phones |
-| Images | Broken, stretched, distorted, oversized and blurry images (local sharpness measure) |
-| Links and SEO | Broken links (checked without your session, and never a link that signs out, deletes or carries a one-time token), missing title / description / viewport meta / h1, soft 404 pages |
-| Security | Missing security headers, mixed content, password fields without HTTPS, session cookies without `Secure` / `HttpOnly`, script injection through forms |
+| Images | Broken, stretched, distorted, oversized and blurry images (local sharpness measure); files too heavy for the size they are shown at, old formats, animated GIFs, pictures with no reserved space, lazy loading in the wrong place; text inside a picture that has no text alternative (read locally with the optional `leanqa[ocr]` extra) |
+| Links and SEO | Broken links (checked without your session, and never a link that signs out, deletes or carries a one-time token), missing title / description / viewport meta / h1, soft 404 pages; canonical and Open Graph tags, hreflang, JSON-LD that does not parse, `robots.txt` that blocks the whole site, `sitemap.xml` (on a local address the deployment-only ones are left for the deployed site) |
+| HTML | Markup as the server sends it: duplicate ids, a missing doctype, `lang` or charset, misnested or unclosed tags, deprecated elements |
+| Security | Missing security headers and recommended ones (Referrer-Policy, Permissions-Policy, ...), weak Content-Security-Policy values, mixed content, password fields without HTTPS, session cookies without `Secure` / `HttpOnly`, SameSite, CORS with credentials, subresource integrity, `target="_blank"` without `noopener`, script injection through forms; a GET-only check that `.env`, `.git`, backup, server-status and phpinfo files are not publicly readable (values are never shown) |
 | Text | Mojibake (wrong encoding), right-to-left text laid out left-to-right, unrendered `{{ placeholders }}`, `undefined` / `NaN` |
 | Forms | Values in the app's language that fit each field's rules (also those read from your validation code), then one value per rule that breaks it; empty, hostile (script injection) and double submissions; destructive forms are skipped |
 | Steps that wait | A disabled main button (read to the end, tick every item, add an entry, answer) is enabled the way a person would, then pressed, so the pages behind it are tested |
 | Behaviour | State a reload loses (`reload_keeps`, opt-in per scenario), unknown-address (404) handling, first render on a slow network, back / forward / reload, links that do nothing when clicked, app routes that fail when reloaded or shared; opt-in `flicker`: headings and status lines that go blank while a click loads the next screen |
-| API | The app's own API calls, seen from the pages: leaked stack traces, SQL errors and server paths, secrets in JSON answers (password hashes, keys, card numbers), invalid JSON, errors reported with HTTP 200, slow calls, the account's data served without sign-in; with your consent, a broken JSON body to each write endpoint (a crash instead of 400 is reported). Documented endpoints (OpenAPI / Swagger) that no page called are listed as untested |
-| Performance | Largest contentful paint, layout shift, time to first byte, page weight (timings from a local development server such as `php -S` are reported as information only) |
+| API | The app's own API calls, seen from the pages: leaked stack traces, SQL errors and server paths, secrets in JSON answers (password hashes, keys, card numbers), invalid JSON, errors reported with HTTP 200, slow calls, the account's data served without sign-in; with your consent, a broken JSON body to each write endpoint (a crash instead of 400 is reported). Documented endpoints (OpenAPI / Swagger) that no page called are listed as untested; observed JSON answers checked against the OpenAPI schema, GraphQL errors and open introspection, endpoints that fail in many calls, and a per-endpoint table in the summary |
+| WebSocket | Connections on the app's own host that cannot open, close abnormally (server error, lost connection, protocol error) or send error frames |
+| Performance | Largest contentful paint, first contentful paint, total blocking time, interaction to next paint, layout shift, time to first byte, page weight (timings from a local development server such as `php -S` are reported as information only). A timing is filed only after it was measured again (the median decides), and as information while the machine is busy. Your own `budgets:` per metric and path; `throttle` a scenario to a slow network or CPU; opt-in `offline`, `unused_code` (JS and CSS loaded but not run) and `memory` (growth on repeated visits) |
 | Dialogs | Install prompts, cookie banners, newsletters, tours and error dialogs are named, reported once and closed so the page under them is tested; unknown ones go to a text model or are flagged |
+| Network | Every request of the run is logged (`network.jsonl`, a HAR file with `capture_network: full`): text sent uncompressed, static files without caching, slow first bytes, redirect chains, the same request three times, images heavy on the wire, a page made mostly of third-party bytes; API endpoints with p50 / p95 timings and error counts in the summary |
 | Visual regression | Screenshots compared with accepted baselines, with a diff image |
 | Load and stress | Many simulated visitors at once: `smoke`, `load`, `stress` (step up until a threshold breaks: the breaking point), `spike` (and the recovery time), `soak` (slowing down over time) and `burst` (the same request at the same instant: races and double submissions). Percentiles per second, the rate at which HTTP 429 starts and which proxy sent it, optionally what a real browser page feels under that load |
-| Your journeys | YAML scenarios with assertions, and your existing Playwright / Cypress / Selenium / WebdriverIO tests, translated |
+| Your journeys | YAML scenarios with assertions, and your existing Playwright / Cypress / Selenium / WebdriverIO tests, translated; steps for cookies and storage, console errors, downloads and a local Mailpit or MailHog inbox (`mailbox`) |
 
 ### Used like a person would
 
@@ -177,6 +180,12 @@ known one, and the rest run. Findings in the
 header, navigation or footer every page shares are reported once for the site, a finding seen after a click
 names that click, and when some elements of an issue were fixed since the last run the report says how many
 remain.
+
+A `url` with a path opens that page first: the pre-flight and the sign-in check look at it, not the front page,
+also when sign-in was skipped or declined. If no scenario ever opened it, the run ends `incomplete` and the report
+has a `NOT OPENED:` line with the reason. This does not apply when only your own scenarios run. Time spent waiting
+for a sign-in answer, a permission, the coding agent or a pause is shown apart from testing time: the panel reads
+"Testing … · Waiting …", and the final report says "(of which … waiting for an answer)".
 
 ## How AI is used (and how little)
 
@@ -218,7 +227,7 @@ leanqa install-mcp                     # the first client listed (.mcp.json); --
 leanqa install-mcp --client ID         # another client, ID from the list; --stdio to have the agent start it
 ```
 
-If the agent does not list LeanQA's tools, `leanqa doctor` says why (server not running, another program on
+If the agent does not list LeanQA's tools, `leanqa doctor` says why and prints the command that registers it (server not running, another program on
 the port, no config entry for that folder, a wrong port, a command-line agent approval still pending or declined).
 
 The agent's workflow:
@@ -230,8 +239,10 @@ The agent's workflow:
    public pages asks for no account and no form permission. A project is bound by its folder: another
    checkout once served at the same URL gets a project of its own, so each run reports the commit of the
    folder you named;
-2. every report ends with `STATE`, `PROGRESS` (percent and time left) and `NEXT`; `wait_run` holds until
+2. every report has a `STATE` and a `NEXT` line, and `PROGRESS` (percent and time left) while the run is going; `wait_run` holds until
    the run finishes or needs the agent, so waiting costs no tokens (`leanqa wait RUN_ID` from a shell);
+   a failed call ends with `CODE:` and `NEXT:`, which say what was wrong and what to call instead, and
+   `get_guide()` gives the agent short how-to topics with real replies, so it needs no other documentation;
 3. LeanQA hands the agent only what it cannot do itself (a test account, a code in the database), as a
    `REQUEST #id` answered with `answer_request`. A sign-in screen it has no details for is a `SIGNIN #id`
    (`answer_signin`; the two answer tools take each other's requests). A test account the agent gives is
@@ -285,11 +296,24 @@ stay inside the component. `checks=["scenarios"]` runs only the scenarios given,
 all. `get_capabilities` lists every check and, just as plainly, what LeanQA does
 not test, so an agent never reports something as tested that was not.
 
+Two more parameters narrow a run. `signin="skip"` never signs in and never asks for an account, so pages behind
+sign-in are reported as not tested; `signin="ask"` asks when a page needs an account, whatever the goal says.
+`skip_checks=["forms", "clicks"]` leaves the named checks out, applied after `checks`, the defaults and what the
+goal adds; an unknown name is reported, not ignored. What a goal rules out is honoured: "skip sign-in" or
+"public pages only" mean `signin="skip"`, and "do not submit or fuzz forms" or "read-only" plan no forms check.
+A negated phrase is read as what it rules out.
+
 **Everything a person does is reported.** Pausing, resuming or cancelling from the bar or the panel,
 closing the test window, hiding the bar, allowing or refusing something, answering a request or giving
 sign-in details in the panel, changing settings mid-run: each appears in the next report under
 `USER ACTIONS` (who, where the run was, what it changes in the results), and `wait_run` returns at once
 so the agent can tell its user. The agent is told never to undo these or restart the run on its own.
+
+**Looking inside a page.** `inspect_page(url)` is one read-only look with what a browser's developer tools
+show: structure, speed numbers, every request, console messages, cookie and storage names (never values), and
+files with the markup, the visible text, the accessibility outline and a screenshot. `get_artifact(run_id, name)`
+reads any run's files through the server, screenshots as images. A failed step and an issue keep the page's
+markup too, so the agent reads the HTML behind a defect, not only a picture of it.
 
 **Settings per project.** `get_settings(project_id)` shows every setting with its value and where it comes
 from (project, global, default); `update_project_settings(project_id, {...})` changes one project only:
@@ -338,6 +362,9 @@ the answer (`request`), fill fields inside iframes (`frame:`), and pay with Stri
 (`stripe_test_pay`). Widgets drawn in an open shadow root (a chat widget, a web component) are reached by every
 target and text check, and an SPA route that moves after loading is waited for (`wait_until: {settled: true}`).
 A journey whose last click or fill is not followed by a check is reported as **incomplete**, not passed.
+A check a model wrote, in a journey LeanQA planned from a goal, counts as an app defect only once it has held
+before; until then a failure is an **unverified expectation**. An `expect_url` waits for client-side redirects to
+finish, so assert the address as it is after them.
 A check that something is gone can require it to stay so (`stable_ms`), for screens that blank while they load;
 when such a check passes while the page is still loading, the report says so. `get_run_summary` lists every
 screenshot of the run with its file path.
@@ -369,7 +396,7 @@ leanqa analyze path/to/project
 | Command | What it does |
 |---|---|
 | `leanqa up [--port N] [--no-open]` | Start the panel, the API and the MCP endpoint. |
-| `leanqa run <folder-or-url> [--url URL] [--goal "..."] [--ai off\|minimal\|full] [--headed] [--yes] [--json] [--report file.html\|.xml\|.json]` | Test once in the terminal. Exit code 1 when the run fails: use it in CI. |
+| `leanqa run <folder-or-url> [--url URL] [--goal "..."] [--ai off\|minimal\|full] [--headed] [--yes] [--signin skip\|ask] [--skip-check NAME] [--json] [--report file.html\|.xml\|.json]` | Test once in the terminal. Exit code 1 when the run fails: use it in CI. `--signin skip` never signs in, `ask` asks whenever a page needs an account. `--skip-check NAME` leaves a check out (repeat it for more). |
 | `leanqa run <folder> --fail-on high [--changed f1 f2 \| --since main] [--only-changed] [--unattended] [--settings '{"forms": {"submit": true}}']` | Exit 1 only for new issues at that severity or worse, 2 when the app could not start. |
 | `leanqa init <folder> [--force]` | Write a `leanqa.yml` suggested from the project's code. |
 | `leanqa baseline accept\|clear <folder> [--run RUN_ID]` | Accept a run's issues as known, or forget them. |
@@ -432,7 +459,17 @@ result can be tied to the code it came from.
   test data into forms, LeanQA asks in the panel: *Allow once*, *Always allow for this project*, or
   *Deny*. `leanqa run --yes` and the agent parameter `approve_side_effects` pre-approve. One rule decides:
   a value declared in `leanqa.yml` (`forms.submit`, `app.manage`) always wins; `approve_side_effects`
-  answers only what the file leaves open; an unattended run answers the rest with “no”.
+  answers only what the file leaves open; an unattended run answers the rest with “no”. Without
+  `approve_side_effects`, no forms check is planned unless the caller names it, and the plan note says so.
+  A declined permission is asked once and announced once per run: the same question gets the same answer for
+  the rest of the run.
+- **Unapproved runs change no data with their own clicks.** Without `approve_side_effects` (and without a yes
+  to the forms permission), the click exploration skips buttons whose label says they change data in one click
+  (Mark done, Approve, Save, Send, Submit and similar), and holds back any POST, PUT, PATCH or DELETE its own
+  clicks start. Sign-ins, analytics beacons and writes the page sends while loading pass. Steps of a scenario
+  you wrote run as written; in a scenario a model wrote, such a click is skipped. The report lists what was
+  held back (`WRITES HELD BACK:`). The rule for destructive-looking controls (`allow_destructive`) is separate
+  and unchanged.
 - **Never signs itself out.** Links that sign out, delete, or carry a nonce or CSRF token are never
   opened by the crawler, the link checker or a load test; `routes.exclude` applies to all three, and
   `audits.links: false` turns the link checker off. If the session still ends, the result says so and
@@ -464,8 +501,8 @@ result can be tied to the code it came from.
   attaches to your own Chrome instead (one context per project); `LEANQA_HEADLESS=true` (Settings →
   “Hide the Chrome window”) hides the windows entirely.
 - **A calm start.** The window opens at its final size (no resize jump), the start page is loaded once
-  for the pre-flight and the sign-in check together and stays on screen (no blank flashes), and the bar
-  appears with the first page, then again at once on every page load.
+  for the pre-flight and the sign-in check together (the page `url` names, else the front page) and stays on
+  screen (no blank flashes), and the bar appears with the first page, then again at once on every page load.
 - **A testing bar in the page.** While a run uses the window, a bar along the bottom shows the
   progress, the scenario and step, and the time left, with Pause / Resume, Cancel and Hide buttons.
   The buttons only take clicks after you move the mouse over the bar, so they never catch the test's
