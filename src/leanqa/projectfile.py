@@ -111,6 +111,14 @@ class SigninSpec(_Strict):
             for role in self.roles.values():
                 role.login_url = role.login_url or defaults["login_url"]
                 role.check_url = role.check_url or defaults["check_url"]
+        # `via: wp-cli` only exists for WordPress: its addresses follow, with or without `preset: wordpress`.
+        for name, role in self.roles.items():
+            if role.via == "wp-cli" and not (role.login_url and role.check_url):
+                wordpress = SIGNIN_PRESETS["wordpress"]
+                role.login_url = role.login_url or wordpress["login_url"]
+                role.check_url = role.check_url or wordpress["check_url"]
+                log.info("signin.roles.%s: via wp-cli implies WordPress, so login_url and check_url default to %s "
+                         "and %s", name, role.login_url, role.check_url)
         return self
 
 

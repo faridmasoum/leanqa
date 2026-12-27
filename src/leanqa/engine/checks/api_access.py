@@ -132,6 +132,8 @@ async def run(ctx: RunContext) -> dict[str, Any]:
                    f"({'; '.join(unread[:3])}). With the REST index readable they are found there; otherwise list "
                    "them in audits.api_access or test them with request steps.", url=ctx.resolve("/wp-json/"))
     extra = {"unread": unread} if unread and "live REST index" not in source else {}
+    found_count = len(routes)
+    by_file = [r for r in routes if public(spec.public, r["path"])]
     routes = [r for r in routes if not public(spec.public, r["path"])]
     # Public by the code's own word (permission_callback __return_true) or because the page called it signed out
     # (a guest cart, a chat session): not a leak, so not called as one. The project file's list still wins.
@@ -143,11 +145,18 @@ async def run(ctx: RunContext) -> dict[str, Any]:
     for path, why in public_found.items():
         ctx.log(f"api_access: {path} is {why}: not checked as a leak")
     routes = [r for r in routes if r["path"] not in public_found][:MAX_ROUTES]
+    ctx.log(f"api_access: {found_count} route(s) from {source}; {len(by_file)} listed as public in the project file; "
+            f"{len(public_found)} public by the code or the visitor page; {len(routes)} checked")
     if spec.public:
         ctx.log(f"api_access: {len(spec.public)} public route patterns from {ctx.spec.source if ctx.spec else '?'}")
     if not routes:
-        what = ("every REST route found is public" if public_found else
-                f"no REST routes of the project were found (looked in {source})")
+        if found_count:
+            what = (f"all {found_count} REST routes are public: {len(by_file)} by the project file, "
+                    f"{len(public_found)} by the code")
+        else:
+            names = sorted(wordpress_live.code_namespaces(analysis))
+            what = (f"no REST routes of the project were found (looked in {source}; the code's namespaces: "
+                    f"{', '.join(names) if names else 'none'})")
         ctx.log(f"api_access: {what}")
         ctx.mark_untested("/wp-json/", f"api_access: {what}")
         return {"routes": 0, "source": source, **({"public": public_found} if public_found else {}), **extra}

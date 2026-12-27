@@ -124,7 +124,8 @@ async def mint(ctx: RunContext, role: str, spec: Any) -> list[dict[str, Any]]:
                                                                "password (signin.roles cookie command)")
     ctx.command_answers[command] = bool(allowed)
     if not allowed:
-        raise CookieCommandFailed(f"the cookie command for {role} is not allowed (commands: {{allow: true}} in "
+        what = "wp-cli" if spec.via == "wp-cli" and not spec.cookie_command else f"the cookie command for {role}"
+        raise CookieCommandFailed(f"{what} is not allowed to run (commands.allow: set `commands: {{allow: true}}` in "
                                   "leanqa.yml, or approve_side_effects=true)")
     root = Path(ctx.project.get("path") or os.getcwd())
     process = await asyncio.create_subprocess_shell(

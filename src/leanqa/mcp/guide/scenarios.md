@@ -48,7 +48,7 @@ Target: {role: button, name: Sign in} | {label: Email} | {placeholder: ...} | {t
 | press | `- press: Enter` |
 | wait_for | `- wait_for: {text: Order received}` (an element is visible) |
 | wait_until | `- wait_until: {text: Chat ended, timeout_ms: 90000}` (polls; up to 300000) |
-| expect_text | `- expect_text: Thank you` (visible text contains it; no regex) |
+| expect_text | `- expect_text: Thank you` (visible text contains it; no regex; text inside a text field or textarea does not count, use expect_value) |
 | expect_no_text | `- expect_no_text: Error` |
 | expect_url | `- expect_url: /dashboard` (after redirects; `re:REGEX` allowed) |
 | expect_visible, expect_hidden | `- expect_visible: {role: dialog}` |

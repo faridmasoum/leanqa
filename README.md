@@ -227,7 +227,7 @@ leanqa install-mcp                     # the first client listed (.mcp.json); --
 leanqa install-mcp --client ID         # another client, ID from the list; --stdio to have the agent start it
 ```
 
-If the agent does not list LeanQA's tools, `leanqa doctor` says why (server not running, another program on
+If the agent does not list LeanQA's tools, `leanqa doctor` says why and prints the command that registers it (server not running, another program on
 the port, no config entry for that folder, a wrong port, a command-line agent approval still pending or declined).
 
 The agent's workflow:

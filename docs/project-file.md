@@ -103,7 +103,7 @@ Each role names environment variables, never values. A file that contains a valu
 | `login_url` | Sign-in page, for example `/login` or `/wp-login.php`. |
 | `check_url` | A page only this role can open; used to confirm the sign-in worked. |
 | `cookie_command` | A command printing the role's session cookies: signs in without a password. `{user}` is `cookie_user`. |
-| `via` | `wp-cli`: the built-in WordPress cookie recipe for `cookie_user` (through `commands.wp`). |
+| `via` | `wp-cli`: the built-in WordPress cookie recipe for `cookie_user` (through `commands.wp`). It implies WordPress's `login_url` and `check_url`, so `preset: wordpress` is not needed for it. |
 | `cookie_user` | The account's login name (not a secret) a cookie command signs in as. |
 
 Where the values come from, first match wins:

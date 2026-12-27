@@ -34,7 +34,7 @@ from .analyzer.runtime import asset_refs, origin_of
 from .config import Settings, get_settings
 from .db import Database, get_db, new_id
 from .engine.browser import BrowserManager
-from .engine.context import SEVERITIES, RunContext, issue_origin
+from .engine.context import SEVERITIES, RunContext, audit_blocking, issue_origin
 from .engine.network import NetworkGuard
 from .engine.progress import Progress
 from .engine.runner import execute_run, expand_for_roles
@@ -641,6 +641,11 @@ class LeanQA:
         project = self.project(project_id)
         if not project["path"]:
             raise ValueError("this project has no folder to read")
+        if (project.get("settings") or {}).get("base_url_source") == "user":
+            serverlock.log(self.settings.home, f"resolve_target of {project_id}: the address {project['base_url']} "
+                           "was set by the user and is kept")
+            raise ValueError(f"the address {project['base_url']} was set by the user and is kept; AI does not "
+                             "replace it. Change it with set_project_context(base_url=...) when it is wrong")
         router = self.router()
         if not router.text_enabled:
             raise ValueError("no text model is configured; add one in Settings or set LEANQA_TEXT_MODEL")
@@ -781,12 +786,14 @@ class LeanQA:
             app = [r for r in own if result_cause(r) not in HARNESS_CAUSES]
             harness = [r["name"] for r in own if result_cause(r) in HARNESS_CAUSES]
             verdicts = dict(summary.get("verdicts") or {})
-            blocking = self.db.one("SELECT COUNT(*) AS n FROM issues WHERE run_id = ? AND severity IN "
-                                   "('critical', 'high')", [run_id]) or {}
+            # (the audit's own findings only: not third-party or site issues, not a scenario's failure)
+            blocking = {"n": audit_blocking(self.db.query(
+                "SELECT severity, kind, details FROM issues WHERE run_id = ? AND severity IN ('critical', 'high')",
+                [run_id]))}
             unchecked = verdicts.get("scenarios") == "incomplete" and not summary.get("harness_only")
             status = ("failed" if app or summary.get("roles_failed") or int(blocking.get("n") or 0)
                       and verdicts.get("audit") == "failed" else
-                      "incomplete" if harness or unchecked else "passed")
+                      "incomplete" if harness or unchecked or summary.get("requested_not_tested") else "passed")
             verdicts["scenarios"] = "failed" if app else "incomplete" if harness or unchecked else "passed"
             summary.update(status=status, verdicts=verdicts)
             summary.pop("harness_only", None)
@@ -1741,6 +1748,13 @@ class LeanQA:
         """A container from a different compose project that publishes this URL's port."""
         if not project.get("path") or urlsplit(url).hostname not in ("localhost", "127.0.0.1", "0.0.0.0"):
             return None
+        wordpress = (project.get("analysis") or {}).get("wordpress") or {}
+        if wordpress.get("kind") in ("plugin", "theme"):
+            # A plugin or theme checkout holds no compose file of the site: the site always runs elsewhere.
+            serverlock.log(self.settings.home, f"check_target of {project.get('id', '?')}: not looking for another "
+                           f"project's container at {url}: the site of a WordPress {wordpress['kind']} lives in "
+                           "another compose project by design")
+            return None
         if not (await self.docker.available())[0]:
             return None
         return await self.docker.port_owner(launcher.url_port(url), project["path"])
@@ -1749,6 +1763,10 @@ class LeanQA:
         """Ask the model ladder for a better URL or start command; True when the project changed."""
         project = ctx.project
         if not project.get("path") or ctx.options.get("_asked_ai_for_target") or ctx.ai is None:
+            return False
+        if (project.get("settings") or {}).get("base_url_source") == "user":
+            ctx.log(f"the address {ctx.base_url} was set by the user and is kept; AI is not asked where the app "
+                    "runs", "warn")
             return False
         ctx.options["_asked_ai_for_target"] = True
         if not ctx.ai.can_ask_text(ctx.run_id):
@@ -1767,6 +1785,14 @@ class LeanQA:
         if found["suggested_command"]:
             ctx.log(f"AI suggested `{found['suggested_command']}`, which LeanQA will not run on its own", "warn")
         ctx.log(f"AI says the app runs at {found['base_url']}: {found['reason']}")
+        new_command = bool(found["start_command"]) and found["start_command"] != project.get("start_command")
+        if found["base_url"] != ctx.base_url and not new_command:
+            # A cached or guessed answer may be stale: only an address that answers replaces the current one. (With a
+            # new start command the app is not running yet, so there is nothing to ask.)
+            seen = await launcher.probe(found["base_url"], root_expected=_serves_root(project.get("analysis") or {}))
+            if not seen.answered:
+                ctx.log(f"AI named {found['base_url']}, but nothing answers there: keeping {ctx.base_url}", "warn")
+                return False
         values = {"base_url": found["base_url"], "start_command": command,
                   "settings": {**(project.get("settings") or {}), "base_url_source": "ai"}}
         self.db.update("projects", project["id"], values)

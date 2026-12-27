@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -372,6 +373,27 @@ async def fuzz_forms(page: Page, ctx: RunContext, monitor: PageMonitor, urls: li
             ctx.cover(url, "forms")
             await monitor.flush()
     return tested
+
+
+async def back_to_start(page: Page, ctx: RunContext, start: str) -> None:
+    """Put the run back on the page the fuzz_forms step started on when the step ended on another one (it opens
+    every page with a form, and a submitted form leaves its own page), so the steps after it find the page they
+    were on. Called from a ``finally``: a cancelled run is left alone."""
+    thrown = sys.exc_info()[1]
+    if thrown is not None and "RunCancelled" in type(thrown).__name__:
+        return
+    if not start.startswith("http") or not ctx.same_origin(start):
+        return
+    try:
+        here = page.url
+    except Exception:
+        return
+    if url_key(here) == url_key(start):
+        return
+    from .. import interact
+
+    ctx.log(f"fuzz_forms: back on {start} (the step ended on {here})")
+    await interact.back_to(page, ctx, start)
 
 
 async def _load_forms(page: Page, ctx: RunContext, url: str) -> list[dict[str, Any]]:

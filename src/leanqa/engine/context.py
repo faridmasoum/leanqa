@@ -9,11 +9,11 @@ import re
 import time
 import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 from ..config import Settings
 from ..db import Database, new_id
@@ -433,6 +433,31 @@ class RunContext:
         if own and re.match(r"/wp-content/(plugins|themes|mu-plugins)/[^/]+/", urlsplit(source).path):
             return not urlsplit(source).path.startswith(own)  # another plugin's script on the same site
         return False
+
+    def foreign_rest(self, url: str) -> str:
+        """The REST namespace of a same-origin request to another plugin's route (``wc/store`` for WooCommerce's
+        cart when the project is one WordPress plugin), else "". Only said when the project's code is a plugin or
+        theme whose own REST namespaces are known: a request outside them was answered by code that is not under
+        test, wherever the page that sent it came from."""
+        info = (self.project.get("analysis") or {}).get("wordpress") or {}
+        if not isinstance(info, dict) or info.get("kind") not in ("plugin", "theme") or not self.same_origin(url):
+            return ""
+        from ..analyzer.wordpress_live import code_namespaces
+
+        parts = urlsplit(url)
+        path = parts.path
+        if "/wp-json/" in path:
+            route = path.split("/wp-json/", 1)[1]
+        else:
+            route = next((v for k, v in parse_qsl(parts.query) if k == "rest_route"), "")
+        segments = [s for s in route.split("/") if s]
+        if not segments:
+            return ""
+        asked = "/".join(segments)
+        own = code_namespaces(self.project.get("analysis") or {})
+        if not own or any(asked == ns or asked.startswith(ns + "/") for ns in own):
+            return ""  # the plugin's own route, or its namespaces are not known: nothing is said
+        return "/".join(segments[:2])
 
     def mark_untested(self, url_or_path: str, reason: str) -> None:
         """Record why an address was not tested (the first reason wins; a later visit removes it)."""
@@ -973,6 +998,14 @@ def issue_origin(issue: dict[str, Any]) -> str:
     if details.get("origin") in ("own", "third_party", "site"):
         return details["origin"]
     return "third_party" if details.get("third_party") else "own"
+
+
+def audit_blocking(issues: Iterable[dict[str, Any]]) -> int:
+    """How many issues fail the audit verdict: critical or high, the project's own, and found by an audit or the
+    monitor. A scenario's own failure (kind ``assertion``) is the scenarios verdict, not an audit finding: counted
+    here it made a run read "audit: 1 blocking issue" beside third-party issues that never counted."""
+    return sum(1 for issue in issues if issue.get("severity") in ("critical", "high")
+               and issue.get("kind") != "assertion" and issue_origin(issue) == "own")
 
 
 # A proxy's or tunnel's error pages (Cloudflare answers 52x): they come and go, the app's code is not behind them.

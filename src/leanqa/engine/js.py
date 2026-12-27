@@ -186,8 +186,42 @@ HELPERS = r"""
             width: Math.round(r.width), height: Math.round(r.height)}, viewport: {width: innerWidth, height: innerHeight},
             display: s.display, visibility: s.visibility, opacity: s.opacity, hidden_by: q.hiddenBy(el)};
   };
+  // The editable box a person is typing a message in (round 24): an element that is contenteditable (true or
+  // plaintext-only, itself or by an ancestor) and is, or sits in, a form or has role=textbox. What stands in it is
+  // a draft, not page content. Returns that box, else null: a bare editable region (a note, a heading) is content.
+  q.composer = (el) => {
+    let host = null;
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      const v = n.getAttribute('contenteditable');
+      if (v === null) continue;
+      const mode = v.toLowerCase();
+      if (mode === 'false') return null;
+      if (mode === '' || mode === 'true' || mode === 'plaintext-only') { host = n; break; }
+    }
+    if (!host) return null;
+    return host.closest('form') || host.getAttribute('role') === 'textbox' || host.closest('[role=textbox]') ? host : null;
+  };
+  // The text a person reads in an element: its innerText without the drafts of composer boxes in or around it.
+  q.content = (el) => {
+    if (q.composer(el)) return '';
+    let text = el.innerText || '';
+    if (!el.querySelector('[contenteditable]')) return text;
+    for (const box of el.querySelectorAll('[contenteditable]')) {
+      const draft = q.composer(box) === box ? (box.innerText || '').trim() : '';
+      if (draft) text = text.replace(draft, '');
+    }
+    return text;
+  };
+  // A control whose content is typed text: a textarea, an input that takes text (not a button, submit, checkbox...)
+  // or a composer box. A submit or button input shows its value as its label, so it is not one.
+  q.fieldEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.tagName === 'TEXTAREA') return true;
+    if (el.tagName === 'INPUT') return !/^(submit|button|reset|image|checkbox|radio|file|hidden|range|color)$/i.test(el.type || 'text');
+    return !!q.composer(el);
+  };
   // The deepest elements whose text contains the needle (whitespace and case are not compared), up to 300; null
-  // when the page's text does not contain it at all.
+  // when the page's text does not contain it at all. Text inside a composer box is a draft and is left out.
   // Open shadow roots are searched too: a widget's text is not in the page's own innerText.
   q.textLeaves = (needle) => {
     const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase();
@@ -205,7 +239,8 @@ HELPERS = r"""
     };
     if (has(document.body)) leaves([document.body]);
     for (const root of q.roots()) leaves(Array.from(root.children).filter(has).reverse());
-    return out.length ? out : null;
+    const content = out.filter((el) => !q.composer(el));
+    return content.length ? content : null;
   };
   // The text a person can read under a root (the page, or one shadow root), up to max characters: text that is
   // hidden, for screen readers only or inside a shadow root of its own is left out.
@@ -1180,7 +1215,7 @@ TEXT_LOOSE = r"""
   let best = '';
   for (const el of document.body.querySelectorAll('*')) {
     if (/^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT)$/.test(el.tagName)) continue;
-    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    const text = q.content(el).replace(/\s+/g, ' ').trim();
     if (!text || text.length > limit || (best && text.length >= best.length)) continue;
     const have = new Set(tokens(text));
     if (want.every((t) => have.has(t)) && q.shown(el)) best = text;
@@ -1242,9 +1277,33 @@ TEXT_BOX = r"""
 SHOWN_TEXTS = r"""
 (els) => {
   const q = window.__leanqa;
-  return els.filter((e) => q.shown(e) || Array.from(e.children).some(q.shown)).map((e) => e.innerText || '');
+  return els.filter((e) => q.shown(e) || Array.from(e.children).some(q.shown)).map((e) => q.content(e));
 }
 """
+
+# Is a text on the page only inside a form field (round 24): a textarea, a text input (its value or default) or a
+# composer box? Then a text check does not count it as shown, and its failure says so. true / false.
+TEXT_IN_FIELD = r"""
+(needle) => {
+  const q = window.__leanqa;
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').toLowerCase().trim();
+  needle = norm(needle);
+  if (!needle) return false;
+  for (const root of [document, ...q.roots()]) {
+    for (const el of root.querySelectorAll('textarea, input, [contenteditable]')) {
+      if (!q.fieldEl(el)) continue;
+      const own = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT';
+      const text = own ? (el.value || '') + ' ' + (el.defaultValue || '') : (el.innerText || el.textContent || '');
+      if (norm(text).includes(needle)) return true;
+    }
+  }
+  return false;
+}
+"""
+
+# Is this element a form field (see q.fieldEl)? For a lookup by Playwright's text engine, which matches a textarea
+# by its default content and a composer box by its words.
+IS_FIELD = r"""(el) => { const q = window.__leanqa; return !!(q && q.fieldEl(el)); }"""
 
 # A loading screen that is on screen right now ("" when none): something busy (aria-busy, a progress bar) or a
 # large box with no controls whose words say it is loading. Its text, so a wait can say what it waited for.

@@ -1870,8 +1870,20 @@ async def audit_network(page: Page, ctx: RunContext) -> None:
     busy = bool(host is not None and host["busy"])
     # A local address or a development server speaks whatever protocol it speaks: only a public https page is judged.
     https = urlsplit(page.url).scheme == "https" and not _local(page.url) and not dev
+    # A slow answer from another plugin's REST route (WooCommerce's cart on a site where one plugin is under test)
+    # is not the project's: it is filed apart, as the site's, and stays out of pass/fail.
+    foreign_rest = getattr(ctx, "foreign_rest", None) or (lambda url: "")
+    elsewhere = [e for e in mine if foreign_rest(str(e.get("url") or ""))]
+    theirs = net.slow_requests(elsewhere) if elsewhere else None
+    if elsewhere:
+        mine_only = [e for e in mine if not any(e is other for other in elsewhere)]
+        ctx.log(f"network: {page.url}: {len(elsewhere)} request(s) to REST routes of other plugins ("
+                + ", ".join(sorted({foreign_rest(str(e.get('url') or '')) for e in elsewhere})[:5])
+                + "): judged apart from the project's own")
+    else:
+        mine_only = mine
     found = [f for f in (
-        net.uncompressed_text(mine), net.uncached_static(mine), net.slow_requests(mine),
+        net.uncompressed_text(mine), net.uncached_static(mine), net.slow_requests(mine_only), theirs,
         net.redirect_chains(mine, log.entries), net.repeated_requests(mine), net.heavy_images(mine),
         net.third_party_weight(mine), net.old_protocol(mine, https=https)) if f is not None]
     ctx.log(f"network: {page.url}: {len(mine)} request(s) looked at, {len(found)} finding(s)"
@@ -1893,12 +1905,17 @@ async def audit_network(page: Page, ctx: RunContext) -> None:
             extra["host_load"] = host
         if finding.site_wide and ctx.scoped:
             extra["origin"] = "site"  # the server's or the site's setup, as perf and the security headers are
+        if finding is theirs:
+            names = sorted({foreign_rest(str(e.get("url") or "")) for e in elsewhere})
+            extra.update(origin="site", rest_namespaces=names)
+            detail += ("\n\nThese are REST routes of other plugins (" + ", ".join(names[:5]) + "), not of the "
+                       "project under test: reported as the site's, outside pass/fail.")
         await ctx.add_issue(
             "network", severity, finding.title, detail, page=page,
             details={"rule": finding.rule, "total": finding.total, "requests": finding.requests,
                      "more": max(finding.total - len(finding.requests), 0), "page_requests": len(mine),
                      **finding.numbers, **extra},
-            fingerprint=f"network|{finding.rule}|{url_key(page.url)}")
+            fingerprint=f"network|{finding.rule}{'|other-plugins' if finding is theirs else ''}|{url_key(page.url)}")
 
 
 # --- language / text quality -------------------------------------------------

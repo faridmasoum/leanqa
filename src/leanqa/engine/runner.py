@@ -23,7 +23,7 @@ from . import auth, fields, hostload, human, js, overlays, sidefx, steps
 from .auth import session_ended
 from .browser import BrowserManager, BrowserSession
 from .checks import flows, weight
-from .checks.forms import forms_allowed, fuzz_forms
+from .checks.forms import back_to_start, forms_allowed, fuzz_forms
 from .checks.monitor import PageMonitor
 from .checks.page import audit_page
 from .context import (
@@ -31,6 +31,7 @@ from .context import (
     ISSUE_HTML_KEY,
     RunCancelled,
     RunContext,
+    audit_blocking,
     issue_origin,
     route_key,
     url_key,
@@ -360,8 +361,18 @@ async def sign_in_as(ctx: RunContext, session: BrowserSession, role: str) -> str
     ctx.redirects.clear()
     if spec.storage_state and await _signed_in_from_state(ctx, session, role, spec):
         return ""
-    if (spec.cookie_command or spec.via) and await _signed_in_from_command(ctx, session, role, spec):
-        return ""
+    if spec.cookie_command or spec.via:
+        signed_in, why = await _signed_in_from_command(ctx, session, role, spec)
+        if signed_in:
+            return ""
+        if not auth.has_password_path(spec):
+            # No variables are named for the form, so "no environment variables are named" would hide the real cause.
+            ctx.auth = auth.AuthState(skipped=True, role=role)
+            problem = f"the cookie command failed: {why}"
+            ctx.log(f"role {role} has no password to fall back on (no identifier_env or password_env): reporting the "
+                    f"cookie failure: {why}", "warning")
+            _role_failed(ctx, role, problem)
+            return problem
     state, problem = auth.role_state(ctx, role, spec)
     if state is None:
         ctx.auth = auth.AuthState(skipped=True, role=role)
@@ -466,29 +477,31 @@ async def _check_url_opens(ctx: RunContext, session: BrowserSession, role: str, 
     return True
 
 
-async def _signed_in_from_command(ctx: RunContext, session: BrowserSession, role: str, spec: Any) -> bool:
+async def _signed_in_from_command(ctx: RunContext, session: BrowserSession, role: str,
+                                  spec: Any) -> tuple[bool, str]:
     """Sign in as a role with the cookies its command prints (signin.roles.<role>.cookie_command, or via: wp-cli):
-    no password. False (the sign-in form is used) when the command fails or check_url does not open with them."""
+    no password. ``(False, why)`` (the sign-in form is used, if the role has one) when the command fails or check_url
+    does not open with them; ``why`` is the reason."""
     from . import cookie_signin
 
     if not spec.check_url:
-        ctx.log(f"signin.roles.{role}.cookie_command needs check_url (a page only this role can open) to prove it "
-                "works; using the sign-in form", "warning")
-        return False
+        why = f"signin.roles.{role}.cookie_command needs check_url (a page only this role can open) to prove it works"
+        ctx.log(f"{why}; using the sign-in form", "warning")
+        return False, why
     try:
         cookies = await cookie_signin.mint(ctx, role, spec)
         await session.context.add_cookies(cookies)
     except Exception as exc:
-        ctx.log(f"no cookies for {role} from its command ({ctx.redact(str(exc).splitlines()[0][:200])}); using the "
-                "sign-in form", "warning")
-        return False
+        why = ctx.redact(str(exc).splitlines()[0][:200]) if str(exc) else exc.__class__.__name__
+        ctx.log(f"no cookies for {role} from its command ({why}); using the sign-in form", "warning")
+        return False, why
     source = "wp-cli" if spec.via == "wp-cli" and not spec.cookie_command else "its cookie command"
     if not await _check_url_opens(ctx, session, role, spec, f"the cookies from {source}"):
         await session.forget_state(_origin_of(ctx.base_url))
-        return False
+        return False, f"{spec.check_url} did not open with the cookies from {source} (it showed a sign-in screen)"
     ctx.log(f"signed in as {role} by {source} ({len(cookies)} cookies: "
             f"{', '.join(sorted({c['name'] for c in cookies}))}; no password, no sign-in form)")
-    return True
+    return True, ""
 
 
 async def _log_out(ctx: RunContext, session: BrowserSession) -> None:
@@ -1131,6 +1144,24 @@ def _requested_not_opened(ctx: RunContext) -> dict[str, str] | None:
     return {"path": path, "why": why}
 
 
+def _requested_not_tested(ctx: RunContext) -> list[dict[str, str]]:
+    """The pages the caller listed (``paths``) that only ever showed the sign-in page: the browser was sent there, the
+    sign-in page was looked at in their place, and nothing of the page itself was. A page a signed-in role opened
+    later in the run is not among them."""
+    reached = {route_key(e["url"]) for e in ctx.sitemap.values()
+               if e.get("url") and int(e.get("status") or 200) < 400}
+    missing: list[dict[str, str]] = []
+    for path in ctx.scope.get("paths") or []:
+        if ":" in path or "*" in path:
+            continue  # a pattern, not one page
+        key = route_key(ctx.resolve(path))
+        if key in reached or any(item["path"] == key for item in missing):
+            continue
+        if str((ctx.untested.get(key) or {}).get("reason") or "").startswith("needs_signin"):
+            missing.append({"path": key, "why": "it redirects to sign-in"})
+    return missing
+
+
 def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, cancelled: bool) -> dict[str, Any]:
     by_severity: dict[str, int] = {}
     by_kind: dict[str, int] = {}
@@ -1161,7 +1192,9 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
     harness = [r["name"] for r in results if r["status"] == "failed" and r["source"] != "ai"
                and result_cause(r) in HARNESS_CAUSES]
     failed_for_sure -= len(harness)
-    blocking = by_severity.get("critical", 0) + by_severity.get("high", 0)
+    # The audit verdict counts what audits and the monitor found; a scenario's own failure is the scenarios verdict.
+    blocking = audit_blocking(ctx.issues.values())
+    own_failures = by_severity.get("critical", 0) + by_severity.get("high", 0) - blocking  # high assertion issues
     # A role that could not sign in (or signed in as someone else) left its pages untested: the run cannot pass on
     # the strength of what it skipped. Nor can a run in which no scenario ran at all.
     roles_failed = dict(ctx.failed_roles)
@@ -1171,8 +1204,11 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
     unchecked = [r["name"] for r in results if r["status"] == "incomplete" and r["source"] != "ai"
                  and r["name"] not in added]
     status = "cancelled" if cancelled else (
-        "failed" if failed_for_sure or blocking or roles_failed or nothing_ran else
+        "failed" if failed_for_sure or blocking or own_failures or roles_failed or nothing_ran else
         "incomplete" if unchecked or harness else "passed")
+    if own_failures and not blocking:
+        ctx.log(f"verdicts: {own_failures} high issue(s) are the scenarios' own failures: the audit verdict stays "
+                "passed, the scenarios verdict says failed")
     # The page the url named was never opened: whatever passed says nothing about it (round 18).
     requested = None if cancelled else _requested_not_opened(ctx)
     if requested is not None:
@@ -1181,6 +1217,14 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         if status == "passed":
             status = "incomplete"
             ctx.log(f"run is incomplete, not passed: {requested['path']} was never opened")
+    # Pages the caller listed that only showed the sign-in page: the sign-in page passing says nothing about them.
+    not_tested = [] if cancelled else _requested_not_tested(ctx)
+    if not_tested:
+        ctx.log(f"{len(not_tested)} requested page(s) only showed the sign-in page and were not tested: "
+                + ", ".join(item["path"] for item in not_tested[:10]), "warning")
+        if status == "passed":
+            status = "incomplete"
+            ctx.log("run is incomplete, not passed: requested pages need a signed-in role (signin.roles) to be tested")
     if status == "incomplete" and unchecked:
         ctx.log(f"run is incomplete, not passed: {len(unchecked)} scenario(s) end on an unchecked action: "
                 + ", ".join(unchecked[:5]))
@@ -1198,13 +1242,14 @@ def summarize(ctx: RunContext, results: list[dict[str, Any]], started: float, ca
         **({"unverified_expectations": unverified} if unverified else {}),
         # The verdicts behind the one status: the scenarios' own checks, what the audits found (critical/high), and
         # whether every declared role signed in as itself.
-        "verdicts": {"scenarios": "failed" if failed_for_sure or nothing_ran else
+        "verdicts": {"scenarios": "failed" if failed_for_sure or nothing_ran or own_failures else
                      "incomplete" if unchecked or harness else "passed",
                      "audit": "failed" if blocking else "passed", "blocking": blocking,
                      **({"roles": "failed" if roles_failed else "passed"} if declared_roles(ctx) else {})},
         **({"roles_failed": roles_failed} if roles_failed else {}),
         **({"harness_only": harness} if harness and not failed_for_sure else {}),
         **({"requested_not_opened": requested} if requested is not None else {}),
+        **({"requested_not_tested": not_tested} if not_tested else {}),
         # A role whose sign-in was blocked (a captcha, a missing secret): none of its scenarios tested anything.
         **({"roles_not_tested": untested_roles} if (untested_roles := {
             role: {"why": why, "scenarios": [r["name"] for r in results
@@ -2018,11 +2063,30 @@ async def _text_box(page: Page, text: str) -> dict[str, Any] | None:
 
 async def _browser_sees(page: Page, text: str) -> bool:
     """Does the browser itself (Playwright's text lookup, which enters open shadow roots) show the text? Used after
-    LeanQA's own lookup failed, to tell its own miss from the app's."""
+    LeanQA's own lookup failed, to tell its own miss from the app's. A text area, a text input or a composer box
+    that holds the words is not page content, so a match inside one does not count (round 24)."""
     try:
-        return await page.get_by_text(text).first.is_visible()
+        matches = page.get_by_text(text)
+        for i in range(min(await matches.count(), 20)):
+            item = matches.nth(i)
+            if await item.is_visible() and not await item.evaluate(js.IS_FIELD):
+                return True
     except Exception:
         return False
+    return False
+
+
+async def _only_in_field(page: Page, ctx: RunContext, text: str, step: str) -> bool:
+    """True when the words are on the page only inside a text area, a text input or a composer box (a draft, not
+    shown content); logged, so a check that failed for it says why."""
+    try:
+        found = bool(await page.evaluate(js.TEXT_IN_FIELD, text))
+    except Exception:
+        return False
+    if found:
+        ctx.log(f"{step}: “{text[:60]}” is only inside a form field (text area, text input or composer box), "
+                "which is not shown page content: it does not count; expect_value reads a control's content")
+    return found
 
 
 async def _missed(page: Page, text: str) -> bool:
@@ -2388,10 +2452,9 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                     return where == "app"
                 if state != "absent":
                     return state == "shown"
-                try:  # not in the page's own text: inside a web component, which the text lookup reaches
-                    return await page.get_by_text(text).first.is_visible()
-                except Exception:
-                    return False
+                # not in the page's own text: inside a web component, which the text lookup reaches (a form field
+                # holding the words does not count)
+                return await _browser_sees(page, text)
             found = await _wait_until(has_text, timeout)
             # The same words in another order or format ("Chicken Kebab x40" vs "40 × Chicken Kebab"): enough for
             # a check a model guessed, only a hint for one the caller wrote (round 16).
@@ -2425,9 +2488,13 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
                     ctx.log(f"“{text[:60]}” is in the page but hidden: {why}")
                 similar = (f". The page shows «{loose[:120]}», the same words in another order or format"
                            if loose else "")
+                field = ""
+                if await _only_in_field(page, ctx, text, "expect_text"):
+                    field = (". The words were found only inside a form field (a text area, text input or composer "
+                             "box), which is not shown page content; use expect_value for what a control holds")
                 message = (f"expected to see the text “{text}” but it is not {where} after waiting "
                            f"{timeout / 1000:g}s (settings={{\"step_timeout_ms\": ...}} waits longer){hidden}"
-                           + similar + await _scope_shows(page, target, ctx) + await _before(ctx, page))
+                           + similar + field + await _scope_shows(page, target, ctx) + await _before(ctx, page))
                 # Whether a model's failed check is the app's or a guess is decided where the step's failure is
                 # classed (_judge_model_check): the same for every check, hidden text included.
                 raise StepFailed(message)
@@ -2630,38 +2697,42 @@ async def _execute(page: Page, step: Step, ctx: RunContext, monitor: PageMonitor
             await human.scroll_page(page, ctx)
             await audit_page(page, ctx, names)
         case "fuzz_forms":
-            options = value if isinstance(value, dict) else {}
-            scoped = [p for p in ctx.scope.get("paths") or [] if ":" not in p and "*" not in p]
-            if not any(e.get("forms") is not None for e in ctx.sitemap.values()):
-                # Nothing has mapped the site in this run yet: find the forms first, without auditing.
-                # Without paths the map starts at the page the url named (round 18: from "/" it found only the
-                # sign-in page an app sends its front page to), then at the front page.
-                requested = str(ctx.options.get("start") or "")
-                await crawl(page, ctx, monitor, start=scoped or [*([requested] if requested else []), "/"],
-                            guessed=[] if scoped else _static_routes(ctx),
-                            max_pages=int(options.get("max_pages", 15)), max_depth=0 if scoped else 2, audits=[])
-            urls = [e["url"] for e in ctx.sitemap.values() if e.get("forms") and ctx.in_scope(e["url"])] \
-                or ([page.url] if ctx.in_scope(page.url) else [])
-            for entry in ctx.sitemap.values():
-                if entry.get("forms") == [] and ctx.in_scope(entry["url"]):
-                    known = ctx.coverage.get(url_key(entry["url"]), {})
-                    if "forms" in known:
-                        continue  # a dialog form was found (tested, or left alone and why): that says more
-                    clicked = "clicks" in known
-                    reason = ("no form in the page as loaded, and none opened from its controls" if clicked else
-                              "no form in the page as loaded (forms behind a click are found when clicks run)")
-                    ctx.log(f"forms on {entry['url']}: {reason}")
-                    ctx.cover(entry["url"], "forms", "skipped", reason)
-            if not urls:
-                raise StepSkipped("no form was found on the requested pages")
-            if not await forms_allowed(ctx, asked_for=True):
-                # The refusal is said once per run (round 18): the first skipped step names it, later ones point back.
-                if ctx.say_once("fuzz-forms-declined", "permission to submit forms was denied: the form tests are "
-                                "skipped for the rest of this run"):
-                    raise StepSkipped("permission to submit forms was denied")
-                raise StepSkipped("skipped: submitting forms was declined earlier in this run")
-            tested = await fuzz_forms(page, ctx, monitor, urls, max_forms=int(options.get("max_forms", 8)))
-            note = f"tested {tested} forms"
+            started_on = page.url  # the page the step began on: the steps after it expect to find it
+            try:
+                options = value if isinstance(value, dict) else {}
+                scoped = [p for p in ctx.scope.get("paths") or [] if ":" not in p and "*" not in p]
+                if not any(e.get("forms") is not None for e in ctx.sitemap.values()):
+                    # Nothing has mapped the site in this run yet: find the forms first, without auditing.
+                    # Without paths the map starts at the page the url named (round 18: from "/" it found only the
+                    # sign-in page an app sends its front page to), then at the front page.
+                    requested = str(ctx.options.get("start") or "")
+                    await crawl(page, ctx, monitor, start=scoped or [*([requested] if requested else []), "/"],
+                                guessed=[] if scoped else _static_routes(ctx),
+                                max_pages=int(options.get("max_pages", 15)), max_depth=0 if scoped else 2, audits=[])
+                urls = [e["url"] for e in ctx.sitemap.values() if e.get("forms") and ctx.in_scope(e["url"])] \
+                    or ([page.url] if ctx.in_scope(page.url) else [])
+                for entry in ctx.sitemap.values():
+                    if entry.get("forms") == [] and ctx.in_scope(entry["url"]):
+                        known = ctx.coverage.get(url_key(entry["url"]), {})
+                        if "forms" in known:
+                            continue  # a dialog form was found (tested, or left alone and why): that says more
+                        clicked = "clicks" in known
+                        reason = ("no form in the page as loaded, and none opened from its controls" if clicked else
+                                  "no form in the page as loaded (forms behind a click are found when clicks run)")
+                        ctx.log(f"forms on {entry['url']}: {reason}")
+                        ctx.cover(entry["url"], "forms", "skipped", reason)
+                if not urls:
+                    raise StepSkipped("no form was found on the requested pages")
+                if not await forms_allowed(ctx, asked_for=True):
+                    # The refusal is said once per run (round 18): the first skipped step names it, later ones point back.
+                    if ctx.say_once("fuzz-forms-declined", "permission to submit forms was denied: the form tests are "
+                                    "skipped for the rest of this run"):
+                        raise StepSkipped("permission to submit forms was denied")
+                    raise StepSkipped("skipped: submitting forms was declined earlier in this run")
+                tested = await fuzz_forms(page, ctx, monitor, urls, max_forms=int(options.get("max_forms", 8)))
+                note = f"tested {tested} forms"
+            finally:
+                await back_to_start(page, ctx, started_on)
         case "keyboard_nav":
             await flows.keyboard_nav(page, ctx)
         case "not_found":

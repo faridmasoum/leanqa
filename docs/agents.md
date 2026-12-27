@@ -163,7 +163,7 @@ installed only in a project's virtual environment, run it through that environme
 | `add_scenario(project_id, scenario_yaml)` | Save a journey so it runs on every future run. |
 | `run_project(project_id, scenario_ids?, wait_seconds?, approve_side_effects?, secrets?, settings?, unattended?, changed_files?, routes?, only_changed?, paths?, checks?, selector?, follow_links?)` | Run a project's saved scenarios, or only one part of it. With a `leanqa.yml` or `settings`, it starts the app, signs in per role and stops the app itself. |
 | `start_load_test(project_id, kind?, users?, duration_s?, paths?, targets?, stages?, thresholds?, rps?, role?, profile?, user_confirmed?, secrets?, think_ms?, rounds?, browser_probe?, wait_seconds?)` | Start a load, stress, spike, soak or burst test as a run. |
-| `get_load_stats(run_id)` | Live numbers of a load test (visitors, requests/s, p50/p95/p99, failures, 429s, stage), or its result per stage. |
+| `get_load_stats(run_id)` | Live numbers of a load test (visitors, requests/s, p50/p95/p99, failures, 429s, stage), or its result per stage, each with its status codes (`answers: 200×1840, 409×35`). |
 | `adjust_load(run_id, users?, rps?, extend_s?, next_stage?)` | Change a running load test. |
 | `get_load_test_format()` | Each kind of load test, its defaults, thresholds and safety rules. |
 | `get_project_file_format(project_path?, base_url?)` | The `leanqa.yml` format; with a path, a file suggested from that project's code. |
@@ -248,6 +248,9 @@ The report and the run summary (`get_run_summary`, or `include_json`) carry thes
 - **Requested pages.** `requested_not_opened` (`path`, `why`) lists a page named by `url` that no scenario opened.
   The run ends `incomplete`, and the report has a line starting `NOT OPENED:`. This does not apply when only your
   own scenarios run.
+- **Requested pages behind sign-in.** `requested_not_tested` lists the pages given in `paths` that only showed the
+  sign-in page (`path`, `why`). The run ends `incomplete`, and the report has a line starting `NOT TESTED:`. Run
+  them as a signed-in role.
 - **Writes held back.** Without approval, the click exploration does not click buttons whose label says they
   change data in one click (Mark done, Dismiss, Approve, Reject, Send, Review, Save, Publish, Archive, Assign,
   Move, Confirm, Apply, Submit and similar). A POST, PUT, PATCH or DELETE that one of its own clicks starts is held

@@ -60,7 +60,8 @@ Assertions   Each waits up to the step timeout for the page to match, then fails
              names: it is never matched by similarity (a failed one names the closest element on the page instead).
              - expect_text: "words"     the page's visible text contains the words (case-insensitive substring;
                                         no regex). Also {text: "words"}. Text in a collapsed or hidden part
-                                        is not visible: open that part first.
+                                        is not visible: open that part first. Text inside a text field or
+                                        textarea does not count; use expect_value for it.
              - expect_no_text: "words"  the visible text does not contain them (waits for it to go)
              Both take {text: "words", within: TARGET, last: N}: only the text of the elements TARGET
                matches (the last N of them), e.g. the newest chat reply, not the whole transcript:

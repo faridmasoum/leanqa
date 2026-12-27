@@ -239,6 +239,11 @@ def auth_state(ctx: RunContext) -> AuthState:
 ROLE_ENV = {"identifier": "identifier_env", "password": "password_env", "otp": "otp_env", "extra": "extra_env"}
 
 
+def has_password_path(spec: Any) -> bool:
+    """Does the role name any environment variable to sign in with (so the sign-in form is a way in)?"""
+    return any(getattr(spec, attr, "") for attr in (*ROLE_ENV.values(), "totp_env"))
+
+
 def role_state(ctx: RunContext, role: str, spec: Any) -> tuple[AuthState | None, str]:
     """The sign-in state of a declared role, its values read from the environment variables the project file
     names. Returns ``(state, problem)``; a problem (a variable that is not set) means the role cannot sign in."""

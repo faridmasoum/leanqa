@@ -144,6 +144,9 @@ change below only adds to it.
   more, pictures with no reserved space (naming the layout shift the speed audit measured), lazy pictures in the
   first screen, heavy eager pictures far below it (info), and, with local OCR, text inside a picture that has no
   text alternative.
+- `get_load_stats` lists the status codes of every stage (`answers: 200×1840, 409×35, 503×2`), and of the stage in
+  progress while the test runs.
+- `leanqa doctor` and `connect` print the complete command to paste when the command-line agent has no LeanQA entry.
 
 ### Changed
 - Deployment-only findings (robots.txt, sitemap, canonical, Open Graph, recommended headers) are not filed on a local
@@ -260,6 +263,27 @@ change below only adds to it.
 - Security: scenario names and step labels with line breaks can no longer become code in the exported pytest file.
 
 ### Fixed
+- A WordPress plugin or theme tested on a site that runs from another compose project is no longer taken for
+  "another project's container". An address the user set is never replaced by an AI answer, and an address AI
+  names is stored only when something answers there.
+- `test_website(paths=[...])` on pages that send a signed-out visitor to the sign-in page: those pages are reported
+  as not tested (`requested_not_tested`, a `NOT TESTED:` line) and the run ends `incomplete`. It ended `passed` on
+  the strength of the sign-in page.
+- A sign-in role with `via: wp-cli` works without `preset: wordpress`, and when its cookies cannot be made the run
+  says why. It said "no environment variables are named" for a role that needs none.
+- `api_access` counts a plugin's sibling REST namespaces (`myplugin/v1/admin`) as its own, and says "all N REST
+  routes are public" when the project file lists them all, not "no REST routes were found".
+- A failed scenario no longer reads as an audit failure: the headline says `scenarios failed; audit passed`, and
+  the audit verdict counts only what audits and the monitor found in the project's own code.
+- `fuzz_forms` puts the run back on the page it started on; a link click that lands on another page than the one
+  asked for is followed by opening that page by its address.
+- `validate_scenarios` refuses unknown keys on steps that take a target and a value. `expect_count: {count: 0}` was
+  accepted and crashed the run; the message now says to use `value`.
+- A scenario that ends on a `request` with `expect_status` or `expect_json` is no longer called incomplete.
+- A slow REST route of another plugin (WooCommerce's cart on a site where one plugin is under test) is filed as the
+  site's issue, outside pass/fail, not as the project's own.
+- `expect_text`, `expect_no_text` and `wait_until` do not count words that are only inside a text field, a textarea
+  or a message box being typed in; the failure names `expect_value`.
 - `test_website` with `changed_files` and `only_changed=true` tests only the changed pages. It ran the whole plan,
   because the plan LeanQA wrote itself counted as the caller's own scenarios.
 - The agent instructions name the `incomplete` outcome, the `look` request kind and the `view_images` capability;

@@ -406,6 +406,8 @@ def _why_failed(summary: dict[str, Any]) -> str:
         return "scenarios failed; audit passed"
     if verdicts.get("scenarios") != "failed":
         parts.append("scenarios passed")
+    elif verdicts.get("audit") != "failed":
+        parts.append("audit passed")  # said, so high issues listed beside the run are not read as its cause
     return "; ".join(parts)
 
 
@@ -694,6 +696,13 @@ def run_report(core: LeanQA, run_id: str, panel_url: str, max_issues: int = 10) 
     if not_opened:
         lines.append(f"NOT OPENED: {not_opened['path']} was never opened ({not_opened['why']}), so this run says "
                      "nothing about it.")
+    not_tested = summary.get("requested_not_tested") or []
+    if not_tested:
+        shown = ", ".join(item["path"] for item in not_tested[:6])
+        lines.append(f"NOT TESTED: {len(not_tested)} requested page(s) only showed the sign-in page ({shown}"
+                     + (f" and {len(not_tested) - 6} more" if len(not_tested) > 6 else "") + "), so this run says "
+                     "nothing about them. Run them as a signed-in role: role='NAME' with signin.roles in leanqa.yml, "
+                     "or answer_signin.")
     if summary.get("unverified_expectations"):
         lines.append(f"UNVERIFIED: {summary['unverified_expectations']} expectation(s) written by a model failed "
                      "without ever having held; they are listed as unverified, not as app defects.")
